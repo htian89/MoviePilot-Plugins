@@ -2,6 +2,66 @@
 
 import json
 from collections.abc import Callable
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+
+def emby_web_app(config: dict) -> str:
+    """生成浏览器可访问的 Web 入口，保留反代路径，剔除连接凭据。"""
+    for key in ("play_host", "host"):
+        address = config.get(key)
+        if not isinstance(address, str):
+            continue
+        address = address.strip()
+        if not address or "\\" in address:
+            continue
+        try:
+            url = urlsplit(address if "://" in address else "http://" + address)
+            host, port = url.hostname, url.port
+        except ValueError:
+            continue
+        if url.scheme not in ("http", "https") or not host or any(c.isspace() for c in host):
+            continue
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None:
+            authority += f":{port}"
+        path = url.path.rstrip("/")
+        if not path.endswith("/web/index.html"):
+            path += "/index.html" if path.endswith("/web") else "/web/index.html"
+        return urlunsplit((url.scheme, authority, path, "", ""))
+    return ""
+
+
+def _tag_row(account: dict, web_app: str, tag_for_user: Callable[[str], str]) -> dict:
+    value = account["value"]
+    uid = value.rpartition("|")[2]
+    children = [{
+        "component": "VTextField",
+        "props": {
+            "label": f"屏蔽标签 · {account['title']}", "model-value": tag_for_user(uid),
+            "readonly": True, "hide-details": True, "mobile-layout": False,
+        },
+    }]
+    caption = {"component": "p", "props": {"class": "mt-2 text-body-2 text-break"}}
+    if web_app:
+        params = {"userId": uid, "tab": "parentalcontrol"}
+        if account.get("serverId"):
+            params["serverId"] = account["serverId"]
+        href = f"{web_app}#!/users/user?{urlencode(params)}"
+        caption["content"] = [
+            {"component": "span", "text": "Emby 家长控制："},
+            {"component": "a", "props": {
+                "href": href, "target": "_blank", "rel": "noopener noreferrer",
+                "aria-label": f"打开 {account['title']} 的家长控制（新标签页）",
+            }, "text": href},
+        ]
+    else:
+        caption["text"] = "此服务器没有可用地址，请从 Emby 控制台进入该账号的家长控制。"
+    children.append(caption)
+    return {
+        "component": "div",
+        "props": {"v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})"},
+        "content": children,
+    }
 
 
 def _section(title: str, *children: dict) -> dict:
@@ -51,7 +111,7 @@ def _setup_guide(title: str, *steps: str) -> dict:
 
 
 def configuration_form(
-    servers: list[str], accounts: dict, unavailable: list[str], legacy_servers: list[str],
+    server_pages: dict[str, str], accounts: dict, unavailable: list[str], legacy_servers: list[str],
     tag_for_user: Callable[[str], str],
 ) -> tuple[list[dict], dict]:
     # FormRender 在当前表单模型上求值；服务器名和用户名一律作为 JSON 数据嵌入。
@@ -68,18 +128,8 @@ def configuration_form(
     }"""
     multiple = {"multiple": True, "chips": True, "closable-chips": True, "clearable": True, "mobile-layout": False}
     tag_fields = [
-        {
-            "component": "VTextField",
-            "props": {
-                "label": f"屏蔽标签 · {account['title']}",
-                "model-value": tag_for_user(value.rpartition("|")[2]),
-                "readonly": True,
-                "hide-details": True,
-                "mobile-layout": False,
-                "v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})",
-            },
-        }
-        for value, account in accounts.items()
+        _tag_row(account, server_pages.get(account["server"], ""), tag_for_user)
+        for account in accounts.values()
     ]
     switches = {
         "component": "VRow",
@@ -94,7 +144,7 @@ def configuration_form(
         },
         "content": [
             {"component": "VSwitch", "props": {
-                "model": "enabled", "label": "启用影视防重播",
+                "model": "enabled", "label": "启用插件",
                 "mobile-layout": False, "density": "comfortable", "hide-details": True,
             }},
             {"component": "VSwitch", "props": {
@@ -111,7 +161,7 @@ def configuration_form(
                 "model-value": "{{ servers }}",
                 "onUpdate:modelValue": server_change,
                 "label": "Emby 服务器（可多选）",
-                "items": servers,
+                "items": list(server_pages),
                 **multiple,
             },
         },
@@ -182,7 +232,7 @@ def configuration_form(
     )
     tag_guide = _setup_guide(
         "设置账号屏蔽标签",
-        "用管理员账号进入对应 Emby 服务器的「控制台 → 用户 → 对应账号 → 家长控制」。",
+        "用 Emby 管理员账号打开下方标签对应的家长控制链接，也可从「控制台 → 用户 → 对应账号 → 家长控制」进入。",
         "在「标签限制模式」选择「屏蔽带有这些标签的项目」，复制下方该账号的完整标签，添加后保存。",
         "如果列表中找不到标签，可先在该账号已看完的电影或单集的「编辑元数据 → 标签」中添加。",
     )

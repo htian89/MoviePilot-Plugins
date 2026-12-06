@@ -21,7 +21,7 @@ from app.sdk.services import MediaServerHelper
 from fastapi import Depends, HTTPException
 
 from .completion import playback_evidence
-from .form import configuration_form
+from .form import configuration_form, emby_web_app
 from .history import history_page, read_legacy_history
 from .rules import CompletionRule
 
@@ -197,7 +197,7 @@ class EmbyWatchOnce(_PluginBase):
     plugin_name = "Emby 影视防重播"
     plugin_desc = "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.5.2"
+    plugin_version = "1.5.3"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -544,13 +544,13 @@ class EmbyWatchOnce(_PluginBase):
 
     def get_form(self) -> tuple[list[dict], dict]:
         """按服务器列出已启用的用户，并展示需要在 Emby 屏蔽的准确标签。"""
-        servers = []
+        server_pages = {}
         accounts = {}
         unavailable = []
         for name, cfg in MediaServerHelper().get_configs().items():
             if cfg.type != "emby":
                 continue
-            servers.append(name)
+            server_pages[name] = emby_web_app(cfg.config or {})
             client = _Emby.from_config(cfg)
             try:
                 users = client.request("Users") if client else None
@@ -566,7 +566,10 @@ class EmbyWatchOnce(_PluginBase):
                 policy = user.get("Policy") or {}
                 if uid and isinstance(policy, dict) and not policy.get("IsDisabled"):
                     value = f"{name}|{uid}"
-                    accounts[value] = {"title": f"{name} / {user.get('Name') or uid}", "value": value, "server": name}
+                    accounts[value] = {
+                        "title": f"{name} / {user.get('Name') or uid}", "value": value, "server": name,
+                        "serverId": _identifier(user.get("ServerId")),
+                    }
 
         config = self.get_config() or {}
         saved = config.get("target", [])
@@ -586,7 +589,7 @@ class EmbyWatchOnce(_PluginBase):
                 accounts[value] = {"title": f"{server} / {uid}", "value": value, "server": server, "savedOnly": True}
 
         return configuration_form(
-            servers, accounts, unavailable, legacy_servers if "servers" not in config else [], _tag,
+            server_pages, accounts, unavailable, legacy_servers if "servers" not in config else [], _tag,
         )
 
     def replay(self, record_id: str) -> dict:

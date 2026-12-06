@@ -228,6 +228,7 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
     assert by_model["required_plays"]["min"] == by_model["required_plays"]["step"] == 1
     assert by_model["required_plays"]["label"] == "允许播放次数"
     assert "完成条件" in by_model["required_plays"]["hint"]
+    assert by_model["enabled"]["label"] == "启用插件"
     assert by_model["notify"]["label"] == "发送消息通知" and "恢复播放" in by_model["notify"]["hint"]
     assert "分钟" in by_model["delay_minutes"]["label"]
     assert "item.markplayed" in str(form) and "播放停止" in str(form)
@@ -239,10 +240,13 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
     p, http, _ = setup_plugin
     servers = plugin_module.MediaServerHelper().get_configs()
     second = '书房 "B"'
-    servers[second] = servers["客厅"]
+    servers[second] = SimpleNamespace(type="emby", config={
+        "host": "http://internal-b:8096", "apikey": "test-key",
+        "play_host": "https://viewer:private-pass@media.example:8443/reverse/web/index.html?api_key=private-key#!/home",
+    })
     http.get_res.side_effect = [
-        response([{"Id": "abc", "Name": "小明"}, {"Id": "off", "Policy": {"IsDisabled": True}}]),
-        response([{"Id": "abc", "Name": "小华"}]),
+        response([{"Id": "abc", "ServerId": "server-A", "Name": "小明"}, {"Id": "off", "Policy": {"IsDisabled": True}}]),
+        response([{"Id": "abc", "ServerId": "server-B", "Name": "小华"}]),
     ]
     emby = p.get_form()[0][0]["content"][-1]
     guides = [n for n in form_nodes([emby]) if n["component"] == "details"]
@@ -251,13 +255,22 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
     assert "保存" in str(guides[0]) and "item.markplayed" in str(guides[1])
     assert guides[0]["props"]["v-show"] == "Array.isArray(target) && target.length > 0"
     assert all(not guide["props"].get("open") for guide in guides)
-    tags = [n["props"] for n in emby["content"] if n.get("props", {}).get("readonly")]
-    assert len(tags) == 2
-    for field, server, name in zip(tags, ["客厅", second], ["小明", "小华"], strict=True):
-        assert server in field["label"] and name in field["label"]
-        assert field["model-value"] == "MP-WatchOnce-abc"
+    rows = [n for n in emby["content"] if any(c.get("props", {}).get("readonly") for c in n.get("content", []))]
+    assert len(rows) == 2
+    for row, server, name, page, server_id in zip(
+        rows, ["客厅", second], ["小明", "小华"],
+        ["http://nas:8096/web/index.html", "https://media.example:8443/reverse/web/index.html"],
+        ["server-A", "server-B"], strict=True,
+    ):
+        field, caption = row["content"]
+        assert server in field["props"]["label"] and name in field["props"]["label"]
+        assert field["props"]["model-value"] == "MP-WatchOnce-abc"
         value = json.dumps(f"{server}|abc", ensure_ascii=False)
-        assert field["v-show"] == f"Array.isArray(target) && target.includes({value})"
+        assert row["props"]["v-show"] == f"Array.isArray(target) && target.includes({value})"
+        link, = [node for node in form_nodes([caption]) if node["component"] == "a"]
+        assert link["text"] == link["props"]["href"] == f"{page}#!/users/user?userId=abc&tab=parentalcontrol&serverId={server_id}"
+        assert link["props"]["target"] == "_blank" and "noopener" in link["props"]["rel"].split()
+    assert "private-pass" not in str(emby) and "private-key" not in str(emby)
 
 
 def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plugin):
@@ -275,8 +288,31 @@ def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plug
     tag, = [f["props"] for f in fields if f.get("props", {}).get("readonly")]
     assert "客厅" in tag["label"] and "abc" in tag["label"]
     assert tag["model-value"] == "MP-WatchOnce-abc"
+    link, = [n for n in fields if n["component"] == "a"]
+    assert link["props"]["href"] == "http://nas:8096/web/index.html#!/users/user?userId=abc&tab=parentalcontrol"
     scope = form[0]["content"][1]
     assert any(n.get("props", {}).get("type") == "warning" for n in form_nodes([scope]))
+
+
+def test_form_keeps_tag_without_link_when_saved_server_is_removed(setup_plugin):
+    p, _, _ = setup_plugin
+    plugin_module.MediaServerHelper().get_configs().clear()
+    p.update_config({"target": ["已移除|abc"]})
+    nodes = list(form_nodes(p.get_form()[0]))
+    assert any(n.get("props", {}).get("model-value") == "MP-WatchOnce-abc" for n in nodes)
+    assert not any(n["component"] == "a" for n in nodes)
+    assert any("此服务器没有可用地址" in n.get("text", "") for n in nodes)
+
+
+@pytest.mark.parametrize(("config", "expected"), [
+    ({"play_host": "javascript:alert(1)", "host": "[::1]:8096/reverse/"}, "http://[::1]:8096/reverse/web/index.html"),
+    ({"play_host": "https://emby.example/web/"}, "https://emby.example/web/index.html"),
+    ({"play_host": "https://a.example:bad", "host": "file:///etc"}, ""),
+])
+def test_parental_link_browser_address(config, expected):
+    from app.plugins.embywatchonce.form import emby_web_app
+
+    assert emby_web_app(config) == expected
 
 
 @pytest.mark.parametrize("kind,item_id,parsed_id", [("Episode", "27", "10"), ("Movie", "51", "51")])
