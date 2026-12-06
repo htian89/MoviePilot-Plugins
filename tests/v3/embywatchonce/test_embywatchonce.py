@@ -171,18 +171,23 @@ def test_disabling_during_read_cancels_write(setup_plugin):
     http.post_res.assert_not_called()
 
 
-def test_form_lists_users_without_exposing_credentials(setup_plugin):
+def test_form_lists_enabled_users_including_admins_without_exposing_credentials(setup_plugin):
     p, http, _ = setup_plugin
     http.get_res.return_value = response(
         [
             {"Id": "abc", "Name": "小明", "Policy": {}},
             {"Id": "adm", "Name": "admin", "Policy": {"IsAdministrator": True}},
+            {"Id": "off", "Name": "inactive", "Policy": {"IsDisabled": True}},
+            {"Id": "oldadm", "Name": "former admin", "Policy": {"IsAdministrator": True, "IsDisabled": True}},
         ]
     )
     form, defaults = p.get_form()
-    assert "客厅|abc" in str(form) and "小明" in str(form)
-    assert "MP-WatchOnce-abc" in str(form)
-    assert "客厅|adm" not in str(form) and "test-key" not in str(form)
+    select = next(f["props"] for f in form[0]["content"] if f["props"].get("model") == "target")
+    assert {item["value"]: item["title"] for item in select["items"]} == {
+        "客厅|abc": "客厅 / 小明 · MP-WatchOnce-abc",
+        "客厅|adm": "客厅 / admin（管理员） · MP-WatchOnce-adm",
+    }
+    assert "test-key" not in str(form)
     assert defaults == {"enabled": False, "target": ""}
 
 

@@ -80,7 +80,7 @@ class EmbyWatchOnce(_PluginBase):
     plugin_name = "Emby 影视防重播"
     plugin_desc = "限制指定用户重播已看完的电影和电视剧单集，中途退出可续播。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -189,7 +189,7 @@ class EmbyWatchOnce(_PluginBase):
         return True
 
     def get_form(self) -> tuple[list[dict], dict]:
-        """按服务器列出普通用户，并展示需要在 Emby 屏蔽的准确标签。"""
+        """按服务器列出已启用的用户，并展示需要在 Emby 屏蔽的准确标签。"""
         options = []
         unavailable = []
         for name, cfg in MediaServerHelper().get_configs().items():
@@ -208,13 +208,15 @@ class EmbyWatchOnce(_PluginBase):
                     continue
                 uid = _identifier(user.get("Id"))
                 policy = user.get("Policy") or {}
-                if uid and not policy.get("IsAdministrator") and not policy.get("IsDisabled"):
-                    options.append(
-                        {
-                            "title": f"{name} / {user.get('Name') or uid} · {_tag(uid)}",
-                            "value": f"{name}|{uid}",
-                        }
-                    )
+                if not uid or policy.get("IsDisabled"):
+                    continue
+                role = "（管理员）" if policy.get("IsAdministrator") else ""
+                options.append(
+                    {
+                        "title": f"{name} / {user.get('Name') or uid}{role} · {_tag(uid)}",
+                        "value": f"{name}|{uid}",
+                    }
+                )
         fields = [
             {"component": "VSwitch", "props": {"model": "enabled", "label": "启用影视防重播"}},
             {
