@@ -188,10 +188,12 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
         ]
     )
     form, defaults = p.get_form()
+    assert "ga-5" in form[0]["props"]["class"].split()
     fields = form[0]["content"]
     servers_field, users_field, rules_field = [f["props"] for f in fields if f["component"] == "VSelect"]
     assert servers_field["items"] == ["客厅"]
     assert servers_field["multiple"] and users_field["multiple"]
+    assert all(f["mobile-layout"] is False for f in (servers_field, users_field, rules_field))
     assert users_field["model"] == "target"
     assert rules_field["model"] == "completion_mode"
     assert {i["value"] for i in rules_field["items"]} == {"watched", "progress"}
@@ -206,11 +208,16 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
         "enabled": False, "servers": [], "target": [], "delay_minutes": 0, "notify": False,
         "completion_mode": "watched", "progress_percent": 90, "required_plays": 1,
     }
-    by_model = {f["props"].get("model"): f["props"] for f in fields}
+    switches = fields[0]["content"]
+    assert [f["props"]["model"] for f in switches] == ["enabled", "notify"]
+    assert all(f["component"] == "VSwitch" for f in switches)
+    by_model = {f["props"].get("model"): f["props"] for f in [*fields, *switches]}
     assert by_model["progress_percent"]["min"] == 1 and by_model["progress_percent"]["max"] == 100
     assert by_model["required_plays"]["min"] == by_model["required_plays"]["step"] == 1
+    assert by_model["required_plays"]["label"] == "允许播放次数"
+    assert "完成条件" in by_model["required_plays"]["hint"]
     assert by_model["notify"]["label"] == "发送消息通知" and "恢复播放" in by_model["notify"]["hint"]
-    assert "delay_minutes" in by_model
+    assert "分钟" in by_model["delay_minutes"]["label"]
     assert "item.markplayed" in str(form) and "播放停止" in str(form)
 
 
@@ -238,7 +245,6 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
         assert field["model-value"] == "MP-WatchOnce-abc"
         value = json.dumps(f"{server}|abc", ensure_ascii=False)
         assert field["v-show"] == f"Array.isArray(target) && target.includes({value})"
-        assert field["class"] == "my-2"
 
 
 def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plugin):

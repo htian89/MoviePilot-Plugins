@@ -197,7 +197,7 @@ class EmbyWatchOnce(_PluginBase):
     plugin_name = "Emby 影视防重播"
     plugin_desc = "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"

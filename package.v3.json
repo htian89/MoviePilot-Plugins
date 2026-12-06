@@ -3,7 +3,7 @@
     "name": "Emby 影视防重播",
     "description": "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。",
     "labels": "Emby,媒体库",
-    "version": "1.5.0",
+    "version": "1.5.1",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.5.1": "并排显示启用和通知开关，调整配置项间距。完成次数更名为「允许播放次数」，统一播放完成条件和屏蔽延迟等名称。",
       "v1.5.0": "先选 Emby 服务器再选账号。可按进度阈值或已看状态累计完成次数，支持打标和恢复播放消息通知，改善标签行间距。",
       "v1.4.0": "打标记录支持逐条删除并允许重播，确认后移除对应用户的标签并将影片或单集设为未看。",
       "v1.3.0": "插件详情展示最近 100 条成功打标记录，首次升级可从已有插件日志补入历史记录。",
