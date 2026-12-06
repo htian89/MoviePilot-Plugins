@@ -1,5 +1,6 @@
 """根据 Emby 用户的已看状态，为刚看完的电影或单集追加该用户的专属标签。"""
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from math import isfinite
@@ -120,7 +121,7 @@ class EmbyWatchOnce(_PluginBase):
     plugin_name = "Emby 影视防重播"
     plugin_desc = "可为多个 Emby 用户分别限制电影和单集重播，支持看完后延迟标记。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -302,7 +303,7 @@ class EmbyWatchOnce(_PluginBase):
 
     def get_form(self) -> tuple[list[dict], dict]:
         """按服务器列出已启用的用户，并展示需要在 Emby 屏蔽的准确标签。"""
-        options = []
+        accounts = {}
         unavailable = []
         for name, cfg in MediaServerHelper().get_configs().items():
             client = _Emby.from_config(cfg)
@@ -323,12 +324,34 @@ class EmbyWatchOnce(_PluginBase):
                 if not uid or policy.get("IsDisabled"):
                     continue
                 role = "（管理员）" if policy.get("IsAdministrator") else ""
-                options.append(
-                    {
-                        "title": f"{name} / {user.get('Name') or uid}{role} · {_tag(uid)}",
-                        "value": f"{name}|{uid}",
-                    }
-                )
+                accounts[f"{name}|{uid}"] = (f"{name} / {user.get('Name') or uid}{role}", _tag(uid))
+        options = [
+            {"title": f"{label} · {tag}", "value": value}
+            for value, (label, tag) in accounts.items()
+        ]
+
+        # Emby 暂时不可用时，仍可从已保存的选择还原专属标签。
+        saved = (self.get_config() or {}).get("target") or []
+        if not isinstance(saved, list):
+            saved = [saved]
+        for value in saved:
+            if isinstance(value, str) and value not in accounts:
+                server, _, uid = value.rpartition("|")
+                if server and _identifier(uid):
+                    accounts[value] = (f"{server} / {uid}", _tag(uid))
+        tag_fields = [
+            {
+                "component": "VTextField",
+                "props": {
+                    "label": f"屏蔽标签 · {label}",
+                    "model-value": tag,
+                    "readonly": True,
+                    "hide-details": True,
+                    "v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})",
+                },
+            }
+            for value, (label, tag) in accounts.items()
+        ]
         fields = [
             {"component": "VSwitch", "props": {"model": "enabled", "label": "启用影视防重播"}},
             {
@@ -343,6 +366,19 @@ class EmbyWatchOnce(_PluginBase):
                     "clearable": True,
                 },
             },
+            {
+                "component": "VAlert",
+                "props": {
+                    "type": "info",
+                    "variant": "tonal",
+                    "title": "为所选用户配置 Emby 家长控制",
+                    "v-show": "Array.isArray(target) && target.length > 0",
+                },
+                "text": "用管理员账号打开下方对应的 Emby 服务器，进入「控制台 → 用户 → 对应账号 → 家长控制」。"
+                "在「标签限制模式」选择「屏蔽带有这些标签的项目」，添加该账号下方的完整标签并保存。"
+                "每个账号分别设置。如果标签列表里还没有这个标签，可先在该用户已看完的一部电影或一集的「编辑元数据 → 标签」中添加它。",
+            },
+            *tag_fields,
             {
                 "component": "VTextField",
                 "props": {
@@ -360,10 +396,10 @@ class EmbyWatchOnce(_PluginBase):
                 "props": {
                     "type": "info",
                     "variant": "tonal",
-                    "text": "请在每个所选用户的 Emby 家长控制中，仅添加该用户选项末尾的专属屏蔽标签。"
-                    "在 Emby 通知中启用播放停止 Webhook，选中要限制的电影库和剧集库，使用含 data 字段的表单，"
-                    "地址为 MoviePilot 后端 /api/v1/webhook/?token=API_TOKEN&source=媒体服务器名。",
+                    "title": "Emby 播放停止通知",
                 },
+                "text": "在 Emby 通知中启用播放停止 Webhook，选中要限制的电影库和剧集库，使用含 data 字段的表单，"
+                "地址为 MoviePilot 后端 /api/v1/webhook/?token=API_TOKEN&source=媒体服务器名。",
             },
         ]
         if unavailable:

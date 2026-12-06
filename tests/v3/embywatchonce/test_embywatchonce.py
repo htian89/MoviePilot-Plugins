@@ -193,6 +193,43 @@ def test_form_lists_enabled_users_including_admins_without_exposing_credentials(
     assert any(f["props"].get("model") == "delay_minutes" for f in form[0]["content"])
 
 
+def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
+    import json
+
+    p, http, _ = setup_plugin
+    servers = plugin_module.MediaServerHelper().get_configs()
+    second = '书房 "B"'
+    servers[second] = servers["客厅"]
+    http.get_res.side_effect = [
+        response([{"Id": "abc", "Name": "小明"}, {"Id": "off", "Policy": {"IsDisabled": True}}]),
+        response([{"Id": "abc", "Name": "小华"}]),
+    ]
+    fields = p.get_form()[0][0]["content"]
+    guide = next(f for f in fields if "标签限制模式" in f.get("text", ""))
+    assert "屏蔽带有这些标签的项目" in guide["text"]
+    assert "家长控制" in guide["text"]
+    assert "保存" in guide["text"]
+    assert guide["props"]["v-show"] == "Array.isArray(target) && target.length > 0"
+    tags = [f["props"] for f in fields if f["props"].get("readonly")]
+    assert len(tags) == 2
+    for field, server, name in zip(tags, ["客厅", second], ["小明", "小华"], strict=True):
+        assert server in field["label"] and name in field["label"]
+        assert field["model-value"] == "MP-WatchOnce-abc"
+        value = json.dumps(f"{server}|abc", ensure_ascii=False)
+        assert field["v-show"] == f"Array.isArray(target) && target.includes({value})"
+
+
+def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plugin):
+    p, http, _ = setup_plugin
+    p.update_config({"target": ["客厅|abc"], "enabled": False})
+    http.get_res.return_value = response(status=503)
+    fields = p.get_form()[0][0]["content"]
+    tag, = [f["props"] for f in fields if f["props"].get("readonly")]
+    assert "客厅" in tag["label"] and "abc" in tag["label"]
+    assert tag["model-value"] == "MP-WatchOnce-abc"
+    assert any(f["props"].get("type") == "warning" for f in fields)
+
+
 @pytest.mark.parametrize("kind,item_id,parsed_id", [("Episode", "27", "10"), ("Movie", "51", "51")])
 def test_real_emby_form_parser_locks_only_the_played_item(setup_plugin, kind, item_id, parsed_id):
     """从宿主的 Emby 表单解析器进入插件，只锁定已看的电影或具体单集。"""
