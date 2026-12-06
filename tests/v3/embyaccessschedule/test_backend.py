@@ -1,0 +1,273 @@
+"""Use a local Emby stand-in and JSON round-trips to exercise reconciliation."""
+
+import importlib.util
+import json
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+MODULE = Path(__file__).resolve().parents[3] / "plugins.v3/embyaccessschedule/backend.py"
+RED = "0" * 48
+GREEN = "1" * 48
+SUNDAY = [RED] * 6 + ["0" * 20 + "1" * 20 + "0" * 8]
+
+
+@pytest.fixture(scope="module")
+def backend():
+    spec = importlib.util.spec_from_file_location("access_schedule_backend", MODULE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rule(week=None, **identity):
+    return {
+        "server": "家庭", "server_id": "nas-1", "user_id": "u1", "name": "小明",
+        "week": [RED] * 7 if week is None else week,
+        **identity,
+    }
+
+
+class Client:
+    def __init__(self, server_id="nas-1"):
+        self.user = {
+            "Id": "u1", "Name": "小明", "ServerId": server_id,
+            "Policy": {
+                "IsDisabled": False, "IsAdministrator": False,
+                "AccessSchedules": [{"DayOfWeek": "Sunday", "StartHour": 8}],
+            },
+        }
+        self.writes = []
+        self.after_write_error = None
+        self.before_write_error = None
+        self.offline = False
+
+    def read_user(self, server_id, user_id):
+        if self.offline:
+            raise ConnectionError("http://server?api_key=SECRET")
+        return deepcopy(self.user)
+
+    def write_policy(self, user_id, policy):
+        assert user_id == self.user["Id"]
+        if self.before_write_error:
+            raise self.before_write_error
+        self.user["Policy"] = deepcopy(policy)
+        self.writes.append(policy["IsDisabled"])
+        if self.after_write_error:
+            raise self.after_write_error
+
+
+class Deployment:
+    def __init__(self, backend):
+        self.backend = backend
+        self.client = Client()
+        self.clients = {"家庭": self.client}
+        self.disk = {}
+        self.owned = {}
+
+    def persist(self, value):
+        self.disk = json.loads(json.dumps(value))
+
+    def sync(self, rules, when="2026-12-06T12:00:00Z", persist=None):
+        return self.backend.sync(
+            rules, self.owned, self.clients.__getitem__, persist or self.persist,
+            datetime.fromisoformat(when.replace("Z", "+00:00")),
+        )
+
+    def restart(self):
+        self.owned = deepcopy(self.disk)
+
+
+@pytest.fixture
+def dep(backend):
+    return Deployment(backend)
+
+
+def test_parser_retains_individual_full_weeks_and_discards_extra_fields(backend):
+    raw = [rule(extra="ignored"), rule([GREEN] * 7, server_id="nas-2")]
+    assert backend.parse_rules(raw) == [rule(), rule([GREEN] * 7, server_id="nas-2")]
+    assert backend.parse_rules([]) == []
+
+
+@pytest.mark.parametrize("bad", [
+    None, {}, [{}], [rule([RED] * 6)], [rule(RED * 7)], [rule([RED[:-1]] * 7)],
+    [rule(["x" * 48] * 7)], [rule([["1"] * 48] * 7)], [rule(user_id="../u1")],
+    [rule(server_id="nas:1")], [rule(server="")], [rule(name=None)],
+    [rule(), rule(server="另一连接", name="不同名称")],
+])
+def test_invalid_config_and_duplicate_stable_ids_are_rejected(backend, bad):
+    with pytest.raises(ValueError):
+        backend.parse_rules(bad)
+
+
+def test_beijing_boundary_preserves_policy_and_recovers_after_restart(dep):
+    schedule = [rule(SUNDAY)]
+    initial = deepcopy(dep.client.user["Policy"])
+    row, = dep.sync(schedule, "2026-12-06T11:59:59Z")
+    assert row["server"] == "家庭" and row["name"] == "小明"
+    assert "允许" in row["state"] and "20:00" in row["next_change"]
+    assert not dep.client.writes
+    row, = dep.sync(schedule)
+    assert "禁用" in row["state"] and "12-13 10:00" in row["next_change"]
+    assert dep.client.user["Policy"] == dict(initial, IsDisabled=True)
+    dep.sync(schedule, "2026-12-07T08:18:00+08:00")
+    assert dep.client.writes == [True]
+    dep.restart()
+    dep.client.user["Policy"]["EnableAudioPlaybackTranscoding"] = True
+    dep.client.user["Name"] = "新名称"
+    row, = dep.sync(schedule, "2026-12-13T04:28:00Z")
+    assert row["name"] == "新名称" and "允许" in row["state"]
+    assert dep.client.user["Policy"] == dict(initial, EnableAudioPlaybackTranscoding=True)
+    assert dep.client.writes == [True, False]
+    assert dep.disk == {}
+
+
+def test_cross_week_one_continuous_window_and_second_window(dep):
+    monday = "1" + "0" * 19 + "11" + "0" * 26
+    schedule = [rule([monday] + [RED] * 5 + ["0" * 47 + "1"])]
+    row, = dep.sync(schedule, "2026-12-06T23:59:59+08:00")
+    assert "允许" in row["state"] and "12-07 00:30" in row["next_change"]
+    row, = dep.sync(schedule, "2026-12-07T00:30:00+08:00")
+    assert "禁用" in row["state"] and "12-07 10:00" in row["next_change"]
+
+
+def test_preexisting_disabled_never_becomes_owned_or_enabled(dep):
+    dep.client.user["Policy"]["IsDisabled"] = True
+    dep.sync([rule()])
+    dep.restart()
+    dep.sync([rule([GREEN] * 7)])
+    dep.sync([])
+    assert dep.client.user["Policy"]["IsDisabled"] and not dep.client.writes
+    assert not dep.disk
+
+
+def test_known_owned_removed_while_offline_restores_after_restart(dep):
+    dep.sync([rule()])
+    dep.client.offline = True
+    row, = dep.sync([])
+    assert dep.disk and "待" in row["state"] and "SECRET" not in str(row)
+    dep.restart()
+    dep.client.offline = False
+    dep.sync([])
+    dep.sync([])
+    assert not dep.client.user["Policy"]["IsDisabled"] and not dep.disk
+    assert dep.client.writes == [True, False]
+
+
+def test_connection_rename_survives_removal(dep):
+    dep.sync([rule()])
+    dep.clients["新连接"] = dep.clients.pop("家庭")
+    dep.sync([rule(server="新连接")])
+    dep.restart()
+    dep.sync([])
+    assert dep.client.writes == [True, False] and not dep.disk
+
+
+def test_same_named_users_on_different_servers_are_independent(dep):
+    other = dep.clients["公寓"] = Client("nas-2")
+    first, second = dep.sync([rule(), rule([GREEN] * 7, server="公寓", server_id="nas-2")])
+    assert first["server"] == "家庭" and second["server"] == "公寓"
+    assert dep.client.user["Policy"]["IsDisabled"] and not other.user["Policy"]["IsDisabled"]
+    dep.sync([rule(server="公寓", server_id="nas-2")])
+    assert not dep.client.user["Policy"]["IsDisabled"] and other.user["Policy"]["IsDisabled"]
+
+
+@pytest.mark.parametrize("actual", [
+    {"ServerId": "nas-2"}, {"Id": "u2"}, {"Policy": {"IsDisabled": False}},
+    {"Policy": {"IsAdministrator": False}}, {"Policy": {"IsAdministrator": True, "IsDisabled": False}},
+    {"Policy": {"IsAdministrator": 0, "IsDisabled": 0}},
+])
+def test_identity_mismatch_admin_or_incomplete_policy_is_never_written(dep, actual):
+    dep.client.user.update(actual)
+    row, = dep.sync([rule()])
+    assert row["state"] and not dep.client.writes and not dep.disk
+
+
+def test_owned_admin_or_replacement_server_never_restored(dep):
+    dep.sync([rule()])
+    dep.client.user["Policy"]["IsAdministrator"] = True
+    dep.sync([])
+    dep.client.user.update(ServerId="nas-2")
+    dep.client.user["Policy"]["IsAdministrator"] = False
+    dep.sync([])
+    assert dep.client.writes == [True] and dep.disk
+
+
+@pytest.mark.parametrize("admin_flag", [True, None])
+def test_observed_enabled_releases_ownership_even_when_account_is_protected(dep, admin_flag):
+    dep.sync([rule()])
+    policy = dep.client.user["Policy"]
+    policy.update(IsDisabled=False, IsAdministrator=admin_flag)
+    dep.sync([rule()])
+    policy.update(IsDisabled=True, IsAdministrator=False)
+    dep.sync([])
+    assert dep.client.user["Policy"]["IsDisabled"] and dep.client.writes == [True]
+    assert not dep.disk
+
+
+def test_timeout_before_disable_retries_after_observing_enabled(dep):
+    dep.client.before_write_error = TimeoutError()
+    row, = dep.sync([rule()])
+    assert dep.disk and "待" in row["state"]
+    dep.restart()
+    dep.client.before_write_error = None
+    dep.sync([rule()])
+    dep.sync([])
+    assert dep.client.writes == [True, False]
+
+
+def test_timeout_after_disable_does_not_claim_manual_disable(dep):
+    dep.client.after_write_error = TimeoutError()
+    dep.sync([rule()])
+    dep.restart()
+    dep.client.after_write_error = None
+    dep.sync([rule()])
+    row, = dep.sync([])
+    assert dep.client.user["Policy"]["IsDisabled"] and dep.client.writes == [True]
+    assert "核对" in row["state"] and dep.disk
+    dep.client.user["Policy"]["IsDisabled"] = False
+    dep.sync([])
+    assert not dep.disk
+
+
+def test_uncertain_restore_never_overrides_subsequent_manual_disable(dep):
+    dep.sync([rule()])
+    dep.client.after_write_error = TimeoutError()
+    dep.sync([])
+    assert not dep.client.user["Policy"]["IsDisabled"]
+    dep.client.user["Policy"]["IsDisabled"] = True  # administrator, before reconciliation
+    dep.restart()
+    dep.client.after_write_error = None
+    row, = dep.sync([])
+    assert "核对" in row["state"] and dep.client.writes == [True, False]
+
+
+def test_rejected_restore_remains_retryable(dep):
+    dep.sync([rule()])
+    dep.client.before_write_error = PermissionError()
+    dep.sync([])
+    dep.restart()
+    dep.client.before_write_error = None
+    dep.sync([])
+    assert not dep.disk and dep.client.writes == [True, False]
+
+
+def test_persistence_failure_prevents_untracked_writes(dep):
+    def failed(value):
+        raise OSError("db")
+
+    row, = dep.sync([rule()], persist=failed)
+    assert "待" in row["state"] and not dep.client.writes
+    assert dep.disk == dep.owned == {}
+
+
+def test_forged_ownership_key_cannot_authorize_another_user(dep):
+    dep.sync([rule()])
+    record, = dep.disk.values()
+    record["user_id"] = "forged"
+    dep.client.user["Id"] = "forged"
+    dep.restart()
+    dep.sync([])
+    assert dep.client.writes == [True]
