@@ -77,10 +77,10 @@ class _Emby:
 class EmbyWatchOnce(_PluginBase):
     """监听播放停止事件，确认用户看完后由 Emby 家长控制限制重播。"""
 
-    plugin_name = "Emby 单集限播"
+    plugin_name = "Emby 影视防重播"
     plugin_desc = "指定用户看完一集后，自动为该集添加专属屏蔽标签。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -134,7 +134,7 @@ class EmbyWatchOnce(_PluginBase):
             return
         client = _Emby.from_config(MediaServerHelper().get_config(target.server))
         if not client:
-            logger.warning(f"单集限播找不到可用的 Emby 连接：{target.server}")
+            logger.warning(f"影视防重播找不到可用的 Emby 连接：{target.server}")
             return
 
         for attempt, delay in enumerate(self.RETRY_DELAYS):
@@ -150,10 +150,10 @@ class EmbyWatchOnce(_PluginBase):
             except _EmbyError as err:
                 transient = err.status in (0, 408, 429) or err.status >= 500
                 if not transient or attempt == len(self.RETRY_DELAYS) - 1:
-                    logger.warning(f"单集限播处理失败（{target.server}，单集 {episode}）：{err}")
+                    logger.warning(f"影视防重播处理失败（{target.server}，单集 {episode}）：{err}")
                     return
             except ValueError:
-                logger.warning(f"单集限播收到无效的 Emby 响应（{target.server}，单集 {episode}）")
+                logger.warning(f"影视防重播收到无效的 Emby 响应（{target.server}，单集 {episode}）")
                 return
 
     @staticmethod
@@ -183,7 +183,7 @@ class EmbyWatchOnce(_PluginBase):
             return True
         if not target.stopped.is_set():
             client.request(f"Items/{episode}/Tags/Add", {"Tags": [{"Name": tag}]})
-            logger.info(f"单集限播已添加 {tag}（{target.server}，单集 {episode}）")
+            logger.info(f"影视防重播已添加 {tag}（{target.server}，单集 {episode}）")
         return True
 
     def get_form(self) -> tuple[list[dict], dict]:
@@ -214,7 +214,7 @@ class EmbyWatchOnce(_PluginBase):
                         }
                     )
         fields = [
-            {"component": "VSwitch", "props": {"model": "enabled", "label": "启用单集限播"}},
+            {"component": "VSwitch", "props": {"model": "enabled", "label": "启用影视防重播"}},
             {
                 "component": "VSelect",
                 "props": {"model": "target", "label": "要限制的 Emby 用户", "items": options},
