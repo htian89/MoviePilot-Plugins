@@ -41,12 +41,32 @@ def _tr_state(row):
     return 'active', '任务未报告本地传输错误'
 
 
+def _statistics(kind, row):
+    if kind == 'qbittorrent':
+        size = row.get('total_size')
+        if type(size) is not int or size <= 0:
+            size = row.get('size')
+        seeders, leechers = row.get('num_complete'), row.get('num_incomplete')
+    else:
+        size = row.fields.get('totalSize')
+        # Multiple trackers can report the same peers.
+        trackers = row.fields.get('trackerStats') or []
+
+        def largest(field):
+            counts = (tracker.get(field) for tracker in trackers if isinstance(tracker, dict))
+            return max((n for n in counts if type(n) is int and n >= 0), default=None)
+
+        seeders, leechers = largest('seederCount'), largest('leecherCount')
+    return {key: value for key, value in (('size', size), ('seeders', seeders), ('leechers', leechers))
+            if type(value) is int and value >= (1 if key == 'size' else 0)}
+
+
 class TransferClient:
     def __init__(self, service_helper):
         self.services = service_helper
 
-    def _lookup(self, downloader, requested):
-        """Return each exact identity's RPC task ID and public state in one read."""
+    def _lookup(self, downloader, requested, *, statistics=False):
+        """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
             return None, None, {}
@@ -64,7 +84,9 @@ class TransferClient:
                 rows = client.torrents_info(torrent_hashes=query)
             elif kind == 'transmission':
                 client = service.instance.trc
-                rows = client.get_torrents(ids=query, arguments=['hashString', 'status', 'error', 'percentDone'])
+                fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
+                          else ['hashString', 'status', 'error', 'percentDone'])
+                rows = client.get_torrents(ids=query, arguments=fields)
             else:
                 raise ValueError
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
@@ -84,11 +106,19 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    state = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
-                    matched[identity] = task_hash, state
+                    if statistics:
+                        info = _statistics(kind, row)
+                    else:
+                        info = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
+                    matched[identity] = task_hash, info
             return kind, client, matched
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+
+    def statistics(self, downloader, torrent_hash):
+        _, _, matched = self._lookup(downloader, [torrent_hash], statistics=True)
+        _, stats = matched.get(torrent_hash.lower(), (None, None))
+        return stats or {}
 
     def inspect(self, downloader, hashes):
         requested = list(hashes)

@@ -83,11 +83,12 @@ class FeedReads:
 
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
-            state = db.execute("""SELECT retry_count,interval_minutes FROM rss_reads
+            state = db.execute("""SELECT retry_count,interval_minutes,failure_streak FROM rss_reads
                 WHERE feed_id=? AND source=? AND token=?""", (*key, token)).fetchone()
             if not state:
                 return []
             now = _now()
+            streak = state['failure_streak'] + 1 if message else 0
             if message:
                 history_id = self._save_failure(db, feed, key[1], history_id, message, now, state)
             else:
@@ -95,10 +96,10 @@ class FeedReads:
                     db.execute("""UPDATE downloads SET status='success',attempts=attempts+1,updated_at=?,
                         next_retry_at=NULL,message='RSS 读取已恢复' WHERE id=?""", (now, history_id))
                 history_id = None
-            db.execute("""UPDATE rss_reads SET history_id=?,token=NULL,lease_until=NULL
-                WHERE feed_id=? AND source=?""", (history_id, *key))
-        if message and self.on_event is not None:
-            self.on_event(feed, 'RSS 读取失败', '', message, '')
+            db.execute("""UPDATE rss_reads SET history_id=?,failure_streak=?,token=NULL,lease_until=NULL
+                WHERE feed_id=? AND source=?""", (history_id, streak, *key))
+        if streak and streak % 3 == 0 and self.on_event is not None:
+            self.on_event(feed, 'RSS 读取失败', '', f'连续失败 {streak} 次。{message}', '')
         return False if message else items
 
     @staticmethod

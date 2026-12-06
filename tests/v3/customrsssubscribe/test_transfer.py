@@ -23,6 +23,25 @@ class TransferTests(unittest.TestCase):
             service.config = SimpleNamespace(enabled=True)
         self.client = module.TransferClient(SimpleNamespace(get_service=lambda name: services[name]))
 
+    def test_notification_stats_use_swarm_totals_and_exact_task(self):
+        digest = 'b' * 40
+        self.qb.torrents_info.return_value = [
+            dict(hash='a' * 40, total_size=99, num_complete=99, num_incomplete=99),
+            dict(hash=digest, total_size=2048, num_complete=12, num_incomplete=0, num_seeds=1, num_leechs=4)]
+        self.assertEqual(self.client.statistics('qb', digest), {'size': 2048, 'seeders': 12, 'leechers': 0})
+        self.assertEqual(self.client.statistics('qb', digest + 'a' * 24), {})
+        self.qb.torrents_info.return_value = [dict(hash=digest, total_size=-1, size=1024, num_complete=-1)]
+        self.assertEqual(self.client.statistics('qb', digest), {'size': 1024})
+
+        self.tr.get_torrents.return_value = [SimpleNamespace(hash_string=digest, fields={'totalSize': 4096,
+            'trackerStats': [{'seederCount': -1, 'leecherCount': -1}, {'seederCount': 8, 'leecherCount': 0},
+                             {'seederCount': 5, 'leecherCount': 2}]})]
+        self.assertEqual(self.client.statistics('tr', digest), {'size': 4096, 'seeders': 8, 'leechers': 2})
+        self.assertIn('trackerStats', self.tr.get_torrents.call_args.kwargs['arguments'])
+        self.tr.get_torrents.return_value = [SimpleNamespace(hash_string=digest, fields={'totalSize': 3072})]
+        self.assertEqual(self.client.statistics('tr', digest), {'size': 3072})
+
+
     def test_batch_qb_inspection_distinguishes_transfer_states_without_mutation(self):
         cases = [('missingFiles', 0, 'error'), ('error', 1, 'error'), ('pausedDL', .2, 'paused'),
                  ('stoppedDL', .2, 'paused'), ('checkingDL', 0, 'checking'), ('checkingUP', 1, 'checking'),

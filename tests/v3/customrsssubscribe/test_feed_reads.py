@@ -29,29 +29,46 @@ class FeedReadTests(unittest.TestCase):
         self.clock = self.enterContext(patch.object(reads, '_now', return_value='2026-01-01T00:00:00+00:00'))
         self.reads.configure([self.config])
 
-    def test_notifies_after_each_committed_failed_read_and_retry(self):
+    def test_third_consecutive_failure_across_retry_restart_and_new_cycle(self):
         events = []
-
         def on_event(feed, event, title, detail, downloader):
-            record, = self.store.query()['items']
-            events.append((feed, event, title, detail, downloader, len(record['attempt_log'])))
+            failures = sum(len(row['attempt_log']) for row in self.store.query()['items'])
+            events.append((feed['id'], event, detail, failures))
 
         reads = type(self.reads)(self.store, on_event=on_event)
-        self.assertEqual(reads.read(self.config, lambda _: ['healthy']), ['healthy'])
         self.assertIs(reads.read(self.config, lambda _: None), False)
-        self.assertEqual(reads.read(self.config, lambda _: self.fail('too early'), retry_only=True), [])
+        self.assertEqual(reads.read(self.config, lambda _: self.fail('not due'), retry_only=True), [])
         self.clock.return_value = '2026-01-01T00:03:00+00:00'
+        self.assertIs(reads.read(self.config, lambda _: False, retry_only=True), False)
+        self.assertEqual(events, [])
+        reads.configure([])
+        reads = type(self.reads)(type(self.store)(self.store.path), on_event=on_event)
+        reads.configure([self.config])
+        self.assertIs(reads.read(self.config, lambda _: False), False)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][:2], ('news', 'RSS 读取失败'))
+        self.assertIn('连续失败 3 次', events[0][2])
+        self.assertEqual(events[0][3], 3)
 
-        def fail(_):
-            raise RuntimeError(self.config['url'])
+    def test_sources_count_independently_and_empty_success_resets_the_streak(self):
+        feed = dict(self.config, retry_count=0)
+        other = dict(feed, id='other')
+        events = []
+        reads = type(self.reads)(self.store, on_event=lambda f, *args: events.append(f['id']))
+        reads.configure([feed, other])
+        for f in (feed, other, feed, other):
+            reads.read(f, lambda _: False)
+        self.assertEqual(events, [])
+        reads.read(feed, lambda _: [])
+        reads.read(other, lambda _: False)
+        self.assertEqual(events, ['other'])
+        for _ in range(3):
+            reads.read(feed, lambda _: False)
+        self.assertEqual(events, ['other', 'news'])
+        for _ in range(3):
+            reads.read(feed, lambda _: False)
+        self.assertEqual(events, ['other', 'news', 'news'])
 
-        self.assertIs(reads.read(self.config, fail, retry_only=True), False)
-        self.assertEqual(reads.read(self.config, lambda _: [], retry_only=True), [])
-        self.assertEqual(reads.read(self.config, lambda _: ['recovered']), ['recovered'])
-        self.assertEqual(events, [
-            (self.config, 'RSS 读取失败', '', 'RSS 链接可能已过期，请检查订阅源', '', 1),
-            (self.config, 'RSS 读取失败', '', 'RSS 读取失败，请检查订阅源及网络连接', '', 2),
-        ])
 
     def test_expired_read_uses_completion_deadline_and_keeps_earlier_failed_cycles(self):
         def expire(_):

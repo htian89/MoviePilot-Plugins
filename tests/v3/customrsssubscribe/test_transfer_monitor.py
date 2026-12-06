@@ -117,7 +117,7 @@ class TransferMonitorTests(unittest.TestCase):
     def test_exhausted_error_is_not_reopened_or_reissued(self):
         events = []
 
-        def on_event(feed, event, title, detail, downloader):
+        def on_event(feed, event, title, detail, downloader, *, record_id):
             events.append((feed, event, title, detail, downloader, len(self.issue()['attempt_log'])))
 
         self.monitor = type(self.monitor)(self.store, self.client, on_event=on_event)

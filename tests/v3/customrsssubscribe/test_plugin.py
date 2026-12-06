@@ -124,6 +124,21 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.post_message.call_count, 2)
         self.assertIn('新增下载', self.plugin.post_message.call_args.kwargs['title'])
 
+    def test_download_notification_prefers_client_data_and_falls_back_to_rss(self):
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]})
+        self.plugin.post_message = Mock()
+        self.plugin._monitor.client.statistics = Mock(return_value={'size': 1536, 'seeders': 0})
+        self.plugin._submit = lambda *a: ('qb', '1' * 40)
+        self.plugin._fetch = lambda _: [{'title': 'Fixture', 'link': 'https://site.test/item',
+                                         'size': 1024, 'seeders': 88, 'leechers': 14}]
+        self.assertEqual(self.plugin.refresh_feed('first')['downloaded'], 1)
+        msg = self.plugin.post_message.call_args.kwargs['text']
+        for field in ('文件大小：1.5 KiB', '做种人数：0', '下载人数：14'):
+            self.assertIn(field, msg)
+        self.plugin._monitor.client.statistics.assert_called_once_with('qb', '1' * 40)
+        self.plugin.refresh_feed('first')
+        self.assertEqual(self.plugin.post_message.call_count, 1)
+
     def test_reload_during_submit_suppresses_notification_from_old_settings(self):
         config = {'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]}
         self.plugin.init_plugin(config)
@@ -138,15 +153,19 @@ class PluginTests(unittest.TestCase):
         self.plugin.post_message.assert_not_called()
 
     def test_read_and_transfer_errors_notify_once_per_new_failure(self):
-        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[self.feeds[0]]})
+        first = dict(self.feeds[0], retry_count=0)
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [first]})
         self.plugin.post_message = Mock()
         self.plugin._fetch = lambda _: False
-        self.plugin.refresh_feed('first')
+        for _ in range(2):
+            self.plugin.refresh_feed('first')
+        self.plugin.post_message.assert_not_called()
         self.plugin.refresh_feed('first')
         self.assertEqual(self.plugin.post_message.call_count, 1)
         self.assertIn('RSS 读取失败', self.plugin.post_message.call_args.kwargs['title'])
+        self.assertNotIn('文件大小', self.plugin.post_message.call_args.kwargs['text'])
         feed = self.plugin._feeds[0]
-        row = self.plugin._store.prepare(feed, {'title':'Fixture'}, 'https://site.test/task?passkey=private')
+        row = self.plugin._store.prepare(feed, {'title':'Fixture', 'size': 2048, 'seeders': 0}, 'https://site.test/task?passkey=private')
         self.plugin._store.finish(row, 'original-client', '7' * 40)
         self.plugin._monitor.client.inspect = lambda *a: {'7' * 40: ('error', '磁盘错误')}
         self.plugin.retry_pending()
@@ -154,6 +173,9 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.post_message.call_count, 2)
         self.assertIn('下载任务出错', self.plugin.post_message.call_args.kwargs['title'])
         self.assertIn('original-client', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('文件大小：2 KiB', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('做种人数：0', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('下载人数：未知', self.plugin.post_message.call_args.kwargs['text'])
         self.assertNotIn('passkey', str(self.plugin.post_message.call_args_list))
 
     def test_cron_and_interval_feeds_use_moviepilot_scheduler_and_keep_the_retry_job(self):

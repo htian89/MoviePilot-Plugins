@@ -166,6 +166,12 @@ def _policy_key(feed):
     return _digest(json.dumps(values, ensure_ascii=False))
 
 
+def _rss_number(value, minimum):
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and minimum <= value < 2**63 else None
+
+
 def _retry_time(failed_at, attempts, count, interval, enabled):
     if enabled and interval is not None and attempts <= count:
         return (datetime.fromisoformat(failed_at) + timedelta(minutes=interval)).isoformat()
@@ -226,6 +232,7 @@ class HistoryStore:
                 ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
                 ('retry_interval_minutes', 'INTEGER'), ('retry_enabled', 'INTEGER NOT NULL DEFAULT 1'),
                 ('next_retry_at', 'TEXT'), ('description', "TEXT NOT NULL DEFAULT ''"),
+                ('size', 'INTEGER'), ('seeders', 'INTEGER'), ('leechers', 'INTEGER'),
                 ('feed_url_hash', "TEXT NOT NULL DEFAULT ''"), ('retry_policy', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in columns:
@@ -260,6 +267,8 @@ class HistoryStore:
                 retry_count INTEGER NOT NULL, interval_minutes INTEGER NOT NULL,
                 history_id INTEGER, token TEXT, lease_until TEXT, PRIMARY KEY(feed_id,source)
             )""")
+            if 'failure_streak' not in {row['name'] for row in connection.execute('PRAGMA table_info(rss_reads)')}:
+                connection.execute('ALTER TABLE rss_reads ADD COLUMN failure_streak INTEGER NOT NULL DEFAULT 0')
             connection.execute('CREATE TABLE IF NOT EXISTS completed_transfers (download_id INTEGER PRIMARY KEY)')
 
     @contextmanager
@@ -327,6 +336,15 @@ class HistoryStore:
                 AND feed_url_hash=? AND retry_policy=? AND next_retry_at<=?
                 ORDER BY next_retry_at,id""", (feed['id'], _digest(feed['url']), _policy_key(feed), _now()))]
 
+    def notification_stats(self, record_id):
+        with self._connection() as db:
+            row = db.execute('SELECT status,torrent_hash,size,seeders,leechers FROM downloads WHERE id=?',
+                             (record_id,)).fetchone()
+        if not row:
+            return '', {}
+        stats = {key: row[key] for key in ('size', 'seeders', 'leechers') if row[key] is not None}
+        return row['torrent_hash'] if row['status'] == 'success' else '', stats
+
     def prepare(self, feed, item, url, *, rediscovered=True):
         """Claim a new or due URL atomically before contacting the downloader."""
         url = url.strip()
@@ -336,6 +354,8 @@ class HistoryStore:
         values = (str(feed['name']), str(item.get('title') or ''), str(item.get('description') or ''),
                   str(feed['downloader']), str(feed['save_path']), str(feed.get('tags') or ''),
                   str(feed.get('category') or ''))
+        stats = tuple(_rss_number(item.get(key), minimum=1 if key == 'size' else 0)
+                      for key in ('size', 'seeders', 'leechers'))
         with self._connection() as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
             now = _now()
@@ -380,16 +400,17 @@ class HistoryStore:
                         connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
                         return None
                 connection.execute("""UPDATE downloads SET feed_name=?,title=?,description=?,downloader=?,
-                    save_path=?,tags=?,category=?,status='submitting',hash_claimed=0,updated_at=?,
-                    message='',attempts=attempts+1,next_retry_at=NULL WHERE id=?""", values + (now, row['id']))
+                    save_path=?,tags=?,category=?,size=coalesce(?,size),seeders=coalesce(?,seeders),
+                    leechers=coalesce(?,leechers),status='submitting',hash_claimed=0,updated_at=?,
+                    message='',attempts=attempts+1,next_retry_at=NULL WHERE id=?""", values + stats + (now, row['id']))
                 return row['id']
             if not rediscovered or not feed.get('enabled', True):
                 return None
             cursor = connection.execute("""INSERT INTO downloads
-                (feed_name,title,description,downloader,save_path,tags,category,status,
+                (feed_name,title,description,downloader,save_path,tags,category,size,seeders,leechers,status,
                  url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy)
-                VALUES (?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
-                values + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
+                VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
+                values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
                           feed.get('retry_interval_minutes', 10), source, policy))
             return cursor.lastrowid
 
@@ -441,9 +462,11 @@ class HistoryStore:
                     self._replace_url(connection, owner, key, row['url'])
                     due = _retry_time(owner['updated_at'], owner['attempts'], row['retry_count'],
                                       row['retry_interval_minutes'], row['retry_enabled'])
-                    connection.execute("""UPDATE downloads SET title=?,description=?,retry_count=?,
+                    connection.execute("""UPDATE downloads SET title=?,description=?,size=coalesce(?,size),
+                        seeders=coalesce(?,seeders),leechers=coalesce(?,leechers),retry_count=?,
                         retry_interval_minutes=?,retry_enabled=?,retry_policy=?,feed_url_hash=?,next_retry_at=?
-                        WHERE id=?""", (row['title'], row['description'], row['retry_count'],
+                        WHERE id=?""", (row['title'], row['description'], row['size'], row['seeders'],
+                                        row['leechers'], row['retry_count'],
                                         row['retry_interval_minutes'], row['retry_enabled'], row['retry_policy'],
                                         row['feed_url_hash'], due, owner['id']))
                 else:
@@ -710,7 +733,7 @@ class RssEngine:
             counters['failed'] += 1
         if event and self.on_event:
             action, detail, downloader = event
-            self.on_event(feed, action, item['title'], detail, downloader)
+            self.on_event(feed, action, item['title'], detail, downloader, record_id=identifier)
 
     def _submit_reserved(self, feed, item, url, identifier, counters):
         try:

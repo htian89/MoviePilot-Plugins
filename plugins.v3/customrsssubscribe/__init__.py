@@ -23,7 +23,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.5.0'
+    plugin_version = '1.6.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -62,9 +62,21 @@ class CustomRssSubscribe(_PluginBase):
             self._enabled = False
         generation = self._generation
 
-        def on_event(feed, action, title, detail, downloader):
-            if self._current(generation) and self._notify_enabled and feed['notify']:
-                self._send_notification(feed, action, title, detail, downloader)
+        def on_event(feed, action, title, detail, downloader, *, record_id=None):
+            if not (self._current(generation) and self._notify_enabled and feed['notify']):
+                return
+            stats = None
+            if record_id is not None:
+                stats = {}
+                try:
+                    digest, stats = self._store.notification_stats(record_id)
+                    if digest:
+                        stats.update(self._monitor.client.statistics(downloader, digest))
+                except Exception:
+                    # Optional statistics must never suppress the notification or retry the download.
+                    pass
+            if self._current(generation):
+                self._send_notification(feed, action, title, detail, downloader, stats)
 
         try:
             helper = DownloaderHelper()
@@ -95,9 +107,13 @@ class CustomRssSubscribe(_PluginBase):
                                  current=lambda: self._current(generation), on_event=on_event)
         self._stopped = False
 
-    def _send_notification(self, feed, action, title, detail, downloader):
+    def _send_notification(self, feed, action, title, detail, downloader, stats):
         try:
             fields = [('订阅', feed['name']), ('条目', title), ('下载器', downloader), ('原因', detail)]
+            if stats is not None:
+                fields.extend([('文件大小', self._file_size(stats.get('size'))),
+                               ('做种人数', str(stats.get('seeders', '未知'))),
+                               ('下载人数', str(stats.get('leechers', '未知')))])
             lines = []
             for label, value in fields:
                 if value:
@@ -107,6 +123,15 @@ class CustomRssSubscribe(_PluginBase):
             self.post_message(mtype=MessageType.Plugin, title=f'{self.plugin_name} · {action}', text='\n'.join(lines))
         except Exception:
             logger.error(f'{self.plugin_name}：发送通知失败，请检查 MoviePilot 插件消息渠道')
+
+    @staticmethod
+    def _file_size(size):
+        if not size:
+            return '未知'
+        for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
+            if size < 1024 or unit == 'EiB':
+                return f"{size:.2f}".rstrip('0').rstrip('.') + ' ' + unit
+            size /= 1024
 
     @staticmethod
     def _integer(value, default, low, high):

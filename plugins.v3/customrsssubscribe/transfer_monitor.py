@@ -134,7 +134,7 @@ class TransferMonitor:
                 return row['id']
             self._log_failure(db, identifier, attempt, now, detail)
         if self.on_event is not None:
-            self.on_event(feed, '下载任务出错', task['title'], detail, task['downloader'])
+            self.on_event(feed, '下载任务出错', task['title'], detail, task['downloader'], record_id=task['id'])
         return False
 
     @staticmethod
