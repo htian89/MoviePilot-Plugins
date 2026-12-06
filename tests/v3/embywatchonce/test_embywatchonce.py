@@ -172,6 +172,12 @@ def test_disabling_during_read_cancels_write(setup_plugin):
     http.post_res.assert_not_called()
 
 
+def form_nodes(items):
+    for node in items:
+        yield node
+        yield from form_nodes(node.get("content", []))
+
+
 def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
     import json
 
@@ -189,7 +195,13 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
     )
     form, defaults = p.get_form()
     assert "ga-5" in form[0]["props"]["class"].split()
-    fields = form[0]["content"]
+    switch_row, scope, rules, emby = form[0]["content"]
+    assert [group["props"]["aria-label"] for group in (scope, rules, emby)] == ["适用账号", "播放规则", "Emby 端设置"]
+    assert [n["props"].get("model") for n in form_nodes([scope]) if n["component"] == "VSelect"] == [None, "target"]
+    assert [n["props"]["model"] for n in form_nodes([rules]) if n["component"] in ("VSelect", "VTextField")] == [
+        "completion_mode", "progress_percent", "required_plays", "delay_minutes",
+    ]
+    fields = list(form_nodes(form))
     servers_field, users_field, rules_field = [f["props"] for f in fields if f["component"] == "VSelect"]
     assert servers_field["items"] == ["客厅"]
     assert servers_field["multiple"] and users_field["multiple"]
@@ -208,10 +220,10 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
         "enabled": False, "servers": [], "target": [], "delay_minutes": 0, "notify": False,
         "completion_mode": "watched", "progress_percent": 90, "required_plays": 1,
     }
-    switches = fields[0]["content"]
+    switches = switch_row["content"]
     assert [f["props"]["model"] for f in switches] == ["enabled", "notify"]
     assert all(f["component"] == "VSwitch" for f in switches)
-    by_model = {f["props"].get("model"): f["props"] for f in [*fields, *switches]}
+    by_model = {f["props"]["model"]: f["props"] for f in fields if "model" in f.get("props", {})}
     assert by_model["progress_percent"]["min"] == 1 and by_model["progress_percent"]["max"] == 100
     assert by_model["required_plays"]["min"] == by_model["required_plays"]["step"] == 1
     assert by_model["required_plays"]["label"] == "允许播放次数"
@@ -232,13 +244,14 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
         response([{"Id": "abc", "Name": "小明"}, {"Id": "off", "Policy": {"IsDisabled": True}}]),
         response([{"Id": "abc", "Name": "小华"}]),
     ]
-    fields = p.get_form()[0][0]["content"]
-    guide = next(f for f in fields if "标签限制模式" in f.get("text", ""))
-    assert "屏蔽带有这些标签的项目" in guide["text"]
-    assert "家长控制" in guide["text"]
-    assert "保存" in guide["text"]
-    assert guide["props"]["v-show"] == "Array.isArray(target) && target.length > 0"
-    tags = [f["props"] for f in fields if f["props"].get("readonly")]
+    emby = p.get_form()[0][0]["content"][-1]
+    guides = [n for n in form_nodes([emby]) if n["component"] == "details"]
+    assert len(guides) == 2
+    assert "家长控制" in str(guides[0]) and "屏蔽带有这些标签的项目" in str(guides[0])
+    assert "保存" in str(guides[0]) and "item.markplayed" in str(guides[1])
+    assert guides[0]["props"]["v-show"] == "Array.isArray(target) && target.length > 0"
+    assert all(not guide["props"].get("open") for guide in guides)
+    tags = [n["props"] for n in emby["content"] if n.get("props", {}).get("readonly")]
     assert len(tags) == 2
     for field, server, name in zip(tags, ["客厅", second], ["小明", "小华"], strict=True):
         assert server in field["label"] and name in field["label"]
@@ -254,15 +267,16 @@ def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plug
     p.update_config({"target": ["客厅|abc"], "enabled": False})
     http.get_res.return_value = response(status=503)
     form, defaults = p.get_form()
-    fields = form[0]["content"]
+    fields = list(form_nodes(form))
     assert defaults["servers"] == ["客厅"]
-    select = next(f["props"] for f in fields if f["props"].get("model") == "target")
+    select = next(f["props"] for f in fields if f.get("props", {}).get("model") == "target")
     options, _ = json.JSONDecoder().raw_decode(select["items"][2:].lstrip())
     assert [(item["title"], item["value"]) for item in options] == [("客厅 / abc", "客厅|abc")]
-    tag, = [f["props"] for f in fields if f["props"].get("readonly")]
+    tag, = [f["props"] for f in fields if f.get("props", {}).get("readonly")]
     assert "客厅" in tag["label"] and "abc" in tag["label"]
     assert tag["model-value"] == "MP-WatchOnce-abc"
-    assert any(f["props"].get("type") == "warning" for f in fields)
+    scope = form[0]["content"][1]
+    assert any(n.get("props", {}).get("type") == "warning" for n in form_nodes([scope]))
 
 
 @pytest.mark.parametrize("kind,item_id,parsed_id", [("Episode", "27", "10"), ("Movie", "51", "51")])
