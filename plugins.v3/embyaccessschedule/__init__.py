@@ -19,9 +19,10 @@ _LOADED = object()
 class EmbyAccessSchedule(_PluginBase):
     plugin_name = "Emby 播放时段控制"
     plugin_desc = "为每个 Emby 用户按分钟设置每周播放时段，支持网格拖选，按北京时间自动启用或禁用账号。"
-    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.2.2"
-    plugin_author = "EmbyAccessSchedule Contributors"
+    plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
+    plugin_version = "1.2.3"
+    plugin_author = "htian89"
+    author_url = "https://github.com/htian89"
     plugin_config_prefix = "embyaccessschedule_"
     plugin_order = 18
     auth_level = 1
