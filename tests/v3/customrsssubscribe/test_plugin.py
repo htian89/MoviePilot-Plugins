@@ -6,6 +6,8 @@ import sqlite3
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -53,8 +55,17 @@ class PluginTests(unittest.TestCase):
         spec.loader.exec_module(plugin)
         self.plugin_module=plugin
         self.plugin=plugin.CustomRssSubscribe()
+        self.addCleanup(self.plugin.stop_service)
+        self.enterContext(patch.object(plugin.SwarmNotifications, 'TIMEOUT', .3))
+        self.enterContext(patch.object(plugin.SwarmNotifications, 'POLL_INTERVAL', .025))
         self.feeds=[{'id':'first','name':'A','url':'https://example.test/a','interval_minutes':5,'downloader':'qb','save_path':'/data/a'},
                     {'id':'second','name':'B','url':'https://example.test/b','interval_minutes':17,'downloader':'tr','save_path':'/data/b'}]
+
+    def wait_for_messages(self, count):
+        deadline = time.monotonic() + 1.5
+        while self.plugin.post_message.call_count < count and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertEqual(self.plugin.post_message.call_count, count)
 
     def test_install_defaults_cannot_start_downloads(self):
         self.plugin.init_plugin()
@@ -85,6 +96,7 @@ class PluginTests(unittest.TestCase):
                                         'link':'https://site.test/new?passkey=private'}]
         self.plugin._submit = lambda *a: ('qb', '2' * 40)
         self.assertEqual(self.plugin.run(feed_id='first')['results']['first']['downloaded'], 1)
+        self.wait_for_messages(1)
         message = self.plugin.post_message.call_args.kwargs
         self.assertEqual(message['mtype'], 'Plugin')
         self.assertIn('新增下载', message['title'])
@@ -121,7 +133,7 @@ class PluginTests(unittest.TestCase):
         item, = self.plugin.history()['items']
         self.assertEqual((item['status'], item['attempts']), ('success', 2))
         self.assertEqual(self.plugin._submit.call_count, 2)
-        self.assertEqual(self.plugin.post_message.call_count, 2)
+        self.wait_for_messages(2)
         self.assertIn('新增下载', self.plugin.post_message.call_args.kwargs['title'])
 
     def test_download_notification_prefers_client_data_and_falls_back_to_rss(self):
@@ -130,14 +142,90 @@ class PluginTests(unittest.TestCase):
         self.plugin._monitor.client.statistics = Mock(return_value={'size': 1536, 'seeders': 0})
         self.plugin._submit = lambda *a: ('qb', '1' * 40)
         self.plugin._fetch = lambda _: [{'title': 'Fixture', 'link': 'https://site.test/item',
-                                         'size': 1024, 'seeders': 88, 'leechers': 14}]
+                                         'size': 1024, 'leechers': 14}]
         self.assertEqual(self.plugin.refresh_feed('first')['downloaded'], 1)
+        self.wait_for_messages(1)
         msg = self.plugin.post_message.call_args.kwargs['text']
         for field in ('文件大小：1.5 KiB', '做种人数：0', '下载人数：14'):
             self.assertIn(field, msg)
-        self.plugin._monitor.client.statistics.assert_called_once_with('qb', '1' * 40)
+        self.assertEqual(self.plugin._monitor.client.statistics.call_args.args, ('qb', '1' * 40))
         self.plugin.refresh_feed('first')
         self.assertEqual(self.plugin.post_message.call_count, 1)
+
+    def test_counts_arrive_on_second_read_without_delaying_other_downloads(self):
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]})
+        self.plugin.post_message = Mock()
+        both_submitted = threading.Event()
+        seed = 'a' * 40
+        def submit(feed, item, url, generation):
+            if item['title'] == 'second':
+                both_submitted.set()
+                return 'qb', 'b' * 40
+            return 'qb', seed
+        self.plugin._submit = submit
+        self.plugin._fetch = lambda _: [{'title': n, 'link': 'https://site.test/' + n} for n in ('first','second')]
+        self.plugin._monitor.client.statistics = Mock(side_effect=lambda downloader, digest, **kw:
+            {'size': 1024, 'seeders': 5, 'leechers': 0} if both_submitted.is_set() else {'size': 1024})
+        self.assertEqual(self.plugin.refresh_feed('first')['downloaded'], 2)
+        self.wait_for_messages(2)
+        self.assertTrue(all('下载人数：0' in call.kwargs['text'] and '做种人数：5' in call.kwargs['text']
+                            for call in self.plugin.post_message.call_args_list))
+
+    def test_blocked_statistics_sends_once_at_deadline_with_partial_rss_data(self):
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]})
+        self.plugin.post_message = Mock()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def blocked(*args, on_partial):
+            on_partial({'size': 2048, 'seeders': 3})
+            release.wait(2)
+            return {'seeders': 77, 'leechers': 4}
+        self.plugin._monitor.client.statistics = Mock(side_effect=blocked)
+        self.plugin._fetch = lambda _: [{'title':'fixture', 'link':'https://site.test/item', 'seeders': 0}]
+        self.plugin._submit = lambda *a: ('qb', 'a' * 40)
+        self.plugin.refresh_feed('first')
+        self.wait_for_messages(1)
+        self.assertIn('做种人数：3', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('文件大小：2 KiB', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('下载人数：暂未上报', self.plugin.post_message.call_args.kwargs['text'])
+        release.set()
+        time.sleep(0.05)
+        self.assertEqual(self.plugin.post_message.call_count, 1)
+
+    def test_complete_rss_counts_send_immediately_without_a_tracker_query(self):
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]})
+        self.plugin.post_message = Mock()
+        self.plugin._monitor.client.statistics = Mock()
+        self.plugin._submit = lambda *a: ('qb', '1' * 40)
+        self.plugin._fetch = lambda _: [{'title': 'fixture', 'link': 'https://site.test/m',
+                                         'seeders': 0, 'leechers': 0, 'size': 1}]
+        self.plugin.refresh_feed('first')
+        self.plugin.post_message.assert_called_once()
+        self.plugin._monitor.client.statistics.assert_not_called()
+        msg = self.plugin.post_message.call_args.kwargs['text']
+        self.assertIn('做种人数：0', msg)
+        self.assertIn('下载人数：0', msg)
+
+    def test_disabling_notifications_cancels_pending_message(self):
+        cfg = {'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]}
+        self.plugin.init_plugin(cfg)
+        querying, release, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def pending(*args, **kwargs):
+            querying.set()
+            release.wait(2)
+            finished.set()
+            return {'seeders': 7, 'leechers': 0}
+        self.plugin.post_message = Mock()
+        self.plugin._monitor.client.statistics = pending
+        self.plugin._submit = lambda *a: ('qb', '1' * 40)
+        self.plugin._fetch = lambda _: [{'title': 'fixture', 'link': 'https://site.test/m'}]
+        self.plugin.refresh_feed('first')
+        self.assertTrue(querying.wait(1))
+        self.plugin.init_plugin(dict(cfg, notify=False))
+        release.set()
+        self.assertTrue(finished.wait(1))
+        self.plugin.post_message.assert_not_called()
 
     def test_reload_during_submit_suppresses_notification_from_old_settings(self):
         config = {'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]}
@@ -170,12 +258,12 @@ class PluginTests(unittest.TestCase):
         self.plugin._monitor.client.inspect = lambda *a: {'7' * 40: ('error', '磁盘错误')}
         self.plugin.retry_pending()
         self.plugin.retry_pending()
-        self.assertEqual(self.plugin.post_message.call_count, 2)
+        self.wait_for_messages(2)
         self.assertIn('下载任务出错', self.plugin.post_message.call_args.kwargs['title'])
         self.assertIn('original-client', self.plugin.post_message.call_args.kwargs['text'])
         self.assertIn('文件大小：2 KiB', self.plugin.post_message.call_args.kwargs['text'])
         self.assertIn('做种人数：0', self.plugin.post_message.call_args.kwargs['text'])
-        self.assertIn('下载人数：未知', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertIn('下载人数：暂未上报', self.plugin.post_message.call_args.kwargs['text'])
         self.assertNotIn('passkey', str(self.plugin.post_message.call_args_list))
 
     def test_cron_and_interval_feeds_use_moviepilot_scheduler_and_keep_the_retry_job(self):

@@ -81,12 +81,14 @@ class TransferClient:
             kind = service.type
             if kind == 'qbittorrent':
                 client = service.instance.qbc
-                rows = client.torrents_info(torrent_hashes=query)
+                options = {'requests_args': {'timeout': 2}} if statistics else {}
+                rows = client.torrents_info(torrent_hashes=query, **options)
             elif kind == 'transmission':
                 client = service.instance.trc
                 fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
                           else ['hashString', 'status', 'error', 'percentDone'])
-                rows = client.get_torrents(ids=query, arguments=fields)
+                options = {'timeout': 2} if statistics else {}
+                rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
                 raise ValueError
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
@@ -115,10 +117,35 @@ class TransferClient:
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
 
-    def statistics(self, downloader, torrent_hash):
-        _, _, matched = self._lookup(downloader, [torrent_hash], statistics=True)
-        _, stats = matched.get(torrent_hash.lower(), (None, None))
-        return stats or {}
+    def statistics(self, downloader, torrent_hash, *, on_partial=None):
+        kind, client, matched = self._lookup(downloader, [torrent_hash], statistics=True)
+        task_hash, stats = matched.get(torrent_hash.lower(), (None, None))
+        if not task_hash or stats is None:
+            return {}
+        if kind != 'qbittorrent':
+            return stats
+        # The torrent summary may show 0/0 before the tracker has replied.
+        missing = {key: field for key, field in (('seeders', 'num_seeds'), ('leechers', 'num_leeches'))
+                   if not stats.get(key)}
+        if not missing:
+            return stats
+        for key in missing:
+            stats.pop(key, None)
+        if on_partial and on_partial(stats):
+            return stats
+        try:
+            trackers = client.torrents_trackers(torrent_hash=task_hash, requests_args={'timeout': 2})
+        except Exception:
+            return stats
+        for tracker in trackers:
+            if tracker.get('status') != 2 or not tracker.get('url', '').startswith(
+                    ('http://', 'https://', 'udp://', 'ws://', 'wss://')):
+                continue
+            for key, field in missing.items():
+                count = tracker.get(field)
+                if type(count) is int and count >= 0:
+                    stats[key] = max(stats.get(key, 0), count)
+        return stats
 
     def inspect(self, downloader, hashes):
         requested = list(hashes)

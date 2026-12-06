@@ -15,6 +15,7 @@ from .downloader import DownloaderAdapter
 from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, parse_feeds
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
+from .swarm_notifications import SwarmNotifications
 from .transfer import TransferClient
 from .transfer_monitor import TransferMonitor
 
@@ -23,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.6.0'
+    plugin_version = '1.6.1'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -62,21 +63,31 @@ class CustomRssSubscribe(_PluginBase):
             self._enabled = False
         generation = self._generation
 
+        notifications = SwarmNotifications() if self._notify_enabled else None
+        self._swarm_notifications = notifications
+
         def on_event(feed, action, title, detail, downloader, *, record_id=None):
-            if not (self._current(generation) and self._notify_enabled and feed['notify']):
+            if not (notifications and self._current(generation) and feed['notify']):
                 return
-            stats = None
-            if record_id is not None:
-                stats = {}
-                try:
-                    digest, stats = self._store.notification_stats(record_id)
-                    if digest:
-                        stats.update(self._monitor.client.statistics(downloader, digest))
-                except Exception:
-                    # Optional statistics must never suppress the notification or retry the download.
-                    pass
-            if self._current(generation):
-                self._send_notification(feed, action, title, detail, downloader, stats)
+
+            def send(stats):
+                if self._current(generation):
+                    self._send_notification(feed, action, title, detail, downloader, stats)
+
+            if record_id is None:
+                send(None)
+                return
+            try:
+                digest, stats = self._store.notification_stats(record_id)
+            except Exception:
+                digest, stats = '', {}
+            if digest:
+                def read(on_partial):
+                    return transfer_client.statistics(downloader, digest, on_partial=on_partial)
+
+                notifications.notify(stats, read, send)
+            else:
+                send(stats)
 
         try:
             helper = DownloaderHelper()
@@ -94,7 +105,8 @@ class CustomRssSubscribe(_PluginBase):
                 self._store.configure_retries(feed)
             self._reads = FeedReads(self._store, on_event=on_event)
             self._reads.configure(active)
-            self._monitor = TransferMonitor(self._store, TransferClient(helper), on_event=on_event)
+            transfer_client = TransferClient(helper)
+            self._monitor = TransferMonitor(self._store, transfer_client, on_event=on_event)
             self._monitor.configure(active)
         except Exception:
             self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
@@ -112,8 +124,8 @@ class CustomRssSubscribe(_PluginBase):
             fields = [('订阅', feed['name']), ('条目', title), ('下载器', downloader), ('原因', detail)]
             if stats is not None:
                 fields.extend([('文件大小', self._file_size(stats.get('size'))),
-                               ('做种人数', str(stats.get('seeders', '未知'))),
-                               ('下载人数', str(stats.get('leechers', '未知')))])
+                               ('做种人数', str(stats.get('seeders', '暂未上报'))),
+                               ('下载人数', str(stats.get('leechers', '暂未上报')))])
             lines = []
             for label, value in fields:
                 if value:
@@ -255,6 +267,10 @@ class CustomRssSubscribe(_PluginBase):
         # are short lived; no shared connection is closed beneath an active job.
         self._stopped = True
         self._generation = getattr(self, '_generation', 0) + 1
+        notifications = getattr(self, '_swarm_notifications', None)
+        if notifications:
+            notifications.close()
+            self._swarm_notifications = None
 
     def get_api(self):
         return [
