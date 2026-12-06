@@ -19,9 +19,9 @@ from .transfer_monitor import TransferMonitor
 
 class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
-    plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
+    plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.4.0'
+    plugin_version = '1.4.1'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'

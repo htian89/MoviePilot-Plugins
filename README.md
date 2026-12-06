@@ -2,7 +2,7 @@
 
 **Emby 影视防重播**支持为多个 Emby 用户分别限制电影和单集重播。可按播放进度或已看状态累计完成次数，达到设定次数后立即或延迟屏蔽，并可开启消息通知。[插件配置说明](plugins.v3/embywatchonce/README.md)
 
-**多源 RSS 自动下载**　本插件仅供个人使用，不建议安装。支持按 RSS 分别设置刷新周期、过滤关键词、下载器和目录，自动下载匹配条目并记录去重历史。[插件配置说明](plugins.v3/customrsssubscribe/README.md)
+**多源 RSS 自动下载**　定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。[插件配置说明](plugins.v3/customrsssubscribe/README.md)
 
 ## 在 MoviePilot V3 中安装
 
