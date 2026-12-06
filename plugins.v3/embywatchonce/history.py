@@ -57,7 +57,55 @@ def read_legacy_history(logfile: Path, limit: int) -> list[dict]:
     return records
 
 
-def history_page(history: list[dict], timezone_name: str) -> list[dict]:
+def _replay_action(record: dict, plugin_id: str) -> dict:
+    menu = {
+        "component": "VMenu",
+        "props": {"activator": "parent", "location": "bottom end", "close-on-content-click": True},
+        "content": [
+            {
+                "component": "VCard",
+                "props": {"title": "删除并允许重播？", "max-width": 360},
+                "content": [
+                    {
+                        "component": "VCardText",
+                        "text": f"将「{record['server']}」上「{record['account']}」的《{record['title']}》设为未看，"
+                        "移除该账号的屏蔽标签并删除这条记录。",
+                    },
+                    {
+                        "component": "VCardActions",
+                        "content": [
+                            {"component": "VBtn", "text": "取消"},
+                            {
+                                "component": "VBtn",
+                                "props": {"color": "error", "variant": "tonal"},
+                                "text": "删除并允许重播",
+                                "events": {
+                                    "click": {
+                                        "method": "post",
+                                        "api": f"plugin/{plugin_id}/history/{record['record_id']}/replay",
+                                    }
+                                },
+                            },
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    return {
+        "component": "td",
+        "content": [
+            {
+                "component": "VBtn",
+                "text": "删除",
+                "props": {"size": "small", "variant": "text", "color": "error"},
+                "content": [menu],
+            }
+        ],
+    }
+
+
+def history_page(history: list[dict], timezone_name: str, plugin_id: str) -> list[dict]:
     if not history:
         return [
             {
@@ -68,7 +116,7 @@ def history_page(history: list[dict], timezone_name: str) -> list[dict]:
         ]
 
     zone = ZoneInfo(timezone_name)
-    headings = ("打标时间", "影视名称", "类型", "Emby 账号", "服务器", "标记方式", "屏蔽标签")
+    headings = ("打标时间", "影视名称", "类型", "Emby 账号", "服务器", "标记方式", "屏蔽标签", "操作")
     rows = []
     for record in history:
         values = (
@@ -80,7 +128,9 @@ def history_page(history: list[dict], timezone_name: str) -> list[dict]:
             record["mode"],
             record["tag"],
         )
-        rows.append({"component": "tr", "content": [{"component": "td", "text": value} for value in values]})
+        cells = [{"component": "td", "text": value} for value in values]
+        cells.append(_replay_action(record, plugin_id))
+        rows.append({"component": "tr", "content": cells})
     return [
         {
             "component": "VCard",

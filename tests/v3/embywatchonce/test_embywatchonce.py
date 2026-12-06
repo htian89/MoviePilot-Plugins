@@ -505,7 +505,7 @@ def history_rows(plugin):
             yield from nodes(node.get("content", []))
 
     tables = [n for n in nodes(plugin.get_page()) if n["component"] == "tbody"]
-    return [[cell["text"] for cell in row["content"]] for table in tables for row in table["content"]]
+    return [[cell["text"] for cell in row["content"] if "text" in cell] for table in tables for row in table["content"]]
 
 
 def test_history_lists_confirmed_tag_once_and_survives_reload(setup_plugin):
@@ -626,3 +626,164 @@ def test_old_log_for_unavailable_server_still_shows_ids(setup_plugin, monkeypatc
     row, = history_rows(p)
     assert all(v in row for v in ("旧服务器", "abc", "条目 51", "旧版日志"))
     http.get_res.assert_not_called()
+
+
+@pytest.fixture
+def replay_case(setup_plugin):
+    """模拟 Emby 用该用户的专属标签屏蔽条目，并保留另一用户的标签。"""
+    p, http, _ = setup_plugin
+    record = {"time": 1000, "server": "客厅", "account": "小明", "item_id": "27",
+              "title": "归来", "type": "单集", "mode": "旧版日志", "tag": "MP-WatchOnce-abc"}
+    p.save_data("history", [record, {**record, "account": "小李", "tag": "MP-WatchOnce-def"}])
+    config = {"enabled": True, "target": ["客厅|abc", "客厅|def"]}
+    p.init_plugin(config)
+    tags = {"MP-WatchOnce-abc": "101", "MP-WatchOnce-def": "102", "家庭": "103"}
+    state = {"played": True, "tags": tags, "fail_unplayed": False, "fail_remove": False, "server_id": "nas1"}
+    writes = []
+
+    def get(url, **kwargs):
+        path = url.split("/emby/")[1]
+        detail = {**EPISODE, "ServerId": state["server_id"],
+                  "TagItems": [{"Id": i, "Name": k} for k, i in tags.items()],
+                  "UserData": {"Played": state["played"]}}
+        if path == "Users/abc":
+            return response({"Id": "abc", "ServerId": "nas1", "Name": "小明"})
+        if path.startswith("Items?Ids=27"):
+            return response({"Items": [detail]})
+        assert path.split("?")[0] == "Users/abc/Items/27"
+        if "MP-WatchOnce-abc" in tags:
+            return response(status=404)
+        return response(detail)
+
+    def post(url, json, **kwargs):
+        path = url.split("/emby/")[1]
+        writes.append(path)
+        if path == "Items/27/Tags/Delete":
+            assert [pair["Name"] for pair in json["Tags"]] == ["MP-WatchOnce-abc"]
+            if state["fail_remove"]:
+                return response(status=403)
+            tags.pop("MP-WatchOnce-abc", None)
+        elif path == "Users/abc/PlayedItems/27/Delete":
+            if state["fail_unplayed"]:
+                return response(status=403)
+            state["played"] = False
+        else:
+            assert path == "Items/27/Tags/Add"
+            assert json["Tags"][0]["Name"] == "MP-WatchOnce-abc"
+            tags["MP-WatchOnce-abc"] = "101"
+        return response(status=204)
+
+    http.get_res.side_effect, http.post_res.side_effect = get, post
+    return p, state, writes, config
+
+
+def test_replay_migrates_existing_rows_and_delete_button_targets_one_record(replay_case):
+    p, state, writes, config = replay_case
+    records = p.get_data("history")
+    ids = [row["record_id"] for row in records]
+    assert len(set(ids)) == 2
+    p.init_plugin(config)
+    assert ids == [row["record_id"] for row in p.get_data("history")]
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            yield from walk(node.get("content", []))
+    rows = next(n for n in walk(p.get_page()) if n["component"] == "tbody")["content"]
+    for row, record in zip(rows, records, strict=True):
+        actions = list(walk([row["content"][-1]]))
+        button, = [a for a in actions if a.get("events")]
+        assert button["events"]["click"] == {
+            "method": "post", "api": f"plugin/EmbyWatchOnce/history/{record['record_id']}/replay",
+        }
+        assert any("删除" in str(a.get("text", "")) and "events" not in a for a in actions)
+        assert any(record["account"] in str(a.get("text", "")) and "归来" in a["text"] for a in actions)
+    assert p.replay(ids[0])["success"]
+    assert p.get_data("history") == [records[1]]
+    assert state["played"] is False
+    assert set(state["tags"]) == {"家庭", "MP-WatchOnce-def"}
+    assert writes == ["Items/27/Tags/Delete", "Users/abc/PlayedItems/27/Delete"]
+    assert p.replay(ids[0])["success"]
+    p.on_playback_stop(event())
+    assert len(writes) == 2
+    state["played"] = True
+    p.on_playback_stop(event())
+    assert writes[-1] == "Items/27/Tags/Add"
+    assert p.get_data("history")[0]["record_id"] not in ids
+    p.replay(ids[0])
+    assert state["played"] is True
+
+
+@pytest.mark.parametrize("failure", ["fail_remove", "fail_unplayed"])
+def test_failed_replay_retains_record_and_can_retry(replay_case, failure):
+    from fastapi import HTTPException
+
+    p, state, _, _ = replay_case
+    rid = p.get_data("history")[0]["record_id"]
+    state[failure] = True
+    with pytest.raises(HTTPException):
+        p.replay(rid)
+    assert len(p.get_data("history")) == 2
+    assert "MP-WatchOnce-abc" in state["tags"]
+    state[failure] = False
+    assert p.replay(rid)["success"]
+    assert len(p.get_data("history")) == 1
+
+
+def test_replay_cancels_only_matching_delayed_task(replay_case, monkeypatch):
+    p, _, _, _ = replay_case
+    monkeypatch.setattr(p, "_schedule_next", lambda: None)
+    a = plugin_module._Item("客厅", "abc", "27", "Episode", "nas1")
+    b = plugin_module._Item("客厅", "def", "27", "Episode", "nas1")
+    p._queue_item(a, 300)
+    p._queue_item(b, 600)
+    p.replay(p.get_data("history")[0]["record_id"])
+    assert list(p._pending) == [b]
+    assert [row["user"] for row in p.get_data("pending")] == ["def"]
+    p.init_plugin({})
+
+
+def test_replay_refuses_changed_server_identity(replay_case):
+    from fastapi import HTTPException
+
+    p, state, writes, _ = replay_case
+    state["server_id"] = "other"
+    with pytest.raises(HTTPException):
+        p.replay(p.get_data("history")[0]["record_id"])
+    assert not writes
+    assert len(p.get_data("history")) == 2
+
+
+def test_replay_route_requires_active_admin_and_post(replay_case):
+    from app.api.dependencies.auth import get_current_user
+    from fastapi import FastAPI, Header, HTTPException
+    from fastapi.testclient import TestClient
+
+    p, state, writes, _ = replay_case
+    route, = p.get_api()
+    assert route["auth"] == "bear"
+    app = FastAPI()
+    def current_user(role: str = Header(default="")):
+        if not role:
+            raise HTTPException(401)
+        return SimpleNamespace(is_active=role != "inactive", is_superuser=role == "admin")
+    app.dependency_overrides[get_current_user] = current_user
+    app.add_api_route(route["path"], route["endpoint"], methods=route["methods"], dependencies=route["dependencies"])
+    rid = p.get_data("history")[0]["record_id"]
+    path = f"/history/{rid}/replay"
+    with TestClient(app) as client:
+        assert client.get(path, headers={"role": "admin"}).status_code == 405
+        assert client.post(path).status_code == 401
+        assert client.post(path, headers={"role": "normal"}).status_code == 403
+        assert client.post(path, headers={"role": "inactive"}).status_code == 401
+        assert not writes
+        assert client.post(path, headers={"role": "admin"}).json()["success"]
+        assert state["played"] is False
+
+
+def test_replay_handles_already_unlocked_record_without_resetting_progress(replay_case):
+    p, state, writes, _ = replay_case
+    state["tags"].pop("MP-WatchOnce-abc")
+    state["played"] = False
+    assert p.replay(p.get_data("history")[0]["record_id"])["success"]
+    assert not writes
+    assert len(p.get_data("history")) == 1
