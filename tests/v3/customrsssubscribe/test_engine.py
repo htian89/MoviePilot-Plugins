@@ -426,6 +426,96 @@ class EngineTests(unittest.TestCase):
         row, = self.store.query()['items']
         self.assertEqual((row['attempts'], len(row['attempt_log']), row['next_retry_at']), (2, 2, None))
 
+    def test_detail_id_survives_url_rotation_restart_and_forgetting(self):
+        config = feed()
+        first = 'https://rss.invalid/download.php?downhash=first'
+        second = 'https://rss.invalid/download.php?downhash=second'
+        entry = {'title': 'Release', 'link': 'https://rss.invalid/details.php?id=123'}
+        owner = self.store.prepare(config, entry, first)
+        self.store.claim_hash(first, 'ab' * 20)
+        self.store.finish(owner, 'qB', 'ab' * 20)
+        store = self.engine.HistoryStore(self.db)
+        calls = []
+        def fetch_torrent(feed, item, url):
+            calls.append(url)
+            raise self.engine.SubmissionRejected()
+        runner = self.engine.RssEngine(store, lambda _: [dict(entry, enclosure=second)], fetch_torrent)
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.assertEqual(runner.retry_due(config)['seen'], 0)
+        self.assertEqual((calls, store.query()['total']), ([], 1))
+        self.assertEqual(store.delete_history(owner), 1)
+        self.assertEqual(runner.refresh(config)['failed'], 1)
+        self.assertEqual(calls, [second])
+
+    def test_legacy_success_learns_detail_from_known_url_or_verified_hash_alias(self):
+        for identity, mode in enumerate(('original', 'known-alias', 'new-alias'), 1):
+            with self.subTest(mode=mode):
+                entry = {'title': 'Same title', 'link': f'https://rss.invalid/details.php?id={identity}'}
+                original = f'https://rss.invalid/download.php?downhash=old{identity}'
+                renewed = original + '-renewed'
+                digest = str(identity) * 40
+                record = self.store.prepare(feed(), {'title': 'Same title'}, original)
+                self.store.claim_hash(original, digest)
+                self.store.finish(record, 'qB', digest)
+                if mode != 'original':
+                    item = entry if mode == 'new-alias' else {'title': 'Same title'}
+                    self.store.prepare(feed(), item, renewed)
+                    with self.assertRaises(self.engine.DuplicateTorrent):
+                        self.store.claim_hash(renewed, digest)
+                known = original if mode == 'original' else renewed
+                self.assertIsNone(self.store.prepare(feed(), entry, known))
+                self.assertIsNone(self.store.prepare(feed(), entry, renewed + '-again'))
+                self.assertEqual(self.store.query()['total'], identity)
+
+    def test_legacy_success_supersedes_a_rotated_url_waiting_for_metadata_retry(self):
+        first, second = ('https://rss.invalid/download.php?downhash=' + key for key in ('old', 'new'))
+        entry = {'title': 'Release', 'link': 'https://rss.invalid/details.php?id=77'}
+        original = self.store.prepare(feed(), {'title': 'Release'}, first)
+        self.store.finish(original, 'qB', 'ab' * 20)
+        failed = self.store.prepare(feed(), entry, second)
+        self.store.fail(failed, 'test failure')
+        self.assertIsNone(self.store.prepare(feed(), entry, first))
+        self.assertIsNone(self.store.query(status='failed')['items'][0]['next_retry_at'])
+        self.now.return_value = '2026-02-01T00:00:00+00:00'
+        self.assertIsNone(self.store.prepare(feed(), entry, second + '-again'))
+        self.assertEqual(self.store.due_items(feed()), [])
+
+    def test_rotating_url_uses_latest_link_with_original_pre_hash_retry_budget(self):
+        config = feed(retry_count=1, retry_interval_minutes=1)
+        entry = {'title': 'Release', 'link': 'https://rss.invalid/details.php?id=321'}
+        first = 'https://rss.invalid/download.php?downhash=first'
+        second = 'https://rss.invalid/download.php?downhash=second'
+        record = self.store.prepare(config, entry, first)
+        self.store.fail(record, 'test failure')
+        self.assertIsNone(self.store.prepare(config, entry, second))
+        self.now.return_value = '2026-01-01T00:01:00+00:00'
+        calls = []
+        def submit(feed, item, url):
+            calls.append(url)
+            raise self.engine.SubmissionRejected()
+        runner = self.engine.RssEngine(self.store, lambda _: [], submit)
+        self.assertEqual(runner.retry_due(config)['failed'], 1)
+        self.assertEqual(calls, [second])
+        self.assertIsNone(self.store.prepare(config, entry, second + '-again'))
+        self.assertEqual(self.store.query()['total'], 1)
+
+    def test_unrelated_links_and_distinct_detail_ids_do_not_deduplicate_by_title(self):
+        config = feed()
+        for n, link in enumerate(('https://rss.invalid/details.php?id=1', 'https://rss.invalid/details.php?id=2',
+                                  'https://rss.invalid/', 'https://rss.invalid/',
+                                  'https://other.invalid/details.php?id=1', 'https://other.invalid/details.php?id=1')):
+            url = f'https://rss.invalid/download.php?downhash={n}'
+            record = self.store.prepare(config, {'title': 'Release', 'link': link}, url)
+            self.assertIsNotNone(record)
+            self.store.finish(record, 'qB', str(n) * 40)
+
+    def test_same_detail_page_can_publish_a_replacement_with_a_different_size(self):
+        entry = {'title': 'Release', 'link': 'https://rss.invalid/details.php?id=77', 'size': 2048}
+        original = self.store.prepare(feed(), entry, 'https://rss.invalid/download.php?downhash=old')
+        self.store.finish(original, 'qB', 'ab' * 20)
+        replacement = self.store.prepare(feed(), dict(entry, size=4096), 'https://rss.invalid/download.php?downhash=new')
+        self.assertIsNotNone(replacement)
+
     def test_inflight_retry_keeps_previous_hash_reserved_before_metadata_fetch(self):
         url = 'https://torrent.invalid/original'
         alias = 'https://torrent.invalid/alias'

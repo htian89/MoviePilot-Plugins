@@ -160,6 +160,24 @@ def _digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
+def _detail_key(feed_url, item, enclosure):
+    """Recognize a same-site NexusPHP torrent ID without storing a signed URL."""
+    link = item.get('link')
+    if not isinstance(link, str) or link == enclosure:
+        return None
+    try:
+        source, detail, download = (urlsplit(value) for value in (feed_url, link, enclosure))
+        origin = (source.scheme, source.netloc.lower())
+        if any((u.scheme, u.netloc.lower()) != origin for u in (detail, download)):
+            return None
+        match = re.fullmatch(r'id=([1-9][0-9]*)', detail.query)
+        if detail.path.endswith('/details.php') and match:
+            return _digest(json.dumps([*origin, detail.path, match[1], _rss_number(item.get('size'), minimum=1)]))
+    except ValueError:
+        pass
+    return None
+
+
 def _policy_key(feed):
     values = [feed.get('url'), feed.get('enabled', True), feed.get('whitelist', []),
               feed.get('blacklist', []), feed.get('retry_count', DEFAULT_RETRY_COUNT), feed.get('retry_interval_minutes', 10)]
@@ -261,6 +279,10 @@ class HistoryStore:
             )''')
             if 'retired' not in {row['name'] for row in connection.execute('PRAGMA table_info(duplicate_urls)')}:
                 connection.execute('ALTER TABLE duplicate_urls ADD COLUMN retired INTEGER NOT NULL DEFAULT 0')
+            connection.execute('''CREATE TABLE IF NOT EXISTS rss_detail_ids (
+                detail_key TEXT PRIMARY KEY, download_id INTEGER NOT NULL
+            )''')
+            connection.execute('CREATE INDEX IF NOT EXISTS ix_rss_detail_owner ON rss_detail_ids(download_id)')
 
             connection.execute("""CREATE TABLE IF NOT EXISTS rss_reads (
                 feed_id TEXT NOT NULL, source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -345,10 +367,34 @@ class HistoryStore:
         stats = {key: row[key] for key in ('size', 'seeders', 'leechers') if row[key] is not None}
         return row['torrent_hash'] if row['status'] == 'success' else '', stats
 
+    @staticmethod
+    def _detail_owner(db, detail_key, known):
+        """Learn a detail ID from a known enclosure or a hash-verified alias."""
+        prior = db.execute('''SELECT d.* FROM rss_detail_ids i JOIN downloads d
+            ON d.id=i.download_id WHERE i.detail_key=?''', (detail_key,)).fetchone()
+        if not prior:
+            if known:
+                db.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, known['id']))
+            return known
+        if known and prior['id'] != known['id']:
+            # After an upgrade the old successful URL and a newer metadata
+            # failure can be rediscovered in either order.
+            success, pending = (known, prior) if known['status'] == 'success' else (prior, known)
+            if success['status'] == 'success' and pending['status'] == 'failed' and not pending['torrent_hash']:
+                db.execute('INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
+                           (pending['url_hash'], success['torrent_hash']))
+                db.execute("""UPDATE downloads SET next_retry_at=NULL,message='相同种子已下载，已跳过'
+                    WHERE id=?""", (pending['id'],))
+                db.execute('UPDATE rss_detail_ids SET download_id=? WHERE download_id=?',
+                           (success['id'], pending['id']))
+                return success
+        return prior
+
     def prepare(self, feed, item, url, *, rediscovered=True):
         """Claim a new or due URL atomically before contacting the downloader."""
         url = url.strip()
         key = _digest(url)
+        detail_key = _detail_key(feed['url'], item, url) if rediscovered else None
         source = _digest(feed['url'])
         policy = _policy_key(feed)
         values = (str(feed['name']), str(item.get('title') or ''), str(item.get('description') or ''),
@@ -366,12 +412,21 @@ class HistoryStore:
             row = connection.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
             if not rediscovered and (not row or row['id'] != item.get('history_id')):
                 return None
-            if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
-                return None
             alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
                                        (key,)).fetchone()
+            owner = self._hash_owner(connection, alias['torrent_hash']) if alias else None
+            if detail_key:
+                known = owner or row
+                detail_owner = self._detail_owner(connection, detail_key, known)
+                if detail_owner and (not known or detail_owner['id'] != known['id']):
+                    if detail_owner['status'] != 'failed' or detail_owner['feed_id'] != feed['id']:
+                        return None
+                    if not known:
+                        self._replace_url(connection, detail_owner, key, url)
+                        row = detail_owner
+            if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
+                return None
             if alias:
-                owner = self._hash_owner(connection, alias['torrent_hash'])
                 if owner:
                     if (row or alias['retired'] or owner['status'] != 'failed' or owner['feed_id'] != feed['id']
                             or not rediscovered):
@@ -412,6 +467,8 @@ class HistoryStore:
                 VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
                 values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
                           feed.get('retry_interval_minutes', 10), source, policy))
+            if detail_key:
+                connection.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, cursor.lastrowid))
             return cursor.lastrowid
 
     @staticmethod
@@ -424,8 +481,9 @@ class HistoryStore:
 
     @staticmethod
     def _replace_url(connection, owner, new_key, new_url):
-        connection.execute("""INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash,retired)
-            VALUES(?,?,1)""", (owner['url_hash'], owner['torrent_hash'].strip().lower()))
+        if owner['torrent_hash']:
+            connection.execute("""INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash,retired)
+                VALUES(?,?,1)""", (owner['url_hash'], owner['torrent_hash'].strip().lower()))
         connection.execute('UPDATE downloads SET url_hash=?,url=? WHERE id=?', (new_key, new_url, owner['id']))
 
     def claim_hash(self, url, torrent_hash):
@@ -451,6 +509,8 @@ class HistoryStore:
                                        (torrent_hash, _now(), row['id']))
                     return
 
+                connection.execute('UPDATE rss_detail_ids SET download_id=? WHERE download_id=?',
+                                   (owner['id'], row['id']))
                 if row['attempts'] == 1:
                     connection.execute('DELETE FROM downloads WHERE id=?', (row['id'],))
                 else:
@@ -581,6 +641,7 @@ class HistoryStore:
                         path.unlink()
                 db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
             ids = [(r['id'],) for r in related]
+            db.executemany('DELETE FROM rss_detail_ids WHERE download_id=?', ids)
             db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
             db.executemany('DELETE FROM download_failures WHERE download_id=?', ids)
             return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
