@@ -13,11 +13,16 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import time
 from urllib.parse import urlsplit
 
 
 class SubmissionRejected(Exception):
     """A downloader explicitly rejected the request without accepting a task."""
+
+
+class DuplicateTorrent(Exception):
+    """Another submission already owns this torrent's info hash."""
 
 
 def _string(value, field, required=False):
@@ -109,7 +114,17 @@ class HistoryStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         new = not self.path.exists()
         with self._connection() as connection:
-            connection.execute('PRAGMA journal_mode=WAL')
+            # Concurrent first opens may return SQLITE_BUSY immediately when
+            # both try to upgrade their read lock to change the journal mode.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    connection.execute('PRAGMA journal_mode=WAL')
+                    break
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
             connection.execute('''CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url_hash TEXT NOT NULL UNIQUE,
@@ -129,6 +144,13 @@ class HistoryStore:
                 attempts INTEGER NOT NULL DEFAULT 1
             )''')
             connection.execute('CREATE INDEX IF NOT EXISTS ix_downloads_feed_status ON downloads(feed_id,status)')
+            # A non-unique index also covers 1.0.1 successes, including torrents
+            # that version previously submitted under multiple URLs.
+            connection.execute('''CREATE INDEX IF NOT EXISTS ix_downloads_active_hash
+                ON downloads(lower(trim(torrent_hash))) WHERE status != 'failed' ''')
+            connection.execute('''CREATE TABLE IF NOT EXISTS duplicate_urls (
+                url_hash TEXT PRIMARY KEY, torrent_hash TEXT NOT NULL
+            )''')
         if new:
             os.chmod(str(self.path), 0o600)
 
@@ -158,6 +180,13 @@ class HistoryStore:
                 if existing and existing['status'] != 'failed':
                     connection.commit()
                     return None
+                alias = connection.execute('SELECT torrent_hash FROM duplicate_urls WHERE url_hash=?',
+                                           (key,)).fetchone()
+                if alias:
+                    if self._has_active_hash(connection, alias['torrent_hash']):
+                        connection.commit()
+                        return None
+                    connection.execute('DELETE FROM duplicate_urls WHERE url_hash=?', (key,))
                 if existing:
                     connection.execute('''UPDATE downloads SET url=?,feed_id=?,feed_name=?,title=?,
                         downloader=?,save_path=?,tags=?,category=?,status='submitting',torrent_hash='',
@@ -176,11 +205,51 @@ class HistoryStore:
                 connection.rollback()
                 raise
 
+    @staticmethod
+    def _has_active_hash(connection, torrent_hash):
+        return connection.execute('''SELECT 1 FROM downloads
+            WHERE lower(trim(torrent_hash))=? AND status != 'failed' LIMIT 1''', (torrent_hash,)).fetchone() is not None
+
+    def claim_hash(self, url, torrent_hash):
+        """Commit a global torrent reservation before any downloader request."""
+        if not isinstance(torrent_hash, str) or not torrent_hash.strip():
+            raise SubmissionRejected('未能识别种子哈希')
+        torrent_hash = torrent_hash.strip().lower()
+        key = hashlib.sha256(url.strip().encode('utf-8')).hexdigest()
+        try:
+            with self._connection() as connection, connection:
+                connection.execute('BEGIN IMMEDIATE')
+                row = connection.execute('''SELECT id,status,torrent_hash,attempts FROM downloads
+                    WHERE url_hash=?''', (key,)).fetchone()
+                if not row or row['status'] != 'submitting':
+                    raise SubmissionRejected('缺少待提交的下载记录')
+                if row['torrent_hash']:
+                    raise DuplicateTorrent()
+                if not self._has_active_hash(connection, torrent_hash):
+                    connection.execute('UPDATE downloads SET torrent_hash=?,updated_at=? WHERE id=?',
+                                       (torrent_hash, _now(), row['id']))
+                    return
+
+                # Cache the alias against the hash. Once its owner definitively
+                # fails, prepare can retry either URL, including this alias.
+                connection.execute('INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
+                                   (key, torrent_hash))
+                if row['attempts'] == 1:
+                    connection.execute('DELETE FROM downloads WHERE id=?', (row['id'],))
+                else:
+                    # Preserve a previous failed download in the history.
+                    connection.execute("""UPDATE downloads SET status='failed',torrent_hash=?,updated_at=?,
+                        message='本次重试发现相同种子，已跳过' WHERE id=?""", (torrent_hash, _now(), row['id']))
+        except sqlite3.Error as error:
+            raise SubmissionRejected('无法保存种子哈希，未提交下载请求') from error
+        raise DuplicateTorrent()
+
     def finish(self, identifier, downloader, torrent_hash):
         if not isinstance(downloader, str) or not downloader.strip() or not isinstance(torrent_hash, str) or not torrent_hash.strip():
             raise ValueError('下载器名称及任务哈希不能为空')
         with self._connection() as connection:
-            cursor = connection.execute('''UPDATE downloads SET status='success',downloader=?,torrent_hash=?,
+            cursor = connection.execute('''UPDATE downloads SET status='success',downloader=?,
+                torrent_hash=coalesce(nullif(torrent_hash,''),?),
                 updated_at=?,message='' WHERE id=? AND status='submitting' ''',
                                         (downloader, torrent_hash, _now(), identifier))
             if cursor.rowcount != 1:
@@ -293,6 +362,8 @@ class RssEngine:
                 if (not isinstance(result, (tuple, list)) or len(result) != 2
                         or not all(isinstance(value, str) and value.strip() for value in result)):
                     raise RuntimeError('下载器没有返回可确认的任务标识')
+            except DuplicateTorrent:
+                counters['duplicate'] += 1
             except SubmissionRejected:
                 self._record_failure(identifier, uncertain=False)
                 counters['failed'] += 1

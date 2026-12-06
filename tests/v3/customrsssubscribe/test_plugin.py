@@ -68,6 +68,12 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result['seen'],0)
         self.assertEqual(seen,['second'])
 
+    def test_host_rss_error_is_reported_as_fetch_failure(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        helper = types.SimpleNamespace(parse=lambda *args, **kwargs: False)
+        with patch.object(self.plugin_module, 'RssHelper', return_value=helper):
+            self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
+
     def test_disabled_feed_has_no_job_and_cannot_run_manually(self):
         self.feeds[0]['enabled']=False
         self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
@@ -105,10 +111,41 @@ class PluginTests(unittest.TestCase):
     def test_saved_history_query_is_used_by_detail_page(self):
         self.plugin.init_plugin({'history_search':'needle','history_status':'success','history_feed_id':'first',
                                  'history_page':2,'history_page_size':25})
-        calls=[]
-        self.plugin._store=types.SimpleNamespace(query=lambda **kwargs:(calls.append(kwargs) or {'items':[],'total':0,'page':2,'page_size':25}))
-        self.plugin.get_page()
-        self.assertEqual(calls[0],{'search':'needle','status':'success','feed_id':'first','page':2,'page_size':25})
+        self.assertEqual(self.plugin.history_options()['query'], {
+            'search': 'needle', 'status': 'success', 'feed_id': 'first', 'page': 2, 'page_size': 25,
+        })
+
+    def test_visual_editor_options_contain_only_supported_instance_names_and_types(self):
+        legacy = dict(self.feeds[0])
+        del legacy['id']
+        self.plugin.init_plugin({'feeds': json.dumps([legacy])})
+        configs = {name: types.SimpleNamespace(type=kind, password='sensitive')
+                   for name, kind in [('qb-office', 'qbittorrent'), ('tr', 'transmission'), ('other', 'rtorrent')]}
+        helper = types.SimpleNamespace(get_configs=lambda: configs)
+        with patch.object(self.plugin_module, 'DownloaderHelper', return_value=helper):
+            layout, model = self.plugin.get_form()
+        self.assertEqual(self.plugin.get_render_mode(), ('vue', 'dist/assets'))
+        self.assertFalse(layout)
+        self.assertEqual(model['downloader_options'], [
+            {'name': 'qb-office', 'type': 'qbittorrent'}, {'name': 'tr', 'type': 'transmission'},
+        ])
+        self.assertEqual(model['legacy_feed_ids'], [self.plugin._feeds[0]['id']])
+        self.assertNotIn('sensitive', str(model))
+        self.assertEqual(self.plugin.history_options()['feeds'], [
+            {'id': self.plugin._feeds[0]['id'], 'name': 'A'}
+        ])
+
+    def test_adapter_claims_infohash_in_same_store_as_feed_history(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        self.plugin._fetch = lambda feed: [{'title': 'one', 'enclosure': 'https://example.test/one'}]
+        def submit(feed, item, url, *, claim_hash):
+            claim_hash('a' * 40)
+            return feed['downloader'], 'a' * 40
+        adapter = types.SimpleNamespace(submit=submit)
+        with patch.object(self.plugin_module, 'DownloaderAdapter', return_value=adapter), \
+                patch.object(self.plugin._store, 'claim_hash', create=True) as claim:
+            self.assertEqual(self.plugin.refresh_feed('first')['downloaded'], 1)
+        claim.assert_called_once_with('https://example.test/one', 'a' * 40)
 
     def test_invalid_history_parameters_return_http_400(self):
         self.plugin.init_plugin()

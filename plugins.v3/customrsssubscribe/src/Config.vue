@@ -1,0 +1,303 @@
+<script setup>
+import { computed, getCurrentInstance, nextTick, ref, toRaw, watch } from 'vue'
+import { createFeed, feedErrors, feedHostname, readConfig, saveConfig } from './feedConfig.mjs'
+
+defineOptions({ inheritAttrs: false })
+const props = defineProps({ initialConfig: { type: Object, default: () => ({}) } })
+const emit = defineEmits(['save', 'close'])
+const prefix = `rss-config-${getCurrentInstance().uid}`
+const root = ref(null)
+const draft = ref(null)
+const original = ref('')
+const loadError = ref('')
+const options = ref([])
+const formWarning = ref('')
+const openId = ref(null)
+const attemptedSave = ref(false)
+const confirmation = ref(null)
+let lastSent
+
+watch(() => props.initialConfig, model => {
+  // The host echoes the save payload into this prop before the PUT completes.
+  if (toRaw(model) === lastSent) return
+  options.value = (Array.isArray(model?.downloader_options) ? model.downloader_options : [])
+    .filter(option => typeof option?.name === 'string' && option.name)
+  formWarning.value = model?.form_error || ''
+  openId.value = null
+  attemptedSave.value = false
+  confirmation.value = null
+  try {
+    draft.value = readConfig(model)
+    original.value = JSON.stringify(draft.value)
+    loadError.value = ''
+  } catch (error) {
+    draft.value = null
+    loadError.value = error.message
+  }
+}, { immediate: true })
+
+const dirty = computed(() => draft.value && JSON.stringify(draft.value) !== original.value)
+const activeCount = computed(() => draft.value?.feeds.filter(feed => feed.enabled).length || 0)
+const canRebuild = computed(() => props.initialConfig && Object.hasOwn(props.initialConfig, 'feeds'))
+const errors = computed(() => attemptedSave.value && draft.value
+  ? new Map(draft.value.feeds.map(feed => [feed.id, feedErrors(feed)])) : new Map())
+const field = { variant: 'outlined', density: 'comfortable', hideDetails: 'auto', mobileLayout: false }
+
+function downloaderType(feed) {
+  return String(options.value.find(option => option.name === feed.downloader)?.type || '').toLowerCase()
+}
+function downloaderItems(feed) {
+  const items = options.value.map(option => ({ title: option.name, value: option.name }))
+  if (feed.downloader && !items.some(item => item.value === feed.downloader)) {
+    items.push({ title: `${feed.downloader}（当前不可用）`, value: feed.downloader, props: { disabled: true } })
+  }
+  return items
+}
+function categoryHint(feed) {
+  const type = downloaderType(feed)
+  if (type.includes('transmission') || type === 'tr') return 'Transmission 会把分类作为一个额外标签。'
+  if (type.includes('qbittorrent') || type === 'qb') return '填写 qBittorrent 中已有的分类名称。'
+  return 'qBittorrent 使用已有分类，Transmission 将分类作为额外标签。'
+}
+async function focusField(name) {
+  await nextTick()
+  const group = root.value?.querySelector(`[data-field="${name}"]`)
+  group?.querySelector('input, textarea, [tabindex="0"]')?.focus()
+}
+function addFeed() {
+  const feed = createFeed(options.value.length === 1 ? options.value[0].name : '')
+  draft.value.feeds.push(feed)
+  openId.value = feed.id
+  focusField('name')
+}
+function save() {
+  if (!draft.value) return
+  attemptedSave.value = true
+  for (const feed of draft.value.feeds) {
+    const [invalid] = Object.keys(feedErrors(feed))
+    if (invalid) {
+      openId.value = feed.id
+      focusField(invalid)
+      return
+    }
+  }
+  lastSent = saveConfig(draft.value)
+  emit('save', lastSent)
+}
+function close() {
+  if (dirty.value) confirmation.value = { action: 'discard', title: '放弃未保存的修改？', button: '放弃修改' }
+  else emit('close')
+}
+function requestDelete(feed) {
+  confirmation.value = { action: 'delete', feed, title: `删除「${feed.name || '未命名订阅'}」？`,
+    message: '保存配置后，这条订阅会停止刷新。已有下载历史将保留。', button: '删除订阅' }
+}
+function requestRebuild() {
+  confirmation.value = { action: 'rebuild', title: '重新建立订阅列表？',
+    message: '将从空列表开始编辑。点击「保存配置」后，原订阅列表将被替换。', button: '重新建立' }
+}
+function confirmAction() {
+  const choice = confirmation.value
+  confirmation.value = null
+  if (choice.action === 'discard') emit('close')
+  if (choice.action === 'delete') {
+    const index = draft.value.feeds.findIndex(feed => feed.id === choice.feed.id)
+    if (index >= 0) draft.value.feeds.splice(index, 1)
+    if (openId.value === choice.feed.id) openId.value = null
+    nextTick(() => root.value?.querySelector('.add-feed')?.focus())
+  }
+  if (choice.action === 'rebuild') {
+    draft.value = readConfig({ ...props.initialConfig, enabled: false, feeds: [] })
+    original.value = ''
+    loadError.value = ''
+    formWarning.value = ''
+    addFeed()
+  }
+}
+function backupOriginal() {
+  const value = props.initialConfig.feeds
+  const blob = new Blob([typeof value === 'string' ? value : JSON.stringify(value, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'customrsssubscribe-feeds.json'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+</script>
+
+<template>
+  <section ref="root" class="rss-config" :aria-labelledby="`${prefix}-title`">
+    <header class="config-head">
+      <span class="brand-icon"><VIcon icon="mdi-rss" size="25" /></span>
+      <h2 :id="`${prefix}-title`">多RSS自定义订阅</h2>
+    </header>
+
+    <div v-if="loadError" class="config-body">
+      <VAlert type="error" variant="tonal" title="无法载入订阅配置">{{ loadError }}</VAlert>
+      <div v-if="canRebuild" class="recovery-actions">
+        <VBtn variant="tonal" prepend-icon="mdi-download-outline" @click="backupOriginal">备份原列表</VBtn>
+        <VBtn variant="text" @click="requestRebuild">重新建立列表</VBtn>
+      </div>
+    </div>
+    <div v-else-if="draft" class="config-body">
+      <VAlert v-if="formWarning" type="warning" variant="tonal">{{ formWarning }}</VAlert>
+      <div class="master-switch">
+        <div><h3>自动下载</h3><p>按各订阅的刷新周期抓取 RSS，并将匹配条目提交给下载器。</p></div>
+        <VSwitch v-model="draft.enabled" aria-label="启用自动下载" color="primary" density="compact" hide-details inset />
+      </div>
+
+      <section class="subscriptions" :aria-labelledby="`${prefix}-feeds`">
+        <div class="list-heading">
+          <div class="list-heading-text"><h3 :id="`${prefix}-feeds`">订阅列表</h3><span v-if="draft.feeds.length">已启用 {{ activeCount }} / {{ draft.feeds.length }}</span></div>
+          <VBtn v-if="draft.feeds.length" class="add-feed" variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addFeed">添加订阅</VBtn>
+        </div>
+        <div v-if="!draft.feeds.length" class="empty-list">
+          <VIcon icon="mdi-rss-box" size="32" color="primary" />
+          <h4>还没有 RSS 订阅</h4>
+          <p>添加订阅地址，选择下载器和保存目录。</p>
+          <VBtn class="add-feed" variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addFeed">添加订阅</VBtn>
+        </div>
+        <article v-for="(feed, index) in draft.feeds" :key="feed.id" class="feed-card" :class="{ expanded: openId === feed.id }">
+          <button type="button" class="feed-toggle" :id="`${prefix}-toggle-${index}`" :aria-expanded="openId === feed.id"
+            :aria-controls="`${prefix}-panel-${index}`" @click="openId = openId === feed.id ? null : feed.id">
+            <span class="feed-icon"><VIcon icon="mdi-rss" size="20" /></span>
+            <span class="feed-summary">
+              <strong>{{ feed.name || '未命名订阅' }}</strong>
+              <span class="feed-meta"><span v-if="feedHostname(feed.url)">{{ feedHostname(feed.url) }}</span><span>每 {{ feed.interval_minutes || '—' }} 分钟</span><span v-if="feed.downloader">{{ feed.downloader }}</span></span>
+            </span>
+            <span class="feed-status" :class="{ active: feed.enabled }">{{ feed.enabled ? '已启用' : '已停用' }}</span>
+            <VIcon :icon="openId === feed.id ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="20" />
+          </button>
+          <div v-if="openId === feed.id" :id="`${prefix}-panel-${index}`" role="region" :aria-labelledby="`${prefix}-toggle-${index}`" class="feed-editor">
+            <fieldset>
+              <legend>基本设置</legend>
+              <div class="fields">
+                <VTextField v-model="feed.name" v-bind="field" label="订阅名称" placeholder="例如：纪录片" data-field="name" :error-messages="errors.get(feed.id)?.name" />
+                <VTextField v-model="feed.interval_minutes" v-bind="field" label="刷新周期" type="number" min="1" max="525600" step="1" suffix="分钟" data-field="interval_minutes" :error-messages="errors.get(feed.id)?.interval_minutes" />
+                <VTextField v-model="feed.url" v-bind="field" class="full" label="RSS 地址" placeholder="https://…" type="url" autocomplete="off" :spellcheck="false" data-field="url" :error-messages="errors.get(feed.id)?.url" />
+              </div>
+              <div class="feed-switches">
+                <VSwitch v-model="feed.enabled" label="启用此订阅" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+                <VSwitch v-model="feed.proxy" label="使用系统代理" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>关键词过滤</legend>
+              <p class="section-hint">匹配标题和描述，忽略大小写。每行一个关键词，留空表示不限。</p>
+              <div class="fields">
+                <VTextarea :model-value="feed.whitelist.join('\n')" @update:model-value="feed.whitelist = ($event || '').split('\n')" v-bind="field" label="白名单 · 命中任一词" placeholder="1080p" rows="2" data-field="whitelist" :error-messages="errors.get(feed.id)?.whitelist" />
+                <VTextarea :model-value="feed.blacklist.join('\n')" @update:model-value="feed.blacklist = ($event || '').split('\n')" v-bind="field" label="黑名单 · 优先排除" placeholder="抢先版" rows="2" data-field="blacklist" :error-messages="errors.get(feed.id)?.blacklist" />
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>下载设置</legend>
+              <div v-if="!options.length || (feed.downloader && !downloaderType(feed))" class="download-warning" role="status">
+                <VIcon icon="mdi-alert-circle-outline" size="18" />
+                <span>{{ !options.length ? '暂无可用下载器，请在 MoviePilot 设置中启用 qBittorrent 或 Transmission 实例。' : '原下载器当前不可用。可保留原设置，或重新选择实例。' }}</span>
+              </div>
+              <div class="fields">
+                <VSelect v-model="feed.downloader" v-bind="field" :items="downloaderItems(feed)" label="下载器实例" no-data-text="暂无可用下载器" data-field="downloader" :error-messages="errors.get(feed.id)?.downloader" />
+                <VTextField v-model="feed.save_path" v-bind="field" label="保存目录" placeholder="/downloads/tv" hint="使用 MoviePilot 侧的绝对目录。" persistent-hint data-field="save_path" :error-messages="errors.get(feed.id)?.save_path" />
+                <VTextField v-model="feed.tags" v-bind="field" label="标签（选填）" hint="多个标签用英文逗号分隔。" persistent-hint data-field="tags" :error-messages="errors.get(feed.id)?.tags" />
+                <VTextField v-model="feed.category" v-bind="field" label="分类（选填）" :hint="categoryHint(feed)" persistent-hint data-field="category" :error-messages="errors.get(feed.id)?.category" />
+              </div>
+            </fieldset>
+            <div class="edit-actions">
+              <VBtn color="error" variant="text" size="small" prepend-icon="mdi-trash-can-outline" @click="requestDelete(feed)">删除订阅</VBtn>
+            </div>
+          </div>
+        </article>
+      </section>
+    </div>
+
+    <footer class="config-actions">
+      <span v-if="dirty" class="dirty-indicator">有未保存的修改</span>
+      <VBtn variant="text" @click="close">取消</VBtn>
+      <VBtn color="primary" variant="flat" prepend-icon="mdi-content-save-outline" :disabled="!draft" @click="save">保存配置</VBtn>
+    </footer>
+
+    <VDialog :model-value="Boolean(confirmation)" max-width="410" :aria-labelledby="`${prefix}-confirm`" @update:model-value="!$event && (confirmation = null)">
+      <VCard v-if="confirmation" class="confirm-card">
+        <h3 :id="`${prefix}-confirm`">{{ confirmation.title }}</h3>
+        <p v-if="confirmation.message">{{ confirmation.message }}</p>
+        <div class="confirm-actions">
+          <VBtn variant="text" @click="confirmation = null">返回</VBtn>
+          <VBtn color="error" variant="flat" @click="confirmAction">{{ confirmation.button }}</VBtn>
+        </div>
+      </VCard>
+    </VDialog>
+  </section>
+</template>
+
+<style scoped>
+.rss-config {
+  --line: rgba(var(--v-theme-on-surface), .15);
+  --muted: rgba(var(--v-theme-on-surface), .72);
+  color: rgb(var(--v-theme-on-surface));
+  background: rgb(var(--v-theme-surface));
+}
+.rss-config :is(h2,h3,h4,p), .confirm-card :is(h3,p) { margin: 0; }
+.config-head, .config-actions, .master-switch, .list-heading, .list-heading-text, .feed-toggle, .feed-meta, .feed-switches, .download-warning, .confirm-actions, .recovery-actions { display: flex; align-items: center; }
+.config-head { padding: 1.15rem 1.5rem; gap: .75rem; border-bottom: 1px solid var(--line); }
+.brand-icon, .feed-icon { flex: none; display: inline-grid; place-items: center; border-radius: .65rem; }
+.brand-icon { width: 2.5rem; height: 2.5rem; background: rgba(var(--v-theme-primary), .12); color: rgb(var(--v-theme-primary)); }
+.config-head h2 { font-size: 1.28rem; line-height: 1.4; }
+.config-body { padding: 1.35rem 1.5rem; display: grid; gap: 1.45rem; }
+.master-switch { justify-content: space-between; gap: 1rem; border: 1px solid var(--line); border-radius: .8rem; padding: 1rem 1.15rem; }
+.master-switch :deep(.v-switch) { flex: none; }
+.master-switch h3, .list-heading h3 { font-size: 1rem; }
+.master-switch p, .empty-list p, .section-hint, .confirm-card p { color: var(--muted); font-size: .86rem; line-height: 1.65; }
+.master-switch p { margin-top: .2rem; }
+.subscriptions { display: grid; gap: .6rem; min-width: 0; }
+.list-heading { justify-content: space-between; gap: .6rem; margin-bottom: .2rem; }
+.list-heading-text { flex-wrap: wrap; gap: .5rem; }
+.list-heading-text span, .dirty-indicator { color: var(--muted); font-size: .8rem; }
+.empty-list { display: grid; justify-items: center; text-align: center; padding: 2rem 1rem; gap: .4rem; border: 1px dashed var(--line); border-radius: .8rem; background: rgba(var(--v-theme-primary), .025); }
+.empty-list h4 { margin-top: .15rem; font-size: 1rem; }
+.empty-list .v-btn { margin-top: .5rem; }
+.feed-card { min-width: 0; border: 1px solid var(--line); border-radius: .8rem; }
+.feed-card.expanded { border-color: rgba(var(--v-theme-primary), .55); }
+.feed-toggle { width: 100%; gap: .75rem; padding: .8rem 1rem; text-align: start; color: inherit; border-radius: inherit; }
+.feed-toggle:is(:hover, :focus-visible), .expanded > .feed-toggle { background: rgba(var(--v-theme-primary), .05); }
+.feed-toggle:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 2px; }
+.feed-icon { width: 2.15rem; height: 2.15rem; color: var(--muted); background: rgba(var(--v-theme-on-surface), .06); }
+.feed-summary { display: grid; flex: 1; min-width: 0; gap: .15rem; }
+.feed-summary strong { overflow-wrap: anywhere; font-size: .98rem; }
+.feed-meta { flex-wrap: wrap; gap: 0 .45rem; color: var(--muted); font-size: .78rem; }
+.feed-meta span { overflow-wrap: anywhere; }
+.feed-meta span + span::before { content: '·'; margin-inline-end: .45rem; }
+.feed-status { color: var(--muted); font-size: .76rem; flex: none; }
+.feed-status::before { content: ''; display: inline-block; margin-inline-end: .35rem; width: .43rem; height: .43rem; border-radius: 50%; background: currentColor; }
+.feed-status.active::before { background: rgb(var(--v-theme-success)); }
+.feed-editor { padding: 1.15rem; border-top: 1px solid var(--line); display: grid; gap: 1.35rem; }
+.feed-editor fieldset { border: 0; padding: 0; min-width: 0; }
+.feed-editor legend, .empty-list h4 { font-weight: 600; }
+.feed-editor legend { font-size: .93rem; margin-bottom: .75rem; padding: 0; }
+.feed-editor .section-hint { margin: -.45rem 0 .75rem; }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; }
+.fields > * { min-width: 0; }
+.fields .full { grid-column: 1 / -1; }
+.feed-switches { flex-wrap: wrap; gap: .2rem 1.25rem; margin-top: .45rem; }
+.feed-switches > * { flex: none; }
+.download-warning { gap: .45rem; align-items: flex-start; font-size: .83rem; color: var(--muted); margin: -.15rem 0 .9rem; }
+.edit-actions { border-top: 1px solid var(--line); padding-top: .6rem; }
+.config-actions { position: sticky; bottom: 0; z-index: 1; justify-content: flex-end; gap: .55rem; background: rgb(var(--v-theme-surface)); border-top: 1px solid var(--line); padding: .8rem 1.5rem; }
+.dirty-indicator { margin-inline-end: auto; }
+.confirm-card { padding: 1.25rem; overflow-wrap: anywhere; }
+.confirm-card h3 { font-size: 1.05rem; }
+.confirm-card p { color: rgba(var(--v-theme-on-surface), .72); margin-top: .45rem; }
+.confirm-actions { gap: .5rem; justify-content: flex-end; margin-top: 1.25rem; }
+.recovery-actions { flex-wrap: wrap; gap: .5rem; }
+@media (max-width: 600px) {
+  .config-head, .config-body, .config-actions { padding-inline: 1rem; }
+  .config-body { gap: 1.1rem; }
+  .fields { grid-template-columns: minmax(0, 1fr); }
+  .master-switch, .feed-editor { padding: .85rem; }
+  .feed-toggle { gap: .45rem; padding: .75rem; }
+  .feed-icon { display: none; }
+  .list-heading-text { gap: .1rem .45rem; }
+  .feed-meta { line-height: 1.5; }
+  .config-actions { flex-wrap: wrap; }
+}
+</style>

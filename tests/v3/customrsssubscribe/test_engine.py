@@ -1,10 +1,13 @@
 import concurrent.futures
+from contextlib import closing, contextmanager
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 
 
@@ -109,6 +112,132 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(sum(value is not None for value in values), 1)
         self.assertEqual(self.store.query()['total'], 1)
 
+    def test_concurrent_first_open_recovers_from_busy_journal_mode_change(self):
+        database = self.db.with_name('new.sqlite3')
+        opening = threading.Event()
+
+        class ShortWaitStore(self.engine.HistoryStore):
+            @contextmanager
+            def _connection(self):
+                with super()._connection() as connection:
+                    connection.execute('PRAGMA busy_timeout=5')
+                    opening.set()
+                    yield connection
+
+        with closing(sqlite3.connect(database)) as reader, concurrent.futures.ThreadPoolExecutor(2) as pool:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+            first = pool.submit(ShortWaitStore, database)
+            self.assertTrue(opening.wait(5))
+            second = pool.submit(self.engine.HistoryStore, database)
+            # Keep the new database open long enough for the first WAL switch
+            # to encounter SQLITE_BUSY, as competing first opens can do.
+            time.sleep(0.1)
+            reader.rollback()
+            for worker in (first, second):
+                self.assertEqual(worker.result().counts()['total'], 0)
+
+    def test_hash_claim_is_atomic_across_feeds_urls_and_downloaders(self):
+        barrier = threading.Barrier(6, timeout=10)
+        submitted = []
+
+        def refresh(idx):
+            config = feed(id=str(idx), downloader='client-' + str(idx))
+            item = {'title': str(idx), 'enclosure': 'https://torrent.invalid/' + str(idx)}
+            store = self.engine.HistoryStore(self.db)
+
+            def submit(config, item, url):
+                barrier.wait()
+                store.claim_hash(url, 'ab' * 20 if idx % 2 else 'AB' * 20)
+                submitted.append(config['downloader'])
+                return config['downloader'], 'downloader-local-id'
+
+            return self.engine.RssEngine(store, lambda config: [item], submit).refresh(config)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(refresh, range(6)))
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(sum(r['downloaded'] for r in results), 1)
+        self.assertEqual(sum(r['duplicate'] for r in results), 5)
+        restarted = self.engine.HistoryStore(self.db)
+        self.assertEqual(restarted.query()['total'], 1)
+        self.assertEqual(restarted.query()['items'][0]['torrent_hash'], 'ab' * 20)
+        for idx in range(6):
+            self.assertIsNone(restarted.prepare(feed(), {'title': 'New name'}, 'https://torrent.invalid/' + str(idx)))
+
+    def test_changed_url_remains_blocked_after_crash_or_uncertain_result(self):
+        for i, status in enumerate(('submitting', 'uncertain')):
+            with self.subTest(status=status):
+                torrent_hash = ('a' if i == 0 else 'b') * 40
+                owner = 'https://torrent.invalid/' + status
+                alias = owner + '?replacement=1'
+                item = {'title': 'Mirror', 'enclosure': alias}
+                row = self.store.prepare(feed(), item, owner)
+                self.store.claim_hash(owner, torrent_hash)
+                if status == 'uncertain':
+                    self.store.fail(row, 'Lost response', uncertain=True)
+                restarted = self.engine.HistoryStore(self.db)
+                def submit(config, item, url):
+                    restarted.claim_hash(url, torrent_hash)
+                    return 'other-instance', torrent_hash
+                result = self.engine.RssEngine(restarted, lambda config: [item], submit).refresh(feed(id='other'))
+                self.assertEqual(result['duplicate'], 1)
+                self.assertEqual(restarted.query(status=status)['total'], 1)
+
+    def test_alias_skipped_during_submission_can_take_over_after_definite_rejection(self):
+        item = {'title': 'Mirror', 'enclosure': 'https://torrent.invalid/alias'}
+        owner = 'https://torrent.invalid/first'
+        row = self.store.prepare(feed(), item, owner)
+        self.store.claim_hash(owner, 'cd' * 20)
+
+        def submit(config, item, url):
+            self.store.claim_hash(url, 'cd' * 20)
+            return config['downloader'], 'cd' * 20
+
+        config = feed(id='mirror', downloader='other')
+        runner = self.engine.RssEngine(self.store, lambda config: [item], submit)
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.assertIsNone(self.store.prepare(config, item, item['enclosure']))
+        self.store.fail(row, 'Explicit rejection')
+        self.assertEqual(runner.refresh(config)['downloaded'], 1)
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.assertEqual(self.store.query(status='failed')['total'], 1)
+
+    def test_upgrade_recognizes_multiple_legacy_successes_with_same_hash(self):
+        item = {'title': 'Original'}
+        for url in ('https://torrent.invalid/old-a', 'https://torrent.invalid/old-b'):
+            row = self.store.prepare(feed(), item, url)
+            # 1.0.1 only stored the returned hash after a successful submission.
+            self.store.finish(row, 'qB', 'EF' * 20)
+        restarted = self.engine.HistoryStore(self.db)
+        item = {'title': 'Renamed', 'enclosure': 'https://torrent.invalid/new-url'}
+        def submit(config, item, url):
+            restarted.claim_hash(url, 'ef' * 20)
+            return config['downloader'], 'ef' * 20
+        result = self.engine.RssEngine(restarted, lambda config: [item], submit).refresh(feed())
+        self.assertEqual(result['duplicate'], 1)
+        self.assertEqual(restarted.query()['total'], 2)
+        self.assertEqual(restarted.query(status='success')['total'], 2)
+
+    def test_unavailable_hash_history_rejects_before_submission(self):
+        item = {'title': 'One', 'enclosure': 'https://torrent.invalid/one'}
+        archive = self.db.with_name('offline-history.sqlite3')
+
+        def submit(config, item, url):
+            self.db.rename(archive)
+            self.db.mkdir()
+            try:
+                self.store.claim_hash(url, 'aa' * 20)
+            finally:
+                self.db.rmdir()
+                archive.rename(self.db)
+            return 'qB', 'aa' * 20
+
+        result = self.engine.RssEngine(self.store, lambda config: [item], submit).refresh(feed())
+        self.assertEqual(result['failed'], 1)
+        self.assertEqual(result['uncertain'], 0)
+        self.assertIsNotNone(self.store.prepare(feed(), item, item['enclosure']))
+
     def test_query_paginates_filters_and_binds_search_parameters(self):
         for title in ('First', 'Second', "literal %_' OR 1=1--"):
             row = self.store.prepare(feed(), {'title': title}, 'https://torrent.invalid/' + str(len(title)))
@@ -145,8 +274,13 @@ class EngineTests(unittest.TestCase):
                  {'title': 'same', 'enclosure': 'https://torrent.invalid/b'},
                  {'title': 'renamed', 'enclosure': 'https://torrent.invalid/a'}]
         submitted = []
-        engine = self.engine.RssEngine(self.store, lambda config: items,
-                                      lambda config, item, url: (submitted.append(url) or ('qB', 'hash')))
+        def submit(config, item, url):
+            torrent_hash = hashlib.sha1(url.encode()).hexdigest()
+            self.store.claim_hash(url, torrent_hash)
+            submitted.append(url)
+            return config['downloader'], torrent_hash
+
+        engine = self.engine.RssEngine(self.store, lambda config: items, submit)
         result = engine.refresh(feed())
         self.assertEqual(len(submitted), 2)
         self.assertEqual(result['duplicate'], 1)

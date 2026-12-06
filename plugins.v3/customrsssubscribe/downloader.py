@@ -1,5 +1,6 @@
-"""Downloader boundary; credentials remain owned by MoviePilot services."""
+"""Submit RSS torrents through the named MoviePilot downloader service."""
 import base64
+import json
 from pathlib import Path
 import posixpath
 import re
@@ -11,15 +12,28 @@ from .engine import SubmissionRejected
 
 def _torrent_hash(content):
     if isinstance(content, str) and urlsplit(content).scheme.lower() == 'magnet':
+        v2_hash = None
         for identity in parse_qs(urlsplit(content).query).get('xt', []):
-            value = identity[9:] if identity.lower().startswith('urn:btih:') else ''
-            if re.fullmatch('[a-fA-F0-9]{40}', value):
-                return value.lower()
-            if re.fullmatch('[a-zA-Z2-7]{32}', value):
-                return base64.b32decode(value.upper()).hex()
-        return None
-    from app.application.torrent.download import TorrentHelper
-    return TorrentHelper.get_torrent_hash(content)
+            value = identity.lower()
+            if re.fullmatch(r'urn:btih:[0-9a-f]{40}', value):
+                return value[9:]
+            if re.fullmatch(r'urn:btih:[a-z2-7]{32}', value):
+                return base64.b32decode(value[9:].upper()).hex()
+            if re.fullmatch(r'urn:btmh:1220[0-9a-f]{64}', value):
+                v2_hash = value[13:]
+        return v2_hash
+
+    try:
+        from app.domain.torrent import download_hashes
+    except ImportError:
+        from app.application.torrent.download import TorrentHelper
+        return TorrentHelper.get_torrent_hash(content)
+    hashes = download_hashes(content)
+    # MoviePilot includes the 40-character truncated v2 ID used by downloaders.
+    # Prefer the v1 identity of hybrid torrents, matching their BTIH magnet.
+    v2_hash = next((value for value in hashes if len(value) == 64), None)
+    return next((value for value in hashes if len(value) == 40
+                 and (not v2_hash or value != v2_hash[:40])), v2_hash)
 
 
 def _fetch_content(url, proxy):
@@ -34,97 +48,185 @@ def _fetch_content(url, proxy):
     return response.content
 
 
+def _labels(value):
+    return [tag.strip() for tag in (value or '').split(',') if tag.strip()]
+
+
+def _same_path(actual, wanted):
+    return bool(actual) and posixpath.normpath(str(actual)) == posixpath.normpath(str(wanted))
+
+
 class DownloaderAdapter:
     def __init__(self, service_helper, fetch_content=None, hash_content=None):
         self.services = service_helper
         self.fetch_content = fetch_content or _fetch_content
         self.hash_content = hash_content or _torrent_hash
 
-    @staticmethod
-    def _tags(value):
-        return {item.strip() for item in str(value or '').split(',') if item.strip()}
-
-    def _matches_settings(self, row, feed, mapped):
-        if posixpath.normpath(str(row.get('save_path') or '')) != posixpath.normpath(str(mapped)):
-            return False
-        if feed.get('category') and row.get('category') != feed['category']:
-            return False
-        if not self._tags(feed.get('tags')).issubset(self._tags(row.get('tags'))):
-            return False
-        return row.get('auto_tmm') is not True
-
-    @staticmethod
-    def _find(client, torrent_hash):
-        rows = client.torrents_info(torrent_hashes=torrent_hash)
-        if rows is None:
-            raise RuntimeError('下载器任务查询未返回结果')
-        for row in rows:
-            identities = {str(row.get(key) or '').lower() for key in ('hash','infohash_v1','infohash_v2')}
-            if torrent_hash.lower() in identities:
-                return row
-        return None
-
-    def submit(self, feed, item, url):
+    def submit(self, feed, item, url, *, claim_hash=None):
         try:
             service = self.services.get_service(name=feed['downloader'])
         except Exception:
-            raise SubmissionRejected('无法读取所选下载器，未提交下载请求')
+            raise SubmissionRejected('无法读取所选下载器，未提交下载请求') from None
         if not service or not service.config or not service.config.enabled:
             raise SubmissionRejected('所选下载器未配置或未启用，未提交下载请求')
         if service.type not in ('qbittorrent', 'transmission'):
             raise SubmissionRejected('目前支持qBittorrent与Transmission下载器')
-        try:
-            is_magnet = urlsplit(url).scheme.lower() == 'magnet'
-            content = ('magnet:' + url.split(':',1)[1]) if is_magnet else self.fetch_content(url, feed.get('proxy',False))
-            torrent_hash = self.hash_content(content)
-        except Exception:
-            raise SubmissionRejected('无法取得或解析种子身份，未提交下载请求')
-        if not torrent_hash:
-            raise SubmissionRejected('无法解析种子哈希，未提交下载请求')
-        if service.type == 'qbittorrent':
-            return self._qb_submit(service, feed, content, torrent_hash)
-        try:
-            result = service.module.download(content=content, download_dir=Path(feed['save_path']),
-                cookie='', label=feed.get('tags') or None, downloader=service.name)
-        except Exception:
-            raise RuntimeError('下载器请求异常，提交结果待确认')
-        if not result or not isinstance(result,(list,tuple)) or len(result)<2 or not result[1]:
-            raise RuntimeError('下载器未返回可核验任务身份，提交结果待确认')
-        return service.name, str(result[1])
-
-    def _qb_submit(self, service, feed, content, torrent_hash):
-        client = getattr(service.instance,'qbc',None)
+        attr = 'qbc' if service.type == 'qbittorrent' else 'trc'
+        client = getattr(service.instance, attr, None)
         if client is None:
-            raise SubmissionRejected('qBittorrent实例未连接，未提交下载请求')
+            raise SubmissionRejected('所选下载器未连接，未提交下载请求')
         try:
             mapped = service.module.normalize_path(Path(feed['save_path']), service.name)
-            existing = self._find(client,torrent_hash)
+            if not mapped:
+                raise ValueError
+            if urlsplit(url).scheme.lower() == 'magnet':
+                content = 'magnet:' + url.split(':', 1)[1]
+            else:
+                content = self.fetch_content(url, feed.get('proxy', False))
+            identity = self.hash_content(content)
         except Exception:
-            raise SubmissionRejected('无法核对下载器路径或已有任务，未提交下载请求')
-        if existing:
-            return service.name, str(existing.get('hash') or torrent_hash)
+            raise SubmissionRejected('无法取得种子身份或下载目录，未提交下载请求') from None
+        if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?', identity):
+            raise SubmissionRejected('无法解析种子哈希，未提交下载请求')
+        torrent_hash = identity.lower()
+        if claim_hash is not None:
+            claim_hash(torrent_hash)
+        if service.type == 'qbittorrent':
+            task_id = self._qb_submit(client, feed, content, torrent_hash, str(mapped))
+        else:
+            task_id = self._tr_submit(client, feed, content, torrent_hash, str(mapped))
+        return service.name, task_id
+
+    @staticmethod
+    def _find_qb(client, torrent_hash):
+        rows = client.torrents_info(torrent_hashes=torrent_hash[:40])
+        for row in rows:
+            identities = {str(row.get(key) or '').lower() for key in ('hash', 'infohash_v1', 'infohash_v2')}
+            if torrent_hash in identities or torrent_hash[:40] in identities:
+                return row
+        return None
+
+    def _qb_submit(self, client, feed, content, torrent_hash, mapped):
         try:
-            response = client.torrents_add(
-                urls=content if isinstance(content,str) else None,
-                torrent_files=content if isinstance(content,bytes) else None,
-                save_path=str(mapped), tags=feed.get('tags') or '',
-                category=feed.get('category') or '', is_paused=False,
-                use_auto_torrent_management=False)
+            existing = self._find_qb(client, torrent_hash)
         except Exception:
-            raise RuntimeError('下载器添加请求异常，提交结果待确认')
+            raise SubmissionRejected('无法查询下载器已有任务，未提交下载请求') from None
+        if existing:
+            return str(existing.get('hash') or torrent_hash)
+
+        data = {'savepath': mapped, 'tags': feed.get('tags') or '', 'category': feed.get('category') or '',
+                'autoTMM': 'false', 'paused': 'false', 'stopped': 'false'}
+        files = {'urls': (None, content)} if isinstance(content, str) else {'torrents': ('rss.torrent', content)}
+        # The public torrents_add retries even after a timeout/5xx in the pinned
+        # SDK. MoviePilot's authenticated client disables HTTPAdapter retries.
+        try:
+            response = client._request('post', 'torrents', 'add', data=data, files=files,
+                                       requests_args={'allow_redirects': False}).text
+        except Exception as error:
+            status = getattr(getattr(error, 'response', None), 'status_code', None)
+            if status != 409:
+                raise RuntimeError('下载器添加请求异常，提交结果待确认') from None
+            # The daemon may report a duplicate if another client added it
+            # after the read above. Confirm the identity without updating it.
+            result = None
+            conflict = True
+        else:
+            conflict = False
+            try:
+                result = json.loads(response)
+            except ValueError:
+                result = response.strip().lower()
+        rejected = result in ('fails.', 'fails') or (
+            isinstance(result, dict) and result.get('failure_count') == 1
+            and result.get('success_count') == 0 and result.get('pending_count') == 0
+            and not result.get('added_torrent_ids'))
+
         for attempt in range(3):
             try:
-                row = self._find(client,torrent_hash)
+                row = self._find_qb(client, torrent_hash)
             except Exception:
-                raise RuntimeError('下载器添加后无法确认任务，提交结果待确认')
+                raise RuntimeError('下载器添加后无法确认任务，提交结果待确认') from None
             if row:
-                if not self._matches_settings(row,feed,mapped):
+                task_id = str(row.get('hash') or torrent_hash)
+                if conflict or rejected:
+                    return task_id
+                if isinstance(result, dict) and result.get('added_torrent_ids'):
+                    added_ids = {str(value).lower() for value in result['added_torrent_ids']}
+                    if added_ids.isdisjoint((task_id.lower(), torrent_hash, torrent_hash[:40])):
+                        raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
+                if (not _same_path(row.get('save_path'), mapped) or row.get('auto_tmm') is not False
+                        or (data['category'] and row.get('category') != data['category'])
+                        or not set(_labels(data['tags'])).issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
-                return service.name, str(row.get('hash') or torrent_hash)
+                return task_id
             if attempt < 2:
                 time.sleep(0.5)
-        if response is False or (isinstance(response,str) and response.strip().lower() not in ('ok.','ok')):
-            raise SubmissionRejected('下载器明确拒绝添加任务')
-        if isinstance(response,dict) and response.get('success_count')==0 and response.get('pending_count',0)==0:
+        if rejected:
             raise SubmissionRejected('下载器明确拒绝添加任务')
         raise RuntimeError('下载器未确认任务是否已接受，请人工确认后处理')
+
+    @staticmethod
+    def _find_tr(client, torrent_hash):
+        rows = client.get_torrents(ids=torrent_hash[:40], arguments=['hashString', 'downloadDir', 'labels'])
+        return next((row for row in rows if row.hash_string.lower() in (torrent_hash, torrent_hash[:40])), None)
+
+    def _tr_submit(self, client, feed, content, torrent_hash, mapped):
+        try:
+            existing = self._find_tr(client, torrent_hash)
+        except Exception:
+            raise SubmissionRejected('无法查询下载器已有任务，未提交下载请求') from None
+        if existing:
+            return existing.hash_string.lower()
+
+        labels = _labels(feed.get('tags'))
+        if not labels:
+            try:
+                from app.runtime.settings import get_runtime_setting
+                labels = _labels(get_runtime_setting('TORRENT_TAG', None))
+            except Exception:
+                raise SubmissionRejected('无法读取默认种子标签，未提交下载请求') from None
+        if feed.get('category'):
+            labels.append(feed['category'])
+        labels = list(dict.fromkeys(labels))
+        args = {'download-dir': mapped, 'paused': False}
+        if labels:
+            args['labels'] = labels
+        if isinstance(content, bytes):
+            args['metainfo'] = base64.b64encode(content).decode('ascii')
+        else:
+            args['filename'] = content
+        # SDK add_torrent merges added/duplicate, and the host's status helper
+        # retries on ambiguous transport errors. Keep the original RPC outcome.
+        try:
+            reply = json.loads(client._http_query({'method': 'torrent-add', 'arguments': args}))
+        except Exception:
+            raise RuntimeError('下载器添加请求异常，提交结果待确认') from None
+        if not isinstance(reply, dict) or not isinstance(reply.get('result'), str):
+            raise RuntimeError('下载器响应无效，提交结果待确认')
+        if reply['result'] != 'success':
+            raise SubmissionRejected('下载器明确拒绝添加任务')
+        result = reply.get('arguments')
+        if not isinstance(result, dict) or len(result.keys() & {'torrent-added', 'torrent-duplicate'}) != 1:
+            raise RuntimeError('下载器未确认任务是否已接受，请人工确认后处理')
+        duplicate = 'torrent-duplicate' in result
+        task = result['torrent-duplicate' if duplicate else 'torrent-added']
+        if not isinstance(task, dict) or type(task.get('id')) is not int or task['id'] < 0:
+            raise RuntimeError('下载器返回的任务编号无效，请人工确认')
+        task_hash = str(task.get('hashString') or '').lower()
+        if task_hash not in (torrent_hash, torrent_hash[:40]):
+            raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
+        if duplicate:
+            return task_hash
+        try:
+            row = self._find_tr(client, torrent_hash)
+            if not row or row.id != task['id'] or not _same_path(row.download_dir, mapped):
+                raise ValueError
+            if labels and not set(labels).issubset(row.labels):
+                # RPC 16 supports torrent-set labels but ignores labels on add.
+                client.change_torrent(ids=row.id, labels=list(dict.fromkeys([*row.labels, *labels])))
+                row = self._find_tr(client, torrent_hash)
+                if not row or row.id != task['id'] or not set(labels).issubset(row.labels):
+                    raise ValueError
+        except Exception:
+            raise RuntimeError('任务已添加，但目录或标签未能确认，请人工确认') from None
+        return task_hash

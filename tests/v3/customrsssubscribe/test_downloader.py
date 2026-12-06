@@ -1,8 +1,10 @@
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGE = ROOT / 'plugins.v3/customrsssubscribe'
@@ -32,13 +34,45 @@ class Qb:
     def torrents_info(self, **kwargs):
         return list(self.rows)
 
-    def torrents_add(self, **kwargs):
-        self.added.append(kwargs)
+    def _request(self, http_method, api_namespace, api_method, *, data, files, requests_args):
+        assert (http_method, api_namespace, api_method) == ('post', 'torrents', 'add')
+        self.added.append((data, files))
         if self.appear:
-            self.rows = [{'hash': HASH, 'save_path': kwargs['save_path'],
-                          'category': kwargs['category'], 'tags': kwargs['tags'],
+            self.rows = [{'hash': HASH, 'save_path': data['savepath'],
+                          'category': data['category'], 'tags': data['tags'],
                           'auto_tmm': False}]
-        return self.response
+        result = self.response if isinstance(self.response, str) else json.dumps(self.response)
+        return types.SimpleNamespace(text=result)
+
+
+class Transmission:
+    def __init__(self):
+        self.rows = []
+        self.added = []
+        self.changed = []
+        self.ignore_labels_on_add = False
+        self.response = {'result': 'success', 'arguments': {
+            'torrent-added': {'id': 42, 'hashString': HASH.upper(), 'name': 'title'}}}
+
+    def get_torrents(self, *, ids, arguments):
+        assert ids == HASH
+        return list(self.rows)
+
+    def _http_query(self, query):
+        assert query['method'] == 'torrent-add'
+        args = query['arguments']
+        self.added.append(args)
+        if isinstance(self.response, Exception):
+            raise self.response
+        if not self.rows:
+            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, download_dir=args['download-dir'],
+                        labels=[] if self.ignore_labels_on_add else args.get('labels', []))]
+        return json.dumps(self.response)
+
+    def change_torrent(self, *, ids, labels):
+        assert ids == 42
+        self.rows[0].labels = labels
+        self.changed.append(labels)
 
 
 class AdapterTests(unittest.TestCase):
@@ -59,17 +93,17 @@ class AdapterTests(unittest.TestCase):
     def test_qb_sets_category_tags_path_without_auto_management(self):
         result = self.adapter().submit(self.feed, {}, URL)
         self.assertEqual(result, ('qb-main', HASH))
-        args = self.qb.added[0]
-        self.assertEqual(args['save_path'], '/mapped/downloads/tv')
+        args, _ = self.qb.added[0]
+        self.assertEqual(args['savepath'], '/mapped/downloads/tv')
         self.assertEqual(args['category'], 'shows')
         self.assertEqual(args['tags'], 'rss,tv')
-        self.assertIs(args['use_auto_torrent_management'], False)
+        self.assertEqual(args['autoTMM'], 'false')
 
     def test_uppercase_magnet_scheme_is_not_fetched_as_http(self):
         def must_not_fetch(url,proxy):
             raise AssertionError('magnet must not use HTTP')
         self.assertEqual(self.adapter(fetch_content=must_not_fetch).submit(self.feed,{},URL.replace('magnet:','MAGNET:')),('qb-main',HASH))
-        self.assertTrue(self.qb.added[0]['urls'].startswith('magnet:'))
+        self.assertTrue(self.qb.added[0][1]['urls'][1].startswith('magnet:'))
 
     def test_new_qb_response_is_accepted_only_after_task_is_confirmed(self):
         self.qb.response = {'success_count':1,'pending_count':0,'added_torrent_ids':[HASH]}
@@ -79,6 +113,41 @@ class AdapterTests(unittest.TestCase):
         self.qb.appear = False
         with self.assertRaises(RuntimeError):
             self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(len(self.qb.added), 1)
+
+    def test_qb_racing_http_conflict_uses_existing_task_without_changing_it(self):
+        class Conflict(Exception):
+            response = types.SimpleNamespace(status_code=409)
+        def racing_add(*args, **kwargs):
+            self.qb.rows = [{'hash': HASH, 'save_path': '/elsewhere', 'tags': 'manual', 'auto_tmm': True}]
+            raise Conflict
+        self.qb._request = racing_add
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('qb-main', HASH))
+        self.assertEqual(self.qb.rows[0]['tags'], 'manual')
+
+    def test_new_qb_task_must_confirm_manual_path_management(self):
+        original_add = self.qb._request
+        def add(*args, **kwargs):
+            response = original_add(*args, **kwargs)
+            del self.qb.rows[0]['auto_tmm']
+            return response
+        self.qb._request = add
+        with self.assertRaises(RuntimeError):
+            self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(len(self.qb.added), 1)
+
+    def test_modern_qb_mismatched_response_id_is_uncertain(self):
+        self.qb.response = {'success_count': 1, 'pending_count': 0, 'added_torrent_ids': ['b' * 40]}
+        with self.assertRaises(RuntimeError):
+            self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(len(self.qb.added), 1)
+
+    def test_qb_accepts_full_v2_add_identity_with_truncated_task_id(self):
+        full_hash = HASH + 'b' * 24
+        self.qb.response = {'success_count': 1, 'failure_count': 0, 'pending_count': 0,
+                            'added_torrent_ids': [full_hash]}
+        result = self.adapter().submit(self.feed, {}, 'magnet:?xt=urn:btmh:1220' + full_hash)
+        self.assertEqual(result, ('qb-main', HASH))
         self.assertEqual(len(self.qb.added), 1)
 
     def test_existing_matching_torrent_is_not_added_or_changed(self):
@@ -99,6 +168,26 @@ class AdapterTests(unittest.TestCase):
             self.adapter().submit(self.feed, {}, URL)
         self.assertEqual(self.qb.added, [])
 
+    def test_older_host_uses_existing_torrent_helper_for_http_enclosures(self):
+        class TorrentHelper:
+            @staticmethod
+            def get_torrent_hash(content):
+                return HASH if content == b'torrent bytes' else None
+        older_host = {'app.domain.torrent': types.ModuleType('app.domain.torrent'),
+                      'app.application.torrent.download': types.SimpleNamespace(TorrentHelper=TorrentHelper)}
+        with patch.dict(sys.modules, older_host):
+            adapter = self.adapter(fetch_content=lambda url, proxy: b'torrent bytes')
+            self.assertEqual(adapter.submit(self.feed, {}, 'https://site.invalid/rss.torrent'), ('qb-main', HASH))
+        self.assertEqual(self.qb.added[0][1]['torrents'][1], b'torrent bytes')
+
+    def test_v2_magnet_claims_full_hash_and_recognizes_truncated_client_id(self):
+        claimed = []
+        self.qb.rows = [{'hash': HASH, 'save_path': '/elsewhere', 'tags': 'manual'}]
+        result = self.adapter().submit(self.feed, {}, 'magnet:?xt=urn:btmh:1220' + 'a' * 64, claim_hash=claimed.append)
+        self.assertEqual(result, ('qb-main', HASH))
+        self.assertEqual(claimed, ['a' * 64])
+        self.assertEqual(self.qb.added, [])
+
     def test_http_enclosure_is_fetched_as_bytes_before_submitting(self):
         fetched=[]
         def request(url, proxy):
@@ -106,8 +195,8 @@ class AdapterTests(unittest.TestCase):
             return b'test torrent bytes'
         adapter=self.adapter(fetch_content=request, hash_content=lambda content:HASH)
         self.assertEqual(adapter.submit(self.feed, {}, 'https://site.invalid/download?passkey=secret'),('qb-main',HASH))
-        self.assertEqual(self.qb.added[0]['torrent_files'], b'test torrent bytes')
-        self.assertIsNone(self.qb.added[0]['urls'])
+        self.assertEqual(self.qb.added[0][1]['torrents'][1], b'test torrent bytes')
+        self.assertNotIn('urls', self.qb.added[0][1])
         self.assertEqual(len(fetched),1)
 
     def test_fetch_failure_does_not_mark_result_uncertain_or_call_downloader(self):
@@ -118,26 +207,97 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn('secret',str(caught.exception))
         self.assertEqual(self.qb.added, [])
 
-    def test_transmission_receives_its_selected_instance_and_path(self):
-        calls=[]
-        def download(**kwargs):
-            calls.append(kwargs)
-            return ('tr-main',HASH,None,'ok')
-        self.service.name='tr-main'
-        self.service.type='transmission'
-        self.service.module.download=download
-        self.helper.get_service=lambda name:self.service
-        self.feed['downloader']='tr-main'
-        self.assertEqual(self.adapter().submit(self.feed,{},URL),('tr-main',HASH))
-        self.assertEqual(calls[0]['downloader'],'tr-main')
-        self.assertEqual(calls[0]['download_dir'],Path('/downloads/tv'))
-        self.assertEqual(calls[0]['label'],'rss,tv')
+    def transmission(self):
+        client = Transmission()
+        service = types.SimpleNamespace(name='tr-main', type='transmission', instance=types.SimpleNamespace(trc=client),
+            config=types.SimpleNamespace(enabled=True), module=self.service.module)
+        self.feed['downloader'] = 'tr-main'
+        self.helper.get_service = lambda name: service if name == 'tr-main' else self.service
+        return client
 
-    def test_transmission_missing_hash_is_uncertain_not_retryable(self):
-        self.service.type='transmission'
-        self.service.module.download=lambda **kwargs:(None,None,None,'query timed out')
+    def test_transmission_applies_selected_path_and_deduplicated_category_labels(self):
+        client = self.transmission()
+        self.feed['tags'] = 'rss, tv, shows, rss'
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        self.assertEqual(client.added, [{'filename': URL, 'download-dir': '/mapped/downloads/tv',
+                                       'paused': False, 'labels': ['rss', 'tv', 'shows']}])
+        self.assertEqual(client.changed, [])
+        self.assertEqual(self.qb.added, [])
+
+    def test_transmission_labels_are_applied_to_proven_new_task_on_older_rpc(self):
+        client = self.transmission()
+        client.ignore_labels_on_add = True
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        self.assertEqual(client.changed, [['rss', 'tv', 'shows']])
+        self.assertEqual(len(client.added), 1)
+
+    def test_blank_transmission_tags_use_host_default_and_feed_category(self):
+        client = self.transmission()
+        self.feed['tags'] = ''
+        for default, wanted in [('mp, shows', ['mp', 'shows']), (None, ['shows'])]:
+            runtime = types.SimpleNamespace(get_runtime_setting=lambda name, default_value: default)
+            with self.subTest(default=default), patch.dict(sys.modules, {'app.runtime.settings': runtime}):
+                client.rows.clear()
+                self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+                self.assertEqual(client.added[-1]['labels'], wanted)
+
+    def test_existing_transmission_task_with_different_settings_is_untouched(self):
+        client = self.transmission()
+        client.rows = [types.SimpleNamespace(hash_string=HASH, download_dir='/other', labels=['old'])]
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        self.assertEqual(client.added, [])
+        self.assertEqual(client.changed, [])
+
+    def test_transmission_racing_duplicate_is_accepted_without_label_changes(self):
+        client = self.transmission()
+        client.response['arguments'] = {'torrent-duplicate': {'hashString': HASH, 'name': 'title', 'id': 42}}
+        client.ignore_labels_on_add = True
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        self.assertEqual(client.changed, [])
+
+    def test_transmission_ambiguous_add_result_is_not_retried(self):
+        client = self.transmission()
+        for result in (TimeoutError(), {}, {'result': 'success', 'arguments': {}},
+                       {'result': 'success', 'arguments': {'torrent-added': {'id': 42, 'hashString': 'b' * 40}}},
+                       {'result': 'success', 'arguments': {'torrent-added': {'hashString': HASH}}}):
+            with self.subTest(result=result):
+                client.response = result
+                client.added.clear()
+                client.rows.clear()
+                with self.assertRaises(RuntimeError):
+                    self.adapter().submit(self.feed, {}, URL)
+                self.assertEqual(len(client.added), 1)
+                self.assertEqual(client.changed, [])
+
+    def test_claim_receives_normalized_hash_before_add_and_propagates_conflict(self):
+        class Conflict(Exception):
+            pass
+        claims = []
+        conflict = Conflict()
+        def claim(torrent_hash):
+            claims.append(torrent_hash)
+            raise conflict
+        adapter = self.adapter(hash_content=lambda _: HASH.upper())
+        with self.assertRaises(Conflict) as caught:
+            adapter.submit(self.feed, {}, URL, claim_hash=claim)
+        self.assertIs(caught.exception, conflict)
+        self.assertEqual(claims, [HASH])
+        self.assertEqual(self.qb.added, [])
+
+    def test_invalid_identity_is_rejected_before_claim(self):
+        claimed = []
+        for bad_hash in ('garbage', 42, 'z' * 40):
+            with self.subTest(bad_hash=bad_hash), self.assertRaises(self.module.SubmissionRejected):
+                self.adapter(hash_content=lambda _: bad_hash).submit(self.feed, {}, URL, claim_hash=claimed.append)
+        self.assertEqual(claimed, [])
+        self.assertEqual(self.qb.added, [])
+
+    def test_unrecognized_qb_reply_is_uncertain(self):
+        self.qb.response = '<html>gateway error</html>'
+        self.qb.appear = False
         with self.assertRaises(RuntimeError):
-            self.adapter().submit(self.feed,{},URL)
+            self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(len(self.qb.added), 1)
 
 
 if __name__=='__main__':
