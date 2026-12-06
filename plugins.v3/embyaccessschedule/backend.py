@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-DAY = re.compile(r"[01]{48}")
+LEGACY_DAY = re.compile(r"[01]{48}")
+MINUTES_PER_DAY = 24 * 60
+MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY
 UNCERTAIN = "上次写入结果不明，请管理员核对账号的禁用归属"
 
 
@@ -29,6 +31,33 @@ def _key(account: dict) -> str:
     return f"{account['server_id']}:{account['user_id']}"
 
 
+def _minute_ranges(day: list) -> list[list[int]]:
+    for interval in day:
+        if not isinstance(interval, list) or len(interval) != 2:
+            raise ValueError("时段需要起止两个分钟数")
+        start, end = interval
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= MINUTES_PER_DAY:
+            raise ValueError("时段起止必须为 0 至 1440 的整数，且开始早于结束")
+
+    merged = []
+    for start, end in sorted(day):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _parse_week(week: list) -> list[list[list[int]]]:
+    if not isinstance(week, list) or len(week) != 7:
+        raise ValueError("每周时间表需要七天")
+    if all(isinstance(day, str) and LEGACY_DAY.fullmatch(day) for day in week):
+        return [[[m.start() * 30, m.end() * 30] for m in re.finditer("1+", day)] for day in week]
+    if not all(isinstance(day, list) for day in week):
+        raise ValueError("每天需要有效的时段列表，或全周使用旧版 48 位时间表")
+    return [_minute_ranges(day) for day in week]
+
+
 def parse_rules(raw: list) -> list[dict]:
     """整份配置校验成功后才交给调用方替换。"""
     if not isinstance(raw, list):
@@ -39,25 +68,25 @@ def parse_rules(raw: list) -> list[dict]:
         key = _key(account)
         if key in rules:
             raise ValueError("同一服务器的账号存在重复规则")
-        week = item.get("week")
-        if (not isinstance(week, list) or len(week) != 7
-                or not all(isinstance(day, str) and DAY.fullmatch(day) for day in week)):
-            raise ValueError("每周时间表需要七天，每天需要 48 个值为 0 或 1 的半小时格")
-        rules[key] = dict(account, week=week.copy())
+        rules[key] = dict(account, week=_parse_week(item.get("week")))
     return list(rules.values())
 
 
-def _schedule(week: list[str], now: datetime) -> tuple[bool, str]:
-    slots = "".join(week)
-    index = now.weekday() * 48 + now.hour * 2 + now.minute // 30
-    current = slots[index]
-    allowed = current == "1"
-    # 复制一周即可在周日直接找到下周一及以后的首次变化。
-    boundary = (slots + slots).find("0" if allowed else "1", index + 1)
-    if boundary < 0:
+def _schedule(week: list[list[list[int]]], now: datetime) -> tuple[bool, str]:
+    minute = now.hour * 60 + now.minute
+    allowed = any(start <= minute < end for start, end in week[now.weekday()])
+    boundaries = set()
+    for day, intervals in enumerate(week):
+        offset = day * MINUTES_PER_DAY
+        for start, end in intervals:
+            # 连续跨日时，前一天的结束和次日的开始在同一分钟抵消，周末亦然。
+            boundaries.symmetric_difference_update((offset + start, (offset + end) % MINUTES_PER_WEEK))
+    if not boundaries:
         return allowed, "整周无切换"
-    floor = now.replace(minute=now.minute // 30 * 30, second=0, microsecond=0)
-    return allowed, (floor + timedelta(minutes=30 * (boundary - index))).strftime("%Y-%m-%d %H:%M")
+    current = now.weekday() * MINUTES_PER_DAY + minute
+    following = min((b for b in boundaries if b > current), default=MINUTES_PER_WEEK + min(boundaries))
+    change = now.replace(second=0, microsecond=0) + timedelta(minutes=following - current)
+    return allowed, change.strftime("%Y-%m-%d %H:%M")
 
 
 class _StorageError(Exception):

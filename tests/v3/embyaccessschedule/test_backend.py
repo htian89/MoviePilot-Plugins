@@ -25,7 +25,7 @@ def backend():
 def rule(week=None, **identity):
     return {
         "server": "家庭", "server_id": "nas-1", "user_id": "u1", "name": "小明",
-        "week": [RED] * 7 if week is None else week,
+        "week": [[] for _ in range(7)] if week is None else week,
         **identity,
     }
 
@@ -86,20 +86,46 @@ def dep(backend):
 
 
 def test_parser_retains_individual_full_weeks_and_discards_extra_fields(backend):
-    raw = [rule(extra="ignored"), rule([GREEN] * 7, server_id="nas-2")]
-    assert backend.parse_rules(raw) == [rule(), rule([GREEN] * 7, server_id="nas-2")]
+    raw = [rule([RED] * 7, extra="ignored"), rule([GREEN] * 7, server_id="nas-2")]
+    assert backend.parse_rules(raw) == [rule(), rule([[[0, 1440]]] * 7, server_id="nas-2")]
     assert backend.parse_rules([]) == []
+
+
+def test_legacy_slots_become_separate_minute_windows_without_mutating_input(backend):
+    legacy = [rule(["1" + "0" * 19 + "11" + "0" * 25 + "1"] + [RED] * 6)]
+    original = deepcopy(legacy)
+    assert backend.parse_rules(legacy) == [rule([[[0, 30], [600, 660], [1410, 1440]]] + [[]] * 6)]
+    assert legacy == original
+
+
+def test_minute_ranges_are_sorted_and_merged_without_mutating_input(backend):
+    raw = [rule([[[1411, 1440], [7, 12], [3, 8], [12, 13], [6, 7]]] + [[]] * 6)]
+    original = deepcopy(raw)
+    normalized = backend.parse_rules(raw)
+    assert normalized == [rule([[[3, 13], [1411, 1440]]] + [[]] * 6)]
+    normalized[0]["week"][0][1][1] = 1439
+    assert raw == original
 
 
 @pytest.mark.parametrize("bad", [
     None, {}, [{}], [rule([RED] * 6)], [rule(RED * 7)], [rule([RED[:-1]] * 7)],
     [rule(["x" * 48] * 7)], [rule([["1"] * 48] * 7)], [rule(user_id="../u1")],
+    [rule([RED] + [[]] * 6)], [rule([None] + [[]] * 6)],
     [rule(server_id="nas:1")], [rule(server="")], [rule(name=None)],
     [rule(), rule(server="另一连接", name="不同名称")],
 ])
 def test_invalid_config_and_duplicate_stable_ids_are_rejected(backend, bad):
     with pytest.raises(ValueError):
         backend.parse_rules(bad)
+
+
+@pytest.mark.parametrize("interval", [
+    None, [], [1], [1, 2, 3], [True, 5], [3, False], ["1", 3], [2.5, 3],
+    [-1, 4], [0, 1441], [0, 0], [1440, 1439],
+])
+def test_invalid_minute_range_rejects_the_whole_week(backend, interval):
+    with pytest.raises(ValueError):
+        backend.parse_rules([rule([[[0, 1], interval]] + [[]] * 6)])
 
 
 def test_beijing_boundary_preserves_policy_and_recovers_after_restart(dep):
@@ -125,12 +151,32 @@ def test_beijing_boundary_preserves_policy_and_recovers_after_restart(dep):
 
 
 def test_cross_week_one_continuous_window_and_second_window(dep):
-    monday = "1" + "0" * 19 + "11" + "0" * 26
-    schedule = [rule([monday] + [RED] * 5 + ["0" * 47 + "1"])]
+    monday = [[0, 13], [607, 643]]
+    schedule = [rule([monday] + [[]] * 5 + [[[1427, 1440]]])]
     row, = dep.sync(schedule, "2026-12-06T23:59:59+08:00")
-    assert "允许" in row["state"] and "12-07 00:30" in row["next_change"]
-    row, = dep.sync(schedule, "2026-12-07T00:30:00+08:00")
-    assert "禁用" in row["state"] and "12-07 10:00" in row["next_change"]
+    assert "允许" in row["state"] and row["next_change"] == "2026-12-07 00:13"
+    row, = dep.sync(schedule, "2026-12-07T00:13:00+08:00")
+    assert "禁用" in row["state"] and row["next_change"] == "2026-12-07 10:07"
+    dep.restart()
+    row, = dep.sync(schedule, "2026-12-07T02:07:00Z")
+    assert "允许" in row["state"] and row["next_change"] == "2026-12-07 10:43"
+    assert dep.client.writes == [True, False]
+    row, = dep.sync(schedule, "2026-12-07T10:43:19+08:00")
+    assert "禁用" in row["state"] and row["next_change"] == "2026-12-13 23:47"
+
+
+def test_midnight_boundary_and_one_minute_window(dep):
+    schedule = [rule([[[1439, 1440]]] + [[]] * 6)]
+    row, = dep.sync(schedule, "2026-12-07T23:58:59+08:00")
+    assert "禁用" in row["state"] and row["next_change"] == "2026-12-07 23:59"
+    row, = dep.sync(schedule, "2026-12-07T23:59:00+08:00")
+    assert "允许" in row["state"] and row["next_change"] == "2026-12-08 00:00"
+
+
+@pytest.mark.parametrize(("day", "state"), [([], "禁用"), ([[0, 1440]], "允许")])
+def test_unchanging_minute_schedule_has_no_weekly_boundary(dep, day, state):
+    row, = dep.sync([rule([day] * 7)])
+    assert state in row["state"] and row["next_change"] == "整周无切换"
 
 
 def test_preexisting_disabled_never_becomes_owned_or_enabled(dep):

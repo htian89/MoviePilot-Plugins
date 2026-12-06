@@ -63,7 +63,7 @@ function remove() {
 
 function changeWeek(week) {
   const rule = current.value
-  if (week.every((row, day) => row === rule.week[day])) return
+  if (JSON.stringify(week) === JSON.stringify(rule.week)) return
   if (!history.has(selected.value)) history.set(selected.value, [])
   history.get(selected.value).push(rule.week)
   rule.week = week

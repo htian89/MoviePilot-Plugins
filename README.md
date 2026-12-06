@@ -1,6 +1,6 @@
 # htian89 的 MoviePilot 插件
 
-**Emby 播放时段控制**可为每个 Emby 用户分别绘制每周播放时间表。点击或滑动设置半小时时段，由 MoviePilot 按北京时间启用和禁用受管账号。[使用说明](plugins.v3/embyaccessschedule/README.md)
+**Emby 播放时段控制**可为每个 Emby 用户按分钟设置每周播放时间。支持在半小时网格上拖选，点击双色格可微调起止时间。MoviePilot 按北京时间启用和禁用受管账号。[使用说明](plugins.v3/embyaccessschedule/README.md)
 
 **Emby 影视防重播**支持为多个 Emby 用户分别限制电影和单集重播。可按播放进度或已看状态累计完成次数，达到设定次数后立即或延迟屏蔽，并可开启消息通知。[插件配置说明](plugins.v3/embywatchonce/README.md)
 

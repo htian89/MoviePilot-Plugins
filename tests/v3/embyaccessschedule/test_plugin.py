@@ -7,7 +7,7 @@ from app.plugins import embyaccessschedule as plugin_module
 from app.plugins.embyaccessschedule import EmbyAccessSchedule
 
 ACCOUNT = {"server": "NAS", "server_id": "nas1", "user_id": "user1", "name": "家庭"}
-DENY = {**ACCOUNT, "week": ["0" * 48] * 7}
+DENY = {**ACCOUNT, "week": [[] for _ in range(7)]}
 
 
 @pytest.fixture
@@ -63,9 +63,10 @@ def host(monkeypatch):
 def test_weekly_rule_at_host_entrypoints(host):
     fresh, policy, http = host
     p = fresh()
-    p.init_plugin({"enabled": True, "rules": [DENY]})
+    p.init_plugin({"enabled": True, "rules": [{**ACCOUNT, "week": ["0" * 48] * 7}]})
     assert policy == {"IsDisabled": True, "IsAdministrator": False, "BlockedTags": ["private"]}
     assert p.get_form()[1]["accounts"] == [ACCOUNT]
+    assert p.get_form()[1]["rules"] == [DENY]
     assert p.status()["rows"][0]["name"] == "家庭"
     assert p.get_render_mode() == ("vue", "dist/assets")
     job, = p.get_service()
@@ -73,7 +74,7 @@ def test_weekly_rule_at_host_entrypoints(host):
     assert http.post_res.call_count == 1
     p.stop_service()
     assert policy["IsDisabled"]
-    p.init_plugin({"enabled": True, "rules": [{**DENY, "week": ["1" * 48] * 7}]})
+    p.init_plugin({"enabled": True, "rules": [{**ACCOUNT, "week": [[[0, 1440]]] * 7}]})
     assert not policy["IsDisabled"]
     job["func"](**job["func_kwargs"])
     assert not policy["IsDisabled"]
@@ -99,13 +100,14 @@ def test_disable_plugin_restores_after_connection_recovers_and_restart(host):
     assert p.status()["rows"] == recovered
 
 
-def test_invalid_saved_grid_keeps_the_last_good_config_across_restart(host):
+def test_invalid_minute_range_restores_last_good_legacy_config_across_restart(host):
     fresh, policy, _ = host
     p = fresh()
     p.init_plugin({"enabled": True, "rules": [DENY]})
+    p.save_data("last_config", {"enabled": True, "rules": [{**ACCOUNT, "week": ["0" * 48] * 7}]})
     p.stop_service()
     p = fresh()
-    p.init_plugin({"enabled": True, "rules": [{**DENY, "week": ["0" * 48] * 6}]})
+    p.init_plugin({"enabled": True, "rules": [{**ACCOUNT, "week": [[[10, 9]]] + [[]] * 6}]})
     assert policy["IsDisabled"] and p.get_state()
     assert p.get_form()[1]["form_error"]
     assert p.get_form()[1]["rules"] == [DENY]
