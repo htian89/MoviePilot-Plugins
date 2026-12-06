@@ -125,8 +125,8 @@ class EngineTests(unittest.TestCase):
 
     def test_retry_settings_validate_limits_and_defaults(self):
         parsed, = self.engine.parse_feeds([feed()])
-        self.assertEqual((parsed['retry_count'], parsed['retry_interval_minutes']), (3, 10))
-        for count, interval in ((0, 1), (100, 525600)):
+        self.assertEqual((parsed['retry_count'], parsed['retry_interval_minutes']), (1, 10))
+        for count, interval in ((0, 1), (3, 10), (100, 525600)):
             parsed, = self.engine.parse_feeds([feed(retry_count=count, retry_interval_minutes=interval)])
             self.assertEqual((parsed['retry_count'], parsed['retry_interval_minutes']), (count, interval))
         for field, values in [('retry_count', (-1, 101, False, '3', 1.5)),
@@ -137,7 +137,7 @@ class EngineTests(unittest.TestCase):
 
     def test_due_retry_survives_restart_and_feed_eviction_with_failure_log(self):
         item = {'title': 'Show', 'description': 'HD', 'link': 'https://torrent.invalid/show'}
-        config = feed(whitelist=['HD'], retry_interval_minutes=3)
+        config = feed(whitelist=['HD'], retry_count=3, retry_interval_minutes=3)
         calls = []
         def submit(config, item, url):
             calls.append((config['downloader'], item['title'], url))
@@ -173,7 +173,7 @@ class EngineTests(unittest.TestCase):
         def reject(*args):
             raise self.engine.SubmissionRejected()
         runner = self.engine.RssEngine(self.store, lambda _: [item], reject)
-        config = feed(retry_count=1, retry_interval_minutes=2)
+        config = feed(retry_interval_minutes=2)
         other = feed(id='other', retry_count=100, retry_interval_minutes=1)
         self.assertEqual(runner.refresh(config)['failed'], 1)
         for tick in ('2026-01-01T00:01:00+00:00', '2026-01-01T00:02:00+00:00'):
@@ -289,7 +289,10 @@ class EngineTests(unittest.TestCase):
         self.assertIsNone(row['next_retry_at'])
         self.assertEqual(row['attempt_log'], [{'attempt': 2, 'at': '2025-01-02T00:00:00+00:00',
                                               'message': 'Old rejection'}])
-        self.assertEqual(runner.refresh(feed())['downloaded'], 1)
+        self.assertEqual(runner.refresh(feed())['downloaded'], 0)
+        extended = feed(retry_count=2)
+        store.configure_retries(extended)
+        self.assertEqual(runner.refresh(extended)['downloaded'], 1)
         row, = self.engine.HistoryStore(legacy).query()['items']
         self.assertEqual((row['id'], row['attempts'], len(row['attempt_log'])), (42, 3, 1))
 

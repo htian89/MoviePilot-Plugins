@@ -17,6 +17,9 @@ import time
 from urllib.parse import urlsplit
 
 
+DEFAULT_RETRY_COUNT = 1
+
+
 class SubmissionRejected(Exception):
     """A downloader explicitly rejected the request without accepting a task."""
 
@@ -91,7 +94,7 @@ def parse_feeds(value):
         interval = raw.get('interval_minutes', 30)
         if type(interval) is not int or interval < 1 or interval > 525600:
             raise ValueError('刷新周期必须为 1 至 525600 的整数分钟')
-        retry_count = raw.get('retry_count', 3)
+        retry_count = raw.get('retry_count', DEFAULT_RETRY_COUNT)
         if type(retry_count) is not int or not 0 <= retry_count <= 100:
             raise ValueError('重试次数必须为 0 至 100 的整数')
         retry_interval = raw.get('retry_interval_minutes', 10)
@@ -132,7 +135,7 @@ def _digest(value):
 
 def _policy_key(feed):
     values = [feed.get('url'), feed.get('enabled', True), feed.get('whitelist', []),
-              feed.get('blacklist', []), feed.get('retry_count', 3), feed.get('retry_interval_minutes', 10)]
+              feed.get('blacklist', []), feed.get('retry_count', DEFAULT_RETRY_COUNT), feed.get('retry_interval_minutes', 10)]
     return _digest(json.dumps(values, ensure_ascii=False))
 
 
@@ -245,7 +248,7 @@ class HistoryStore:
 
     @staticmethod
     def _configure_row(connection, row, feed, item, source, policy):
-        count = feed.get('retry_count', 3)
+        count = feed.get('retry_count', DEFAULT_RETRY_COUNT)
         interval = feed.get('retry_interval_minutes', 10)
         enabled = feed.get('enabled', True) and source == _digest(feed['url']) and _matches(feed, item)
         due = None
@@ -359,7 +362,7 @@ class HistoryStore:
                 (feed_name,title,description,downloader,save_path,tags,category,status,
                  url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy)
                 VALUES (?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
-                values + (url, feed['id'], key, now, now, feed.get('retry_count', 3),
+                values + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
                           feed.get('retry_interval_minutes', 10), source, policy))
             return cursor.lastrowid
 

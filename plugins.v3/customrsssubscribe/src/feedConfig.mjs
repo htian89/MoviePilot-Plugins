@@ -21,7 +21,7 @@ function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
     id = legacyId, name = `RSS ${index + 1}`, url = '', enabled = true, proxy = false,
-    interval_minutes = 30, retry_count = 3, retry_interval_minutes = 10,
+    interval_minutes = 30, retry_count = 1, retry_interval_minutes = 10,
     whitelist = [], blacklist = [], downloader = '', save_path = '', tags, category = '',
   } = raw
   if (!text(id, '原订阅标识')) throw new Error('无法读取原订阅标识。')

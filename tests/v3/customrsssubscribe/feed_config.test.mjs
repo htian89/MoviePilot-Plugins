@@ -20,7 +20,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
       feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, interval_minutes: 30,
-        retry_count: 3, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
+        retry_count: 1, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
     assert.equal(saveConfig(draft).feeds[0].id, 'old-id')
@@ -88,7 +88,7 @@ test('new subscriptions have their own retry limits and save numeric form values
   Object.assign(first, { name: '电影', url: legacyFeed.url, retry_count: '0', retry_interval_minutes: '1', category: '电影' })
   Object.assign(second, { name: '剧集', url: 'https://example.org/rss' })
   const { feeds } = saveConfig({ feeds: [first, second] })
-  assert.deepEqual(feeds.map(feed => [feed.retry_count, feed.retry_interval_minutes]), [[0, 1], [3, 10]])
+  assert.deepEqual(feeds.map(feed => [feed.retry_count, feed.retry_interval_minutes]), [[0, 1], [1, 10]])
   assert.equal(feeds[0].category, '电影')
   assert.equal(feeds[0].save_path, '')
   Object.assign(second, { retry_count: '100', retry_interval_minutes: '525600' })
