@@ -3,7 +3,7 @@
     "name": "Emby 播放时段控制",
     "description": "为每个 Emby 用户按分钟设置每周播放时段，支持网格拖选，按北京时间自动启用或禁用账号。",
     "labels": "Emby,家长控制",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embyaccessschedule/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.2.1": "配置页补充普通账号适用范围，以及受管账号升为管理员后的处理说明。",
       "v1.2.0": "支持按分钟设置起止时间。双色边界格按实际分钟显示，点击可微调允许时段，升级自动兼容原半小时时间表。",
       "v1.1.0": "可多选星期并指定起止时间，拖选实时显示时段和播放状态，支持按账号撤销。",
       "v1.0.0": "支持按用户拖选每周 7 × 48 个半小时时段，自动切换账号状态并在重启后补执行。"

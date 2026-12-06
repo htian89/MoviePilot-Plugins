@@ -102,6 +102,7 @@ function save() {
               variant="outlined" density="compact" hide-details prepend-inner-icon="mdi-account-plus-outline"
               @update:model-value="add" />
           </div>
+          <p>「添加受管账号」只列出 Emby 普通账号。受管账号升为管理员后，插件会跳过该账号，以免时段限制影响管理员登录。</p>
           <VAlert v-if="discoveryWarning" type="warning" variant="tonal" density="compact" role="alert">{{ discoveryWarning }}</VAlert>
           <div v-if="draft.rules.length" class="account-list" role="group" aria-label="选择要编辑的账号">
             <button v-for="rule in draft.rules" :key="accountKey(rule)" type="button" class="account"
@@ -112,7 +113,7 @@ function save() {
           </div>
           <div v-else class="empty">
             <VIcon icon="mdi-account-clock-outline" size="28" /><strong>尚未添加受管账号</strong>
-            <p>{{ choices.length ? '从上方选择 Emby 账号，设置它的每周播放时段。' : '未找到可添加的普通账号，请检查 MoviePilot 的 Emby 连接。' }}</p>
+            <p>{{ choices.length ? '从上方选择 Emby 账号，设置它的每周播放时段。' : '请确认 MoviePilot 已连接 Emby，且服务器上有普通账号。' }}</p>
           </div>
         </section>
         <section v-if="current" class="schedule" :aria-label="current.name + ' 的播放时段'">
