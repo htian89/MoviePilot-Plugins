@@ -1,19 +1,44 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, ref } from 'vue'
-import { cellAt, paintRectangle, timeLabel, weekdays } from './schedule.mjs'
+import TimeRangeEditor from './TimeRangeEditor.vue'
+import { cellAt, describeRange, paintRectangle, rectangleRange, setTimeRange, timeLabel, weekdays } from './schedule.mjs'
 
-const props = defineProps({ week: { type: Array, required: true } })
-const emit = defineEmits(['update:week'])
+const props = defineProps({ week: { type: Array, required: true }, canUndo: Boolean })
+const emit = defineEmits(['update:week', 'undo'])
 const hintId = 'emby-schedule-hint-' + getCurrentInstance().uid
 const viewport = ref(null)
 const body = ref(null)
 const focused = ref({ day: 0, slot: 0 })
 const drag = ref(null)
+const feedback = ref('')
 const shown = computed(() => drag.value
   ? paintRectangle(props.week, drag.value.start, drag.value.end)
   : props.week)
 const timeSpan = slot => timeLabel(slot) + '–' + timeLabel(slot + 1)
 const limit = (value, low, high) => Math.max(low, Math.min(high, value))
+const permission = bit => bit === '1' ? '允许播放' : '禁止播放'
+const readout = computed(() => {
+  if (!drag.value) return feedback.value
+  const { start, end } = drag.value
+  const range = rectangleRange(start, end)
+  return describeRange(range.days, range.start, range.end) + ' · ' + permission(shown.value[start.day][start.slot])
+})
+
+function applyRange({ days, start, end, bit }) {
+  const next = setTimeRange(props.week, days, start, end, bit)
+  feedback.value = describeRange(days, start, end) + ' · ' + permission(bit)
+  emit('update:week', next)
+}
+
+function fillWeek(bit) {
+  feedback.value = '全周 · ' + permission(bit)
+  emit('update:week', Array(7).fill(bit.repeat(48)))
+}
+
+function undo() {
+  emit('undo')
+  feedback.value = '已撤销上一次时段修改'
+}
 
 function begin(event, day, slot) {
   if (!event.isPrimary || event.button !== 0 || drag.value) return
@@ -39,20 +64,30 @@ function move(event) {
 function finish(event) {
   if (drag.value?.pointer !== event.pointerId) return
   move(event)
+  feedback.value = readout.value
   emit('update:week', shown.value)
   drag.value = null
 }
 
 function cancel(event) {
-  if (drag.value?.pointer === event.pointerId) drag.value = null
+  if (drag.value?.pointer !== event.pointerId) return
+  drag.value = null
+  feedback.value = '已取消拖选'
 }
 
 function toggle(day, slot) {
-  const cell = { day, slot }
-  emit('update:week', paintRectangle(props.week, cell, cell))
+  applyRange({ days: [day], start: slot, end: slot + 1, bit: props.week[day][slot] === '1' ? '0' : '1' })
 }
 
 function keyboard(event, day, slot) {
+  if (event.key === 'Escape' && drag.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    const pointerId = drag.value.pointer
+    cancel({ pointerId })
+    if (body.value.hasPointerCapture(pointerId)) body.value.releasePointerCapture(pointerId)
+    return
+  }
   switch (event.key) {
     case 'ArrowRight': slot++; break
     case 'ArrowLeft': slot--; break
@@ -72,16 +107,19 @@ function keyboard(event, day, slot) {
 
 <template>
   <div class="week-editor">
+    <TimeRangeEditor @apply="applyRange" />
     <div class="grid-tools">
       <div class="legend" aria-label="格子颜色">
         <span><i class="swatch allowed"></i>允许</span>
         <span><i class="swatch blocked"></i>禁止</span>
       </div>
       <div class="bulk">
-        <VBtn size="small" variant="text" @click="emit('update:week', Array(7).fill('1'.repeat(48)))">全周允许</VBtn>
-        <VBtn size="small" variant="text" @click="emit('update:week', Array(7).fill('0'.repeat(48)))">全周禁止</VBtn>
+        <VBtn size="small" variant="text" @click="fillWeek('1')">全周允许</VBtn>
+        <VBtn size="small" variant="text" @click="fillWeek('0')">全周禁止</VBtn>
+        <VBtn size="small" variant="text" prepend-icon="mdi-undo" :disabled="!canUndo" @click="undo">撤销</VBtn>
       </div>
     </div>
+    <p class="readout" role="status" aria-atomic="true">{{ readout || '每格半小时，点击切换或拖动选择时段。' }}</p>
     <div ref="viewport" class="grid-scroll">
       <table class="week-table" aria-label="每周播放时段（北京时间，每格半小时）" :aria-describedby="hintId">
         <colgroup><col class="day-col"><col v-for="slot in 48" :key="slot"></colgroup>
@@ -107,14 +145,16 @@ function keyboard(event, day, slot) {
         </tbody>
       </table>
     </div>
-    <p :id="hintId" class="grid-hint">每格半小时。点击切换，按住拖动可修改一片时段。滑动顶部刻度可横移。键盘可用方向键移动、空格切换。</p>
+    <p :id="hintId" class="grid-hint">滑动顶部刻度可横移。方向键移动，空格切换，Esc 取消拖选。</p>
   </div>
 </template>
 
 <style scoped>
 .week-editor { --allow: #40a981; --block: #d36967; min-width: 0; }
 .grid-tools, .legend, .legend span, .bulk { display: flex; align-items: center; }
-.grid-tools { justify-content: space-between; gap: .4rem; flex-wrap: wrap; margin-bottom: .4rem; }
+.grid-tools { justify-content: space-between; gap: .4rem; flex-wrap: wrap; margin: .6rem 0 .2rem; }
+.bulk { flex-wrap: wrap; }
+.readout { font-size: .82rem; min-height: 1.4rem; font-variant-numeric: tabular-nums; }
 .legend { gap: .9rem; font-size: .82rem; }
 .legend span { gap: .36rem; }
 .swatch { width: .84rem; height: .84rem; border-radius: .17rem; display: inline-block; }
@@ -140,6 +180,7 @@ function keyboard(event, day, slot) {
 .week-table thead .day-label { color: var(--muted); font-weight: 400; }
 .week-table td { height: 2rem; padding: 1px; }
 .week-table td:nth-child(2n) { padding-left: 2px; }
+.week-table td:nth-child(12n + 14), .week-table .hour:nth-child(6n + 8) { border-inline-start: 2px solid var(--line); }
 .week-table button {
   display: block; width: 100%; height: 100%; border: 0; border-radius: 3px;
   touch-action: none; user-select: none; -webkit-touch-callout: none; cursor: crosshair;

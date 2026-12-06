@@ -54,14 +54,36 @@ export function cellAt(bounds, x, y) {
   }
 }
 
-export function paintRectangle(week, start, end) {
+export function rectangleRange(start, end) {
   const top = Math.min(start.day, end.day)
   const bottom = Math.max(start.day, end.day)
-  const left = Math.min(start.slot, end.slot)
-  const right = Math.max(start.slot, end.slot) + 1
+  return {
+    days: Array.from({ length: bottom - top + 1 }, (_, index) => top + index),
+    start: Math.min(start.slot, end.slot),
+    end: Math.max(start.slot, end.slot) + 1,
+  }
+}
+
+export function paintRectangle(week, start, end) {
+  const range = rectangleRange(start, end)
   const bit = week[start.day][start.slot] === '1' ? '0' : '1'
-  return week.map((row, day) => day < top || day > bottom ? row :
-    row.slice(0, left) + bit.repeat(right - left) + row.slice(right))
+  return setTimeRange(week, range.days, range.start, range.end, bit)
+}
+
+export function setTimeRange(week, days, start, end, bit) {
+  return week.map((row, day) => days.includes(day)
+    ? row.slice(0, start) + bit.repeat(end - start) + row.slice(end)
+    : row)
+}
+
+export function describeRange(days, start, end) {
+  const names = weekdays.filter((_, day) => days.includes(day))
+  const first = Math.min(...days)
+  const last = Math.max(...days)
+  const label = names.length > 1 && names.length === last - first + 1
+    ? weekdays[first] + '至' + weekdays[last]
+    : names.join('、')
+  return label + ' ' + timeLabel(start) + '–' + timeLabel(end)
 }
 
 export function timeLabel(slot) {

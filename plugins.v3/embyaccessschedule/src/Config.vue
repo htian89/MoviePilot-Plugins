@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import WeekGrid from './WeekGrid.vue'
 import { accountKey, accountOptions, configPayload, newRule } from './schedule.mjs'
 
@@ -16,12 +16,16 @@ const selected = ref('')
 const loadError = ref('')
 const discoveryWarning = ref('')
 const original = ref('')
+const history = reactive(new Map())
+const revision = ref(0)
 let lastSave = ''
 
 watch([() => props.initialConfig, () => props.pluginId], ([model, id], previous) => {
   // MoviePilot echoes the submitted config before its PUT finishes. It omits discovery fields.
   if (id === previous?.[1] && !model?.accounts && !model?.form_error && JSON.stringify(model) === lastSave) return
   lastSave = ''
+  history.clear()
+  revision.value++
   discoveryWarning.value = model?.form_error || ''
   accounts.value = Array.isArray(model?.accounts) ? model.accounts : []
   try {
@@ -52,8 +56,22 @@ function remove() {
   const rules = draft.value.rules
   const index = rules.findIndex(rule => accountKey(rule) === selected.value)
   if (index < 0) return
+  history.delete(selected.value)
   rules.splice(index, 1)
   selected.value = rules.length ? accountKey(rules[Math.min(index, rules.length - 1)]) : ''
+}
+
+function changeWeek(week) {
+  const rule = current.value
+  if (week.every((row, day) => row === rule.week[day])) return
+  if (!history.has(selected.value)) history.set(selected.value, [])
+  history.get(selected.value).push(rule.week)
+  rule.week = week
+}
+
+function undo() {
+  const previous = history.get(selected.value)?.pop()
+  if (previous) current.value.week = previous
 }
 
 function save() {
@@ -102,7 +120,8 @@ function save() {
             <div><h3>每周播放时段</h3><p>{{ current.name }} · {{ current.server }} · 北京时间</p></div>
             <VBtn variant="text" size="small" prepend-icon="mdi-account-remove-outline" @click="remove">移除账号</VBtn>
           </div>
-          <WeekGrid :key="selected" v-model:week="current.week" />
+          <WeekGrid :key="revision + selected" :week="current.week" :can-undo="Boolean(history.get(selected)?.length)"
+            @update:week="changeWeek" @undo="undo" />
         </section>
       </template>
     </div>

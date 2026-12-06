@@ -58,6 +58,23 @@ test('Sunday 10:00 through 20:00 includes 19:30 and excludes 20:00', () => {
   assert.equal(schedule.timeLabel(48), '24:00')
 })
 
+test('exact editing affects only the selected weekdays and excludes the ending half-hour', () => {
+  const week = Array(7).fill(closed)
+  const result = schedule.setTimeRange(week, [6, 1], 20, 40, '1')
+  const sunday = closed.slice(0, 20) + '1'.repeat(20) + closed.slice(40)
+  assert.deepEqual(result, [closed, sunday, closed, closed, closed, closed, sunday])
+  assert.deepEqual(week, Array(7).fill(closed))
+  const late = schedule.setTimeRange(result, [0, 6], 47, 48, '1')
+  assert.equal(late[6], sunday.slice(0, 47) + '1')
+  assert.deepEqual(schedule.setTimeRange(late, [0, 6], 47, 48, '0'), result)
+})
+
+test('range feedback uses calendar order and spells out disjoint weekdays and midnight', () => {
+  assert.equal(schedule.describeRange([6], 20, 40), '周日 10:00–20:00')
+  assert.equal(schedule.describeRange([6, 5, 4], 47, 48), '周五至周日 23:30–24:00')
+  assert.equal(schedule.describeRange([6, 1], 0, 1), '周二、周日 00:00–00:30')
+})
+
 test('loaded configurations save independent weeks and only the editable fields', () => {
   const config = { enabled: true, accounts: [home, remote], form_error: '',
     rules: [{ ...home, week: openWeek }, { ...remote, week: Array(7).fill(closed) }] }
