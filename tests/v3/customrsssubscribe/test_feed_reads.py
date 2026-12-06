@@ -1,0 +1,91 @@
+import concurrent.futures
+import importlib
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest.mock import patch
+
+
+PACKAGE = Path(__file__).resolve().parents[3] / 'plugins.v3/customrsssubscribe'
+
+
+class FeedReadTests(unittest.TestCase):
+    def setUp(self):
+        name = '_customrss_read_tests'
+        package = types.ModuleType(name)
+        package.__path__ = [str(PACKAGE)]
+        self.enterContext(patch.dict(sys.modules, {name: package}))
+        engine = importlib.import_module(name + '.engine')
+        reads = importlib.import_module(name + '.feed_reads')
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = engine.HistoryStore(Path(directory) / 'history.sqlite3')
+        self.reads = reads.FeedReads(self.store)
+        self.config, = engine.parse_feeds([{
+            'id': 'news', 'url': 'https://news.invalid/?key=my-private-key',
+            'name': 'News', 'downloader': 'qB', 'retry_count': 1, 'retry_interval_minutes': 3}])
+        self.clock = self.enterContext(patch.object(reads, '_now', return_value='2026-01-01T00:00:00+00:00'))
+        self.reads.configure([self.config])
+
+    def test_expired_read_uses_completion_deadline_and_keeps_earlier_failed_cycles(self):
+        def expire(_):
+            self.clock.return_value = '2026-01-01T00:05:04+00:00'
+        self.assertIs(self.reads.read(self.config, expire), False)
+        first, = self.store.query()['items']
+        self.assertEqual(first['next_retry_at'], '2026-01-01T00:08:04+00:00')
+        self.assertIn('过期', first['message'])
+        self.assertNotIn('my-private-key', str(first))
+        self.reads.configure([dict(self.config, retry_interval_minutes=2)])
+        self.clock.return_value = '2026-01-01T00:07:03+00:00'
+        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('too early')), [])
+        self.clock.return_value = '2026-01-01T00:07:04+00:00'
+        self.assertIs(self.reads.read(self.config, lambda _: False, retry_only=True), False)
+        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('spent'), retry_only=True), [])
+        self.assertIs(self.reads.read(self.config, lambda _: False), False)
+        latest, previous = self.store.query()['items']
+        self.assertEqual([e['attempt'] for e in latest['attempt_log']], [1])
+        self.assertEqual([e['attempt'] for e in previous['attempt_log']], [1, 2])
+        self.assertIsNone(previous['next_retry_at'])
+
+    def test_concurrent_read_and_changed_source_discard_stale_results(self):
+        started = threading.Event()
+        release = threading.Event()
+        def fetch(_):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return [{'title': 'Old source'}]
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(self.reads.read, self.config, fetch)
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.reads.read(self.config, lambda _: self.fail('concurrent read')), [])
+            changed = dict(self.config, url='https://other.invalid/rss')
+            self.reads.configure([changed])
+            release.set()
+            self.assertEqual(worker.result(5), [])
+        self.assertEqual(self.reads.read(changed, lambda _: []), [])
+        self.assertEqual(self.store.query()['total'], 0)
+
+    def test_interrupted_read_recovers_after_restart_and_old_worker_cannot_overwrite_it(self):
+        started = threading.Event()
+        release = threading.Event()
+        def wait_for_restart(_):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return [{'title': 'Late'}]
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            old = pool.submit(self.reads.read, self.config, wait_for_restart)
+            self.assertTrue(started.wait(5))
+            restarted = type(self.reads)(self.store)
+            restarted.configure([self.config])
+            self.clock.return_value = '2026-01-02T00:00:00+00:00'
+            self.assertIs(restarted.read(self.config, lambda _: False), False)
+            release.set()
+            self.assertEqual(old.result(5), [])
+        row, = self.store.query()['items']
+        self.assertEqual((row['status'], row['attempts']), ('failed', 1))
+
+
+if __name__ == '__main__':
+    unittest.main()

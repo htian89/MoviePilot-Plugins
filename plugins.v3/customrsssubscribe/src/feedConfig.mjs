@@ -21,16 +21,19 @@ function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
     id = legacyId, name = `RSS ${index + 1}`, url = '', enabled = true, proxy = false,
-    interval_minutes = 30, whitelist = [], blacklist = [], downloader = '', save_path = '', tags = '', category = '',
+    interval_minutes = 30, retry_count = 3, retry_interval_minutes = 10,
+    whitelist = [], blacklist = [], downloader = '', save_path = '', tags, category = '',
   } = raw
   if (!text(id, '原订阅标识')) throw new Error('无法读取原订阅标识。')
   if (typeof enabled !== 'boolean' || typeof proxy !== 'boolean') throw new Error('订阅开关或代理设置格式有误。')
   if (typeof interval_minutes !== 'number') throw new Error('刷新周期格式有误。')
+  if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
-    id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy, interval_minutes,
+    id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy,
+    interval_minutes, retry_count, retry_interval_minutes,
     whitelist: words(whitelist, '白名单', '\n'), blacklist: words(blacklist, '黑名单', '\n'),
     downloader: text(downloader, '下载器'), save_path: text(save_path, '保存目录'),
-    tags: words(tags, '标签', ',').join(','), category: text(category, '分类'),
+    ...(tags == null ? {} : { tags: words(tags, '标签', ',').join(',') }), category: text(category, '分类'),
   }
 }
 
@@ -64,17 +67,27 @@ export function createFeed(downloader = '') {
   return readFeed({ id: `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`, name: '', downloader }, 0)
 }
 
+export function feedTags(feed, downloaderType) {
+  return feed.tags ?? (downloaderType === 'qbittorrent' ? 'MoviePilot,RSS' : '')
+}
+
 export function feedHostname(value) {
   if (!/^https?:\/\/[^/?#\\\s]/i.test(String(value).trim())) return ''
   try { return new URL(value).hostname } catch { return '' }
+}
+
+function integerInRange(value, min, max) {
+  if (typeof value === 'string' && value.trim()) value = Number(value)
+  return Number.isInteger(value) && value >= min && value <= max
 }
 
 export function feedErrors(feed) {
   const errors = {}
   if (!feed.name?.trim()) errors.name = '请输入订阅名称'
   if (!feedHostname(feed.url)) errors.url = '请输入完整的 HTTP 或 HTTPS 地址'
-  const minutes = Number(feed.interval_minutes)
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) errors.interval_minutes = '请输入 1 至 525600 的整数分钟'
+  if (!integerInRange(feed.interval_minutes, 1, 525600)) errors.interval_minutes = '请输入 1 至 525600 的整数分钟'
+  if (!integerInRange(feed.retry_count, 0, 100)) errors.retry_count = '请输入 0 至 100 的整数次数'
+  if (!integerInRange(feed.retry_interval_minutes, 1, 525600)) errors.retry_interval_minutes = '请输入 1 至 525600 的整数分钟'
   if (!feed.downloader?.trim()) errors.downloader = '请选择下载器实例'
   const path = feed.save_path?.trim()
   if (path && !path.startsWith('/')) errors.save_path = '请输入以 / 开头的绝对目录'
@@ -89,7 +102,8 @@ export function saveConfig(draft) {
   const feeds = draft.feeds.map((feed, index) => {
     const [error] = Object.values(feedErrors(feed))
     if (error) throw new Error(`第 ${index + 1} 条订阅：${error}`)
-    return readFeed({ ...feed, interval_minutes: Number(feed.interval_minutes) }, index)
+    return readFeed({ ...feed, interval_minutes: Number(feed.interval_minutes),
+      retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
   })
   return { enabled: draft.enabled, feeds, ...historyConfig(draft) }
 }

@@ -10,13 +10,16 @@ from app.sdk.services import DownloaderHelper
 
 from .downloader import DownloaderAdapter
 from .engine import HistoryStore, RssEngine, SubmissionRejected, parse_feeds
+from .feed_reads import FeedReads
+from .transfer import TransferClient
+from .transfer_monitor import TransferMonitor
 
 
 class CustomRssSubscribe(_PluginBase):
     plugin_name = '多RSS自定义订阅'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.1.2'
+    plugin_version = '1.2.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -26,11 +29,12 @@ class CustomRssSubscribe(_PluginBase):
     def init_plugin(self, config=None):
         self.stop_service()
         config = config if isinstance(config, dict) else {}
-        self._stopped = False
         self._enabled = config.get('enabled') is True
         self._feeds = []
         self._store = None
         self._engine = None
+        self._reads = None
+        self._monitor = None
         self._error = ''
         self._history_query = {
             'search': str(config.get('history_search') or ''),
@@ -51,10 +55,35 @@ class CustomRssSubscribe(_PluginBase):
         except (ValueError, TypeError):
             self._error = '订阅配置无效，请检查订阅设置。自动下载已暂停。'
             self._enabled = False
+        try:
+            helper = DownloaderHelper()
+            try:
+                configs = helper.get_configs() or {}
+            except Exception:
+                configs = {}
+            for feed in self._feeds:
+                instance = configs.get(feed['downloader'])
+                if feed['tags'] is None and getattr(instance, 'type', None) == 'qbittorrent':
+                    feed['tags'] = 'MoviePilot,RSS'
+            active = [feed for feed in self._feeds if self._enabled and feed['enabled']]
+            self._store.cancel_inactive(feed['id'] for feed in active)
+            for feed in active:
+                self._store.configure_retries(feed)
+            self._reads = FeedReads(self._store)
+            self._reads.configure(active)
+            self._monitor = TransferMonitor(self._store, TransferClient(helper))
+            self._monitor.configure(active)
+        except Exception:
+            self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
+            self._enabled = False
+            logger.error('多RSS自定义订阅：重试计划初始化失败，未启用下载任务')
             return
+
         generation = self._generation
-        self._engine = RssEngine(self._store, lambda feed: self._fetch(feed),
-                                 lambda feed, item, url: self._submit(feed, item, url, generation))
+        self._engine = RssEngine(self._store, lambda feed: self._read(feed, generation),
+                                 lambda feed, item, url: self._submit(feed, item, url, generation),
+                                 current=lambda: self._current(generation))
+        self._stopped = False
 
     @staticmethod
     def _integer(value, default, low, high):
@@ -72,22 +101,64 @@ class CustomRssSubscribe(_PluginBase):
     def get_service(self):
         if not self.get_state():
             return []
-        return [{'id': 'CustomRssSubscribe_' + feed['id'],
+        generation = self._generation
+        jobs = [{'id': 'CustomRssSubscribe_' + feed['id'],
                  'name': '多RSS订阅：' + feed['name'],
-                 'trigger': 'interval', 'func': self.refresh_feed, 'func_kwargs': {'feed_id': feed['id']},
+                 'trigger': 'interval', 'func': self.refresh_feed,
+                 'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
                  'kwargs': {'minutes': feed['interval_minutes'], 'max_instances': 1, 'coalesce': True}}
                 for feed in self._feeds if feed['enabled']]
+        jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': '多RSS订阅：重试与下载任务检查',
+                     'trigger': 'interval', 'func': self.retry_pending, 'func_kwargs': {'generation': generation},
+                     'kwargs': {'minutes': 1, 'max_instances': 1, 'coalesce': True}})
+        return jobs
+
+    def _current(self, generation):
+        return generation == self._generation and self.get_state()
 
     @staticmethod
     def _fetch(feed):
-        items = RssHelper().parse(feed['url'], proxy=feed.get('proxy', False))
-        return [] if items is None else items
+        return RssHelper().parse(feed['url'], proxy=feed.get('proxy', False))
+
+    def _read(self, feed, generation, *, retry_only=False):
+        reads = self._reads
+        if not self._current(generation):
+            return []
+        items = reads.read(feed, self._fetch, retry_only=retry_only)
+        # A reload during RSS I/O invalidates the result before the engine claims any items.
+        return items if self._current(generation) else []
+
+    def retry_pending(self, generation=None):
+        generation = self._generation if generation is None else generation
+        engine, monitor, feeds = self._engine, self._monitor, self._feeds
+        if not self._current(generation):
+            return {'skipped': True}
+
+        def current():
+            return self._current(generation)
+
+        def retry_read(feed):
+            return engine.refresh(feed, fetch=lambda active: self._read(active, generation, retry_only=True))
+
+        scan = ('下载任务检查', lambda feed: monitor.scan(feed, current=current))
+        retry_and_scan = (('种子提交重试', engine.retry_due), ('RSS 读取重试', retry_read), scan)
+        for feed in feeds:
+            if not feed['enabled']:
+                continue
+            phases = retry_and_scan if feed['retry_count'] else (scan,)
+            for label, action in phases:
+                if not current():
+                    return {'skipped': True}
+                try:
+                    action(feed)
+                except Exception:
+                    logger.error('多RSS自定义订阅：%s失败，请检查历史数据库和下载器状态' % label)
 
     def _submit(self, feed, item, url, generation=None):
         def ensure_current():
             if (not self.get_state() or feed not in self._feeds
                     or (generation is not None and generation != self._generation)):
-                raise SubmissionRejected('任务已停止或RSS配置已变更，未提交下载请求')
+                raise SubmissionRejected.known('任务已停止或RSS配置已变更，未提交下载请求')
 
         ensure_current()
         store = self._store
@@ -99,14 +170,18 @@ class CustomRssSubscribe(_PluginBase):
 
         return DownloaderAdapter(DownloaderHelper()).submit(feed, item, url, claim_hash=claim)
 
-    def refresh_feed(self, feed_id):
-        if not self.get_state() or self._engine is None:
+    def refresh_feed(self, feed_id, generation=None):
+        generation = self._generation if generation is None else generation
+        engine, feeds = self._engine, self._feeds
+        if not self._current(generation):
             return {'skipped': True}
-        feed = next((item for item in self._feeds if item['id'] == feed_id and item['enabled']), None)
+        feed = next((item for item in feeds if item['id'] == feed_id and item['enabled']), None)
         if not feed:
             return {'skipped': True}
         try:
-            result = self._engine.refresh(feed)
+            result = engine.refresh(feed)
+            if not self._current(generation):
+                return {'skipped': True}
             logger.info('多RSS自定义订阅：刷新完成，成功=%s，重复=%s，失败=%s，待确认=%s，RSS读取失败=%s' %
                         (result.get('downloaded', 0), result.get('duplicate', 0),
                          result.get('failed', 0), result.get('uncertain', 0), result.get('fetch_failed', 0)))
@@ -159,13 +234,14 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=400, detail='历史查询参数无效，请检查状态、页码及每页数量')
 
     def run(self, feed_id: str = '', _user: Any = Depends(get_current_active_superuser)):
-        if not self.get_state():
+        generation = self._generation
+        if not self._current(generation):
             return {'success': False, 'message': '插件未启用或没有有效的启用RSS'}
         selected = [feed for feed in self._feeds
                     if feed['enabled'] and (not feed_id or feed['id'] == feed_id)]
         if not selected:
             return {'success': False, 'message': '未找到已启用的RSS配置'}
-        return {'success': True, 'results': {feed['id']: self.refresh_feed(feed['id']) for feed in selected}}
+        return {'success': True, 'results': {feed['id']: self.refresh_feed(feed['id'], generation) for feed in selected}}
 
     @staticmethod
     def get_render_mode():

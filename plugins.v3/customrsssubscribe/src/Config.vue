@@ -1,6 +1,6 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, ref, toRaw, watch } from 'vue'
-import { createFeed, feedErrors, feedHostname, readConfig, saveConfig } from './feedConfig.mjs'
+import { createFeed, feedErrors, feedHostname, feedTags, readConfig, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps({
@@ -218,6 +218,16 @@ function backupOriginal() {
               </div>
             </fieldset>
             <fieldset>
+              <legend>失败重试</legend>
+              <p class="section-hint">RSS 读取或种子提交明确失败后，按此间隔重试。下载器报告任务错误时，尝试恢复原任务。次数从首次失败后算起，填 0 可关闭重试。</p>
+              <div class="fields">
+                <VTextField v-model="feed.retry_count" v-bind="field" label="最多重试次数" type="number" min="0" max="100" step="1"
+                  suffix="次" data-field="retry_count" :error-messages="errors.get(feed.id)?.retry_count" />
+                <VTextField v-model="feed.retry_interval_minutes" v-bind="field" label="重试间隔" type="number" min="1" max="525600" step="1"
+                  suffix="分钟" data-field="retry_interval_minutes" :error-messages="errors.get(feed.id)?.retry_interval_minutes" />
+              </div>
+            </fieldset>
+            <fieldset>
               <legend>关键词过滤</legend>
               <p class="section-hint">匹配标题和描述，忽略大小写。每行一个关键词，留空表示不限。</p>
               <div class="fields">
@@ -239,7 +249,9 @@ function backupOriginal() {
                 <VTextField v-else v-model="feed.category" v-bind="field" label="分类（选填）" :hint="categoryHint(feed)" persistent-hint data-field="category" :error-messages="errors.get(feed.id)?.category" />
                 <VTextField v-model="feed.save_path" v-bind="field" label="保存目录（选填）" placeholder="/downloads/tv"
                   :hint="openQb ? '留空时按 qBittorrent 的分类和默认目录保存。可填写 MoviePilot 侧的绝对目录。' : '留空时使用下载器默认目录。可填写 MoviePilot 侧的绝对目录。'" persistent-hint data-field="save_path" :error-messages="errors.get(feed.id)?.save_path" />
-                <VTextField v-model="feed.tags" v-bind="field" label="标签（选填）" hint="多个标签用英文逗号分隔。" persistent-hint data-field="tags" :error-messages="errors.get(feed.id)?.tags" />
+                <VTextField :model-value="feedTags(feed, downloaderType(feed))" @update:model-value="feed.tags = $event ?? ''"
+                  v-bind="field" label="标签（选填）" clearable :hint="openQb ? '可修改或清空默认标签，多个标签用英文逗号分隔。' : '多个标签用英文逗号分隔。'"
+                  persistent-hint data-field="tags" :error-messages="errors.get(feed.id)?.tags" />
               </div>
             </fieldset>
             <div class="edit-actions">

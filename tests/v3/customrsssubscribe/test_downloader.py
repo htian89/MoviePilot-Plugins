@@ -37,6 +37,8 @@ class Qb:
     def _request(self, http_method, api_namespace, api_method, *, data, files, requests_args):
         assert (http_method, api_namespace, api_method) == ('post', 'torrents', 'add')
         self.added.append((data, files))
+        if isinstance(self.response, Exception):
+            raise self.response
         if self.appear:
             self.rows = [{'hash': HASH, 'save_path': data.get('savepath', '/qb/default'),
                           'category': data['category'], 'tags': data['tags'],
@@ -112,6 +114,14 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(params.get('autoTMM'), 'true' if category else None)
                 self.assertEqual(params['category'], category)
 
+    def test_qb_default_tags_respect_explicit_empty_selection(self):
+        for config, wanted in (({}, 'MoviePilot,RSS'), ({'tags': None}, 'MoviePilot,RSS'), ({'tags': ''}, '')):
+            with self.subTest(config=config):
+                feed = {key: value for key, value in self.feed.items() if key != 'tags'}
+                self.qb.rows.clear()
+                self.assertEqual(self.adapter().submit({**feed, **config}, {}, URL), ('qb-main', HASH))
+                self.assertEqual(self.qb.added[-1][0]['tags'], wanted)
+
     def test_qb_category_auto_management_must_take_effect(self):
         add = self.qb._request
         def manual_task(*args, **kwargs):
@@ -157,6 +167,32 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('qb-main', HASH))
         self.assertEqual(self.qb.rows[0]['tags'], 'manual')
 
+    def test_qb_explicit_http_rejections_preserve_only_the_status(self):
+        for code in (400, 401, 403, 404, 405, 413, 415):
+            with self.subTest(code=code):
+                error = OSError('private URL and session token')
+                error.response = types.SimpleNamespace(status_code=code)
+                self.qb.response = error
+                self.qb.added.clear()
+                with self.assertRaises(self.module.SubmissionRejected) as caught:
+                    self.adapter().submit(self.feed, {}, URL)
+                self.assertIn(f'HTTP {code}', caught.exception.public_message or '')
+                self.assertNotIn('private', str(caught.exception))
+                self.assertEqual(len(self.qb.added), 1)
+
+    def test_qb_ambiguous_add_errors_are_sanitized_and_never_resent(self):
+        for code in (None, 408, 500, 502, 504):
+            with self.subTest(code=code):
+                error = TimeoutError('private session token')
+                if code is not None:
+                    error.response = types.SimpleNamespace(status_code=code)
+                self.qb.response = error
+                self.qb.added.clear()
+                with self.assertRaises(RuntimeError) as caught:
+                    self.adapter().submit(self.feed, {}, URL)
+                self.assertNotIn('private', str(caught.exception))
+                self.assertEqual(len(self.qb.added), 1)
+
     def test_new_qb_task_must_confirm_manual_path_management(self):
         original_add = self.qb._request
         def add(*args, **kwargs):
@@ -196,11 +232,12 @@ class AdapterTests(unittest.TestCase):
 
     def test_missing_downloader_is_rejected_before_submission(self):
         self.feed['downloader'] = 'not-configured'
-        with self.assertRaises(self.module.SubmissionRejected):
+        with self.assertRaises(self.module.SubmissionRejected) as caught:
             self.adapter().submit(self.feed, {}, URL)
+        self.assertIn('未配置或未启用', caught.exception.public_message or '')
         self.assertEqual(self.qb.added, [])
 
-    def _submit_enclosure(self, enclosure, *, feed_url, site_url, redirects=()):
+    def _submit_enclosure(self, enclosure, *, feed_url, site_url, redirects=(), status=200, body=b'torrent bytes'):
         requests = []
         lookups = []
         expected_cookie, expected_ua = 'session=fixture', 'fixture browser'
@@ -217,7 +254,7 @@ class AdapterTests(unittest.TestCase):
                 if len(requests) <= len(redirects):
                     return types.SimpleNamespace(status_code=302, headers={'Location': redirects[len(requests)-1]},
                                                  content=b'')
-                return types.SimpleNamespace(status_code=200, headers={}, content=b'torrent bytes')
+                return types.SimpleNamespace(status_code=status, headers={}, content=body)
         dependencies = {
             'app.db.oper.site': types.SimpleNamespace(SiteOper=Sites),
             'app.sdk.config': types.SimpleNamespace(settings=types.SimpleNamespace(PROXY=None)),
@@ -228,6 +265,16 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(self.adapter(hash_content=lambda _:HASH).submit(self.feed, {}, enclosure),
                              ('qb-main', HASH))
         return requests, lookups
+
+    def test_enclosure_rejection_preserves_http_status_or_empty_body_reason(self):
+        for status, body, expected in ((403, b'private message', 'HTTP 403'),
+                                       (503, b'private response', 'HTTP 503'), (200, b'', '空')):
+            with self.subTest(status=status), self.assertRaises(self.module.SubmissionRejected) as caught:
+                self._submit_enclosure('https://cdn.invalid/file?key=private', feed_url='https://rss.invalid/feed',
+                                       site_url='https://rss.invalid', status=status, body=body)
+            self.assertIn(expected, caught.exception.public_message or '')
+            self.assertNotIn('private', str(caught.exception))
+            self.assertEqual(self.qb.added, [])
 
     def test_trusted_private_enclosure_uses_site_cookie_ua_and_tls_per_same_origin_hop(self):
         requests, lookups = self._submit_enclosure('https://rss.example:443/a', feed_url='https://rss.example/feed',
@@ -302,7 +349,23 @@ class AdapterTests(unittest.TestCase):
             raise OSError('private url must not escape')
         with self.assertRaises(self.module.SubmissionRejected) as caught:
             self.adapter(fetch_content=fail).submit(self.feed,{},'https://site.invalid/download?secret')
+        self.assertIn('获取种子', caught.exception.public_message or '')
         self.assertNotIn('secret',str(caught.exception))
+        self.assertNotIn('private', str(caught.exception))
+        self.assertEqual(self.qb.added, [])
+
+    def test_mapping_and_invalid_metainfo_failures_have_distinct_safe_reasons(self):
+        def fail(*args):
+            raise ValueError('private URL or path')
+        with patch.object(self.service.module, 'normalize_path', fail), self.assertRaises(self.module.SubmissionRejected) as mapping:
+            self.adapter().submit(self.feed, {}, URL)
+        with self.assertRaises(self.module.SubmissionRejected) as metainfo:
+            self.adapter(fetch_content=lambda *args: b'private html', hash_content=fail).submit(
+                self.feed, {}, 'https://site.invalid/download?private')
+        self.assertIn('目录映射', mapping.exception.public_message or '')
+        self.assertIn('种子哈希', metainfo.exception.public_message or '')
+        self.assertNotIn('private', str(mapping.exception))
+        self.assertNotIn('private', str(metainfo.exception))
         self.assertEqual(self.qb.added, [])
 
     def transmission(self):
@@ -355,7 +418,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_transmission_ambiguous_add_result_is_not_retried(self):
         client = self.transmission()
-        for result in (TimeoutError(), {}, {'result': 'success', 'arguments': {}},
+        for result in (TimeoutError(), {}, {'result': '  '}, {'result': 'success', 'arguments': {}},
                        {'result': 'success', 'arguments': {'torrent-added': {'id': 42, 'hashString': 'b' * 40}}},
                        {'result': 'success', 'arguments': {'torrent-added': {'hashString': HASH}}}):
             with self.subTest(result=result):
@@ -366,6 +429,34 @@ class AdapterTests(unittest.TestCase):
                     self.adapter().submit(self.feed, {}, URL)
                 self.assertEqual(len(client.added), 1)
                 self.assertEqual(client.changed, [])
+
+    def test_explicit_qb_and_transmission_body_rejections_have_a_public_reason(self):
+        self.qb.appear = False
+        for reply in ('Fails.', {'failure_count': 1, 'success_count': 0, 'pending_count': 0}):
+            with self.subTest(reply=reply), patch.object(self.module.time, 'sleep'):
+                self.qb.response = reply
+                self.qb.added.clear()
+                with self.assertRaises(self.module.SubmissionRejected) as caught:
+                    self.adapter().submit(self.feed, {}, URL)
+                self.assertIn('拒绝', caught.exception.public_message or '')
+                self.assertEqual(len(self.qb.added), 1)
+        tr = self.transmission()
+        tr.response = {'result': 'invalid torrent: private URL', 'arguments': {}}
+        with self.assertRaises(self.module.SubmissionRejected) as caught:
+            self.adapter().submit(self.feed, {}, URL)
+        self.assertIn('拒绝', caught.exception.public_message or '')
+        self.assertNotIn('private', str(caught.exception))
+        self.assertEqual(len(tr.added), 1)
+
+    def test_failed_duplicate_check_does_not_hide_an_explicit_qb_rejection(self):
+        self.qb.response = 'Fails.'
+        self.qb.appear = False
+        with patch.object(self.qb, 'torrents_info', side_effect=[[], TimeoutError('private endpoint')]):
+            with self.assertRaises(self.module.SubmissionRejected) as caught:
+                self.adapter().submit(self.feed, {}, URL)
+        self.assertIn('拒绝', caught.exception.public_message or '')
+        self.assertNotIn('private', str(caught.exception))
+        self.assertEqual(len(self.qb.added), 1)
 
     def test_claim_receives_normalized_hash_before_add_and_propagates_conflict(self):
         class Conflict(Exception):

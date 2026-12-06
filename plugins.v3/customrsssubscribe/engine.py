@@ -5,7 +5,7 @@ created before contacting a downloader. Interrupted or ambiguous submissions are
 kept and skipped, since retrying an unknown result could start a second task.
 """
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import json
@@ -19,6 +19,15 @@ from urllib.parse import urlsplit
 
 class SubmissionRejected(Exception):
     """A downloader explicitly rejected the request without accepting a task."""
+
+    public_message = None
+
+    @classmethod
+    def known(cls, message):
+        """Use only with plugin-owned messages safe to show in download history."""
+        error = cls(message)
+        error.public_message = message
+        return error
 
 
 class DuplicateTorrent(Exception):
@@ -78,6 +87,12 @@ def parse_feeds(value):
         interval = raw.get('interval_minutes', 30)
         if type(interval) is not int or interval < 1 or interval > 525600:
             raise ValueError('刷新周期必须为 1 至 525600 的整数分钟')
+        retry_count = raw.get('retry_count', 3)
+        if type(retry_count) is not int or not 0 <= retry_count <= 100:
+            raise ValueError('重试次数必须为 0 至 100 的整数')
+        retry_interval = raw.get('retry_interval_minutes', 10)
+        if type(retry_interval) is not int or not 1 <= retry_interval <= 525600:
+            raise ValueError('重试间隔必须为 1 至 525600 的整数分钟')
         enabled, proxy = raw.get('enabled', True), raw.get('proxy', False)
         if type(enabled) is not bool or type(proxy) is not bool:
             raise ValueError('enabled 和 proxy 必须为布尔值')
@@ -90,11 +105,13 @@ def parse_feeds(value):
             'url': url,
             'enabled': enabled,
             'interval_minutes': interval,
+            'retry_count': retry_count,
+            'retry_interval_minutes': retry_interval,
             'whitelist': _words(raw.get('whitelist', []), '白名单'),
             'blacklist': _words(raw.get('blacklist', []), '黑名单'),
             'downloader': _string(raw.get('downloader', ''), '下载器', True),
             'save_path': save_path,
-            'tags': ','.join(_words(raw.get('tags', ''), '标签', ',')),
+            'tags': ','.join(_words(raw['tags'], '标签', ',')) if raw.get('tags') is not None else None,
             'category': _string(raw.get('category', ''), '分类'),
             'proxy': proxy,
         })
@@ -103,6 +120,22 @@ def parse_feeds(value):
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _policy_key(feed):
+    values = [feed.get('url'), feed.get('enabled', True), feed.get('whitelist', []),
+              feed.get('blacklist', []), feed.get('retry_count', 3), feed.get('retry_interval_minutes', 10)]
+    return _digest(json.dumps(values, ensure_ascii=False))
+
+
+def _retry_time(failed_at, attempts, count, interval, enabled):
+    if enabled and interval is not None and attempts <= count:
+        return (datetime.fromisoformat(failed_at) + timedelta(minutes=interval)).isoformat()
+    return None
 
 
 class HistoryStore:
@@ -149,14 +182,44 @@ class HistoryStore:
                 message TEXT NOT NULL DEFAULT '',
                 attempts INTEGER NOT NULL DEFAULT 1
             )''')
+            connection.execute("""CREATE TABLE IF NOT EXISTS download_failures (
+                download_id INTEGER NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL,
+                message TEXT NOT NULL, PRIMARY KEY(download_id, attempt)
+            )""")
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(downloads)')}
+            for name, definition in (
+                ('kind', "TEXT NOT NULL DEFAULT 'download'"), ('hash_claimed', 'INTEGER NOT NULL DEFAULT 0'),
+                ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
+                ('retry_interval_minutes', 'INTEGER'), ('retry_enabled', 'INTEGER NOT NULL DEFAULT 1'),
+                ('next_retry_at', 'TEXT'), ('description', "TEXT NOT NULL DEFAULT ''"),
+                ('feed_url_hash', "TEXT NOT NULL DEFAULT ''"), ('retry_policy', "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE downloads ADD COLUMN {name} {definition}')
+            if 'hash_claimed' not in columns:
+                connection.execute("UPDATE downloads SET hash_claimed=1 WHERE status='submitting' AND torrent_hash!=''")
+            connection.execute("""CREATE TABLE IF NOT EXISTS download_policies (
+                feed_id TEXT PRIMARY KEY, policy TEXT NOT NULL
+            )""")
+            if 'retry_interval_minutes' not in columns:
+                # Old versions kept only the last outcome. Keep its real attempt
+                # number and timestamp, and leave old failures off the new queue.
+                connection.execute("""INSERT INTO download_failures(download_id,attempt,at,message)
+                    SELECT id,attempts,updated_at,message FROM downloads
+                    WHERE status IN ('failed','uncertain') AND message != ''""")
+            connection.execute("""CREATE INDEX IF NOT EXISTS ix_downloads_due ON downloads(feed_id,next_retry_at)
+                WHERE kind='download' AND status='failed' AND next_retry_at IS NOT NULL""")
             connection.execute('CREATE INDEX IF NOT EXISTS ix_downloads_feed_status ON downloads(feed_id,status)')
-            # A non-unique index also covers 1.0.1 successes, including torrents
-            # that version previously submitted under multiple URLs.
-            connection.execute('''CREATE INDEX IF NOT EXISTS ix_downloads_active_hash
-                ON downloads(lower(trim(torrent_hash))) WHERE status != 'failed' ''')
+            # Failed hashes also own a retry budget. The index is non-unique
+            # because old databases may contain several rows for the same hash.
+            connection.execute("""CREATE INDEX IF NOT EXISTS ix_downloads_hash
+                ON downloads(lower(trim(torrent_hash))) WHERE kind='download'""")
+            connection.execute('DROP INDEX IF EXISTS ix_downloads_active_hash')
             connection.execute('''CREATE TABLE IF NOT EXISTS duplicate_urls (
                 url_hash TEXT PRIMARY KEY, torrent_hash TEXT NOT NULL
             )''')
+            if 'retired' not in {row['name'] for row in connection.execute('PRAGMA table_info(duplicate_urls)')}:
+                connection.execute('ALTER TABLE duplicate_urls ADD COLUMN retired INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def _connection(self):
@@ -169,83 +232,182 @@ class HistoryStore:
         finally:
             connection.close()
 
-    def prepare(self, feed, item, url):
-        """Claim this exact URL once, committing before the external side effect."""
+    @staticmethod
+    def _configure_row(connection, row, feed, item, source, policy):
+        count = feed.get('retry_count', 3)
+        interval = feed.get('retry_interval_minutes', 10)
+        enabled = feed.get('enabled', True) and source == _digest(feed['url']) and _matches(feed, item)
+        due = None
+        if row['status'] == 'failed':
+            due = _retry_time(row['updated_at'], row['attempts'], count, interval, enabled)
+        connection.execute("""UPDATE downloads SET retry_count=?,retry_interval_minutes=?,
+            retry_enabled=?,next_retry_at=?,feed_url_hash=?,retry_policy=?,title=?,description=?
+            WHERE id=?""", (count, interval, enabled, due, source, policy, item['title'],
+                            str(item.get('description') or ''), row['id']))
+        return due
+
+    def configure_retries(self, feed, *, from_worker=False):
+        """Apply changes to pending and in-flight downloads, relative to the latest failure."""
+        policy = _policy_key(feed)
+        with self._connection() as connection, connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if from_worker:
+                # Host configuration is authoritative across process reloads.
+                managed = connection.execute('SELECT policy FROM download_policies WHERE feed_id=?',
+                                             (feed['id'],)).fetchone()
+                if managed:
+                    return managed['policy'] == policy
+            else:
+                connection.execute('INSERT OR REPLACE INTO download_policies VALUES(?,?)', (feed['id'], policy))
+            rows = connection.execute("""SELECT * FROM downloads WHERE feed_id=? AND kind='download'
+                AND status IN ('failed','submitting') AND retry_interval_minutes IS NOT NULL
+                AND retry_policy != ?""", (feed['id'], policy)).fetchall()
+            for row in rows:
+                self._configure_row(connection, row, feed, dict(row), row['feed_url_hash'], policy)
+        return True
+
+    def cancel_inactive(self, active_ids):
+        """Clear retries, including future failures of work already in progress."""
+        active_ids = tuple(active_ids)
+        where = ''
+        if active_ids:
+            where = 'AND feed_id NOT IN (' + ','.join('?' for _ in active_ids) + ')'
+        with self._connection() as connection, connection:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute("UPDATE download_policies SET policy='' WHERE policy!='' " + where, active_ids)
+            connection.execute("""UPDATE downloads SET retry_enabled=0,next_retry_at=NULL,retry_policy=''
+                WHERE kind='download' AND status IN ('failed','submitting') AND retry_enabled=1 """ + where,
+                               active_ids)
+
+    def due_items(self, feed):
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute("""SELECT title,description,url AS enclosure
+                FROM downloads WHERE feed_id=? AND kind='download' AND status='failed'
+                AND feed_url_hash=? AND retry_policy=? AND next_retry_at<=?
+                ORDER BY next_retry_at,id""", (feed['id'], _digest(feed['url']), _policy_key(feed), _now()))]
+
+    def prepare(self, feed, item, url, *, rediscovered=True):
+        """Claim a new or due URL atomically before contacting the downloader."""
         url = url.strip()
-        key = hashlib.sha256(url.encode('utf-8')).hexdigest()
-        now = _now()
-        values = (url, str(feed['id']), str(feed['name']), str(item.get('title') or ''),
+        key = _digest(url)
+        source = _digest(feed['url'])
+        policy = _policy_key(feed)
+        values = (str(feed['name']), str(item.get('title') or ''), str(item.get('description') or ''),
                   str(feed['downloader']), str(feed['save_path']), str(feed.get('tags') or ''),
                   str(feed.get('category') or ''))
-        with self._connection() as connection:
+        with self._connection() as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
-            try:
-                existing = connection.execute('SELECT id,status FROM downloads WHERE url_hash=?', (key,)).fetchone()
-                if existing and existing['status'] != 'failed':
-                    connection.commit()
-                    return None
-                alias = connection.execute('SELECT torrent_hash FROM duplicate_urls WHERE url_hash=?',
-                                           (key,)).fetchone()
-                if alias:
-                    if self._has_active_hash(connection, alias['torrent_hash']):
-                        connection.commit()
+            now = _now()
+            managed = connection.execute('SELECT policy FROM download_policies WHERE feed_id=?',
+                                         (feed['id'],)).fetchone()
+            if managed and managed['policy'] != policy:
+                return None
+            row = connection.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
+            if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
+                return None
+            alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
+                                       (key,)).fetchone()
+            if alias:
+                owner = self._hash_owner(connection, alias['torrent_hash'])
+                if owner:
+                    if (row or alias['retired'] or owner['status'] != 'failed' or owner['feed_id'] != feed['id']
+                            or not rediscovered):
+                        if row and row['next_retry_at'] is not None:
+                            connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
                         return None
-                    connection.execute('DELETE FROM duplicate_urls WHERE url_hash=?', (key,))
-                if existing:
-                    connection.execute('''UPDATE downloads SET url=?,feed_id=?,feed_name=?,title=?,
-                        downloader=?,save_path=?,tags=?,category=?,status='submitting',torrent_hash='',
-                        updated_at=?,message='',attempts=attempts+1 WHERE id=?''',
-                                       values + (now, existing['id']))
-                    identifier = existing['id']
-                else:
-                    cursor = connection.execute('''INSERT INTO downloads
-                        (url,feed_id,feed_name,title,downloader,save_path,tags,category,
-                         status,url_hash,created_at,updated_at)
-                        VALUES (?,?,?,?,?,?,?,?,'submitting',?,?,?)''', values + (key, now, now))
-                    identifier = cursor.lastrowid
-                connection.commit()
-                return identifier
-            except Exception:
-                connection.rollback()
-                raise
+                    self._replace_url(connection, owner, key, url)
+                    row = owner
+                connection.execute('DELETE FROM duplicate_urls WHERE url_hash=?', (key,))
+            if row:
+                if not rediscovered and (row['feed_url_hash'] != source or row['retry_policy'] != policy):
+                    return None
+                due = row['next_retry_at']
+                # A legacy failure (or an item from an edited source) can
+                # join the queue only after it appears again in a matching feed.
+                if rediscovered and (row['retry_policy'] != policy or row['feed_url_hash'] != source
+                                     or row['title'] != values[1] or row['description'] != values[2] or alias):
+                    due = self._configure_row(connection, row, feed, item, source, policy)
+                if due is None or due > now:
+                    return None
+                if row['torrent_hash']:
+                    # Old versions sometimes recorded several failed owners for
+                    # one hash. Keep the earliest one's retry budget authoritative.
+                    owner = self._hash_owner(connection, row['torrent_hash'].strip().lower())
+                    if owner['id'] != row['id']:
+                        connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
+                        return None
+                connection.execute("""UPDATE downloads SET feed_name=?,title=?,description=?,downloader=?,
+                    save_path=?,tags=?,category=?,status='submitting',hash_claimed=0,updated_at=?,
+                    message='',attempts=attempts+1,next_retry_at=NULL WHERE id=?""", values + (now, row['id']))
+                return row['id']
+            if not rediscovered or not feed.get('enabled', True):
+                return None
+            cursor = connection.execute("""INSERT INTO downloads
+                (feed_name,title,description,downloader,save_path,tags,category,status,
+                 url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy)
+                VALUES (?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
+                values + (url, feed['id'], key, now, now, feed.get('retry_count', 3),
+                          feed.get('retry_interval_minutes', 10), source, policy))
+            return cursor.lastrowid
 
     @staticmethod
-    def _has_active_hash(connection, torrent_hash):
-        return connection.execute('''SELECT 1 FROM downloads
-            WHERE lower(trim(torrent_hash))=? AND status != 'failed' LIMIT 1''', (torrent_hash,)).fetchone() is not None
+    def _hash_owner(connection, torrent_hash, exclude_id=0):
+        # Earlier versions could leave several failed rows for the same hash.
+        # A live/accepted owner always takes precedence over those failures.
+        return connection.execute("""SELECT * FROM downloads WHERE lower(trim(torrent_hash))=?
+            AND kind='download' AND id!=? ORDER BY (status='failed'),id LIMIT 1""",
+                                  (torrent_hash, exclude_id)).fetchone()
+
+    @staticmethod
+    def _replace_url(connection, owner, new_key, new_url):
+        connection.execute("""INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash,retired)
+            VALUES(?,?,1)""", (owner['url_hash'], owner['torrent_hash'].strip().lower()))
+        connection.execute('UPDATE downloads SET url_hash=?,url=? WHERE id=?', (new_key, new_url, owner['id']))
 
     def claim_hash(self, url, torrent_hash):
         """Commit a global torrent reservation before any downloader request."""
         if not isinstance(torrent_hash, str) or not torrent_hash.strip():
-            raise SubmissionRejected('未能识别种子哈希')
+            raise SubmissionRejected.known('未能识别种子哈希')
         torrent_hash = torrent_hash.strip().lower()
-        key = hashlib.sha256(url.strip().encode('utf-8')).hexdigest()
+        key = _digest(url.strip())
         try:
             with self._connection() as connection, connection:
                 connection.execute('BEGIN IMMEDIATE')
-                row = connection.execute('''SELECT id,status,torrent_hash,attempts FROM downloads
-                    WHERE url_hash=?''', (key,)).fetchone()
+                row = connection.execute('''SELECT * FROM downloads
+                    WHERE url_hash=? AND kind='download' ''', (key,)).fetchone()
                 if not row or row['status'] != 'submitting':
-                    raise SubmissionRejected('缺少待提交的下载记录')
-                if row['torrent_hash']:
+                    raise SubmissionRejected.known('缺少待提交的下载记录')
+                if row['hash_claimed']:
                     raise DuplicateTorrent()
-                if not self._has_active_hash(connection, torrent_hash):
-                    connection.execute('UPDATE downloads SET torrent_hash=?,updated_at=? WHERE id=?',
+                if row['torrent_hash'] and row['torrent_hash'].strip().lower() != torrent_hash:
+                    raise SubmissionRejected.known('重试时种子哈希已变更，未提交下载请求')
+                owner = self._hash_owner(connection, torrent_hash, exclude_id=row['id'])
+                if owner is None or (row['torrent_hash'] and owner['status'] == 'failed'):
+                    connection.execute('UPDATE downloads SET torrent_hash=?,hash_claimed=1,updated_at=? WHERE id=?',
                                        (torrent_hash, _now(), row['id']))
                     return
 
-                # Cache the alias against the hash. Once its owner definitively
-                # fails, prepare can retry either URL, including this alias.
-                connection.execute('INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
-                                   (key, torrent_hash))
                 if row['attempts'] == 1:
                     connection.execute('DELETE FROM downloads WHERE id=?', (row['id'],))
                 else:
-                    # Preserve a previous failed download in the history.
-                    connection.execute("""UPDATE downloads SET status='failed',torrent_hash=?,updated_at=?,
-                        message='本次重试发现相同种子，已跳过' WHERE id=?""", (torrent_hash, _now(), row['id']))
+                    connection.execute("""UPDATE downloads SET status='failed',torrent_hash='',updated_at=?,
+                        message='本次重试发现相同种子，已跳过' WHERE id=?""", (_now(), row['id']))
+                if owner['status'] == 'failed' and owner['feed_id'] == row['feed_id'] and row['attempts'] == 1:
+                    # A freshly validated signed URL replaces the failed owner's
+                    # address without resetting the failure clock, log or budget.
+                    self._replace_url(connection, owner, key, row['url'])
+                    due = _retry_time(owner['updated_at'], owner['attempts'], row['retry_count'],
+                                      row['retry_interval_minutes'], row['retry_enabled'])
+                    connection.execute("""UPDATE downloads SET title=?,description=?,retry_count=?,
+                        retry_interval_minutes=?,retry_enabled=?,retry_policy=?,feed_url_hash=?,next_retry_at=?
+                        WHERE id=?""", (row['title'], row['description'], row['retry_count'],
+                                        row['retry_interval_minutes'], row['retry_enabled'], row['retry_policy'],
+                                        row['feed_url_hash'], due, owner['id']))
+                else:
+                    connection.execute('INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
+                                       (key, torrent_hash))
         except sqlite3.Error as error:
-            raise SubmissionRejected('无法保存种子哈希，未提交下载请求') from error
+            raise SubmissionRejected.known('无法保存种子哈希，未提交下载请求') from error
         raise DuplicateTorrent()
 
     def finish(self, identifier, downloader, torrent_hash):
@@ -254,18 +416,26 @@ class HistoryStore:
         with self._connection() as connection:
             cursor = connection.execute('''UPDATE downloads SET status='success',downloader=?,
                 torrent_hash=coalesce(nullif(torrent_hash,''),?),
-                updated_at=?,message='' WHERE id=? AND status='submitting' ''',
+                updated_at=?,message='' WHERE id=? AND kind='download' AND status='submitting' ''',
                                         (downloader, torrent_hash, _now(), identifier))
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
 
     def fail(self, identifier, message, uncertain=False):
         status = 'uncertain' if uncertain else 'failed'
-        with self._connection() as connection:
-            cursor = connection.execute('''UPDATE downloads SET status=?,updated_at=?,message=?
-                WHERE id=? AND status='submitting' ''', (status, _now(), str(message), identifier))
-            if cursor.rowcount != 1:
+        with self._connection() as connection, connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute("""SELECT attempts,retry_count,retry_interval_minutes,retry_enabled
+                FROM downloads WHERE id=? AND kind='download' AND status='submitting'""", (identifier,)).fetchone()
+            if not row:
                 raise ValueError('历史记录不存在或已经完成')
+            now = _now()
+            due = _retry_time(now, row['attempts'], row['retry_count'], row['retry_interval_minutes'],
+                              row['retry_enabled'] and not uncertain)
+            connection.execute("UPDATE downloads SET status=?,updated_at=?,message=?,next_retry_at=? WHERE id=?",
+                               (status, now, message, due, identifier))
+            connection.execute('INSERT INTO download_failures(download_id,attempt,at,message) VALUES (?,?,?,?)',
+                               (identifier, row['attempts'], now, message))
 
     def query(self, search='', status='', feed_id='', page=1, page_size=50):
         if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 200:
@@ -287,10 +457,22 @@ class HistoryStore:
             parameters.append(feed_id)
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
         with self._connection() as connection:
+            connection.execute('BEGIN')
             total = connection.execute('SELECT count(*) FROM downloads' + where, parameters).fetchone()[0]
             rows = connection.execute('SELECT * FROM downloads' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?',
                                       parameters + [page_size, (page - 1) * page_size]).fetchall()
-        return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
+            items = {row['id']: dict(row, attempt_log=[]) for row in rows}
+            if items:
+                placeholders = ','.join('?' for _ in items)
+                events = connection.execute(f"""SELECT download_id,attempt,at,message FROM download_failures
+                    WHERE download_id IN ({placeholders}) ORDER BY download_id,attempt""", tuple(items))
+                for event in events:
+                    items[event['download_id']]['attempt_log'].append(
+                        {key: event[key] for key in ('attempt', 'at', 'message')})
+            for item in items.values():
+                for field in ('description', 'feed_url_hash', 'retry_policy', 'retry_enabled', 'hash_claimed'):
+                    item.pop(field)
+        return {'items': list(items.values()), 'total': total, 'page': page, 'page_size': page_size}
 
     def historical_feeds(self):
         with self._connection() as connection:
@@ -334,16 +516,33 @@ def _download_url(item):
 
 
 class RssEngine:
-    def __init__(self, store, fetch, submit):
+    def __init__(self, store, fetch, submit, *, current=lambda: True):
         self.store, self.fetch, self.submit = store, fetch, submit
+        self.current = current
 
-    def refresh(self, feed):
-        counters = {name: 0 for name in ('seen', 'filtered', 'duplicate', 'downloaded',
-                                        'failed', 'uncertain', 'invalid', 'fetch_failed')}
-        if not feed.get('enabled', True):
+    @staticmethod
+    def _counters():
+        return {name: 0 for name in ('seen', 'filtered', 'duplicate', 'downloaded',
+                                     'failed', 'uncertain', 'invalid', 'fetch_failed')}
+
+    def retry_due(self, feed):
+        counters = self._counters()
+        if not self.current() or not self.store.configure_retries(feed, from_worker=True):
+            return counters
+        if feed.get('enabled', True):
+            for item in self.store.due_items(feed):
+                if not self.current():
+                    break
+                counters['seen'] += 1
+                self._process(feed, item, item['enclosure'], counters, rediscovered=False)
+        return counters
+
+    def refresh(self, feed, *, fetch=None):
+        counters = self._counters()
+        if not self.current() or not feed.get('enabled', True):
             return counters
         try:
-            items = self.fetch(feed)
+            items = (fetch or self.fetch)(feed)
         except Exception:
             counters['fetch_failed'] = 1
             return counters
@@ -351,6 +550,8 @@ class RssEngine:
             counters['fetch_failed'] = 1
             return counters
         for item in items:
+            if not self.current():
+                break
             counters['seen'] += 1
             url = _download_url(item) if isinstance(item, dict) else None
             if not url or not isinstance(item.get('title'), str) or not item['title'].strip():
@@ -359,43 +560,46 @@ class RssEngine:
             if not _matches(feed, item):
                 counters['filtered'] += 1
                 continue
+            self._process(feed, item, url, counters, rediscovered=True)
+        return counters
+
+    def _process(self, feed, item, url, counters, *, rediscovered):
+        try:
+            identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered)
+        except Exception:
+            # Without a durable claim, never send a request to a downloader.
+            counters['failed'] += 1
+            return
+        if identifier is None:
+            counters['duplicate'] += 1
+            return
+        try:
+            result = self.submit(feed, item, url)
+            if (not isinstance(result, (tuple, list)) or len(result) != 2
+                    or not all(isinstance(value, str) and value.strip() for value in result)):
+                raise RuntimeError('下载器没有返回可确认的任务标识')
+        except DuplicateTorrent:
+            counters['duplicate'] += 1
+        except SubmissionRejected as error:
+            self._record_failure(identifier, uncertain=False, message=error.public_message)
+            counters['failed'] += 1
+        except Exception:
+            self._record_failure(identifier, uncertain=True)
+            counters['uncertain'] += 1
+        else:
             try:
-                identifier = self.store.prepare(feed, item, url)
+                self.store.finish(identifier, result[0], result[1])
             except Exception:
-                # Without a durable claim, never send a request to a downloader.
-                counters['failed'] += 1
-                continue
-            if identifier is None:
-                counters['duplicate'] += 1
-                continue
-            try:
-                result = self.submit(feed, item, url)
-                if (not isinstance(result, (tuple, list)) or len(result) != 2
-                        or not all(isinstance(value, str) and value.strip() for value in result)):
-                    raise RuntimeError('下载器没有返回可确认的任务标识')
-            except DuplicateTorrent:
-                counters['duplicate'] += 1
-            except SubmissionRejected:
-                self._record_failure(identifier, uncertain=False)
-                counters['failed'] += 1
-            except Exception:
+                # The committed submitting row still prevents duplicates if
+                # persisting the accepted result fails or the process exits.
                 self._record_failure(identifier, uncertain=True)
                 counters['uncertain'] += 1
             else:
-                try:
-                    self.store.finish(identifier, result[0], result[1])
-                except Exception:
-                    # The committed submitting row still prevents duplicates if
-                    # persisting the accepted result fails or the process exits.
-                    self._record_failure(identifier, uncertain=True)
-                    counters['uncertain'] += 1
-                else:
-                    counters['downloaded'] += 1
-        return counters
+                counters['downloaded'] += 1
 
-    def _record_failure(self, identifier, uncertain):
-        message = ('下载提交结果待确认；为避免重复下载，不会自动重发'
-                   if uncertain else '下载器明确拒绝或提交前检查失败；下次刷新可重试')
+    def _record_failure(self, identifier, uncertain, message=None):
+        message = message or ('下载提交结果待确认；为避免重复下载，不会自动重发'
+                              if uncertain else '下载器明确拒绝或提交前检查失败')
         try:
             self.store.fail(identifier, message, uncertain=uncertain)
         except Exception:

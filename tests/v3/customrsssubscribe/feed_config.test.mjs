@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createFeed, feedErrors, readConfig, saveConfig } from '../../../plugins.v3/customrsssubscribe/src/feedConfig.mjs'
+import { createFeed, feedErrors, feedTags, readConfig, saveConfig } from '../../../plugins.v3/customrsssubscribe/src/feedConfig.mjs'
 
 const legacyFeed = {
   url: 'https://rss.example.org/feed?secret=a%2Bb&sort=desc',
@@ -20,7 +20,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
       feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, interval_minutes: 30,
-        whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
+        retry_count: 3, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
     assert.equal(saveConfig(draft).feeds[0].id, 'old-id')
@@ -80,5 +80,61 @@ test('missing and blank save directories round-trip as downloader defaults', () 
     const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'default-path', save_path: path }] })
     assert.deepEqual(feedErrors(draft.feeds[0]), {})
     assert.equal(saveConfig(draft).feeds[0].save_path, '')
+  }
+})
+
+test('new subscriptions have their own retry limits and save numeric form values', () => {
+  const first = createFeed('qB'), second = createFeed('TR')
+  Object.assign(first, { name: '电影', url: legacyFeed.url, retry_count: '0', retry_interval_minutes: '1', category: '电影' })
+  Object.assign(second, { name: '剧集', url: 'https://example.org/rss' })
+  const { feeds } = saveConfig({ feeds: [first, second] })
+  assert.deepEqual(feeds.map(feed => [feed.retry_count, feed.retry_interval_minutes]), [[0, 1], [3, 10]])
+  assert.equal(feeds[0].category, '电影')
+  assert.equal(feeds[0].save_path, '')
+  Object.assign(second, { retry_count: '100', retry_interval_minutes: '525600' })
+  assert.deepEqual(readConfig(saveConfig({ feeds: [first, second] })).feeds.map(feed =>
+    [feed.retry_count, feed.retry_interval_minutes]), [[0, 1], [100, 525600]])
+})
+
+test('invalid retry limits highlight the affected field and block saving', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'retry' }] })
+  const feed = draft.feeds[0]
+  for (const [key, badValues] of [
+    ['retry_count', [-1, 101, null, false, [], '', ' ', '1.2', '12abc']],
+    ['retry_interval_minutes', [0, -1, 525601, null, true, [], '', ' ', '1.2', '12abc']],
+  ]) {
+    const original = feed[key]
+    for (const value of badValues) {
+      feed[key] = value
+      assert.deepEqual(Object.keys(feedErrors(feed)), [key], key + ' = ' + JSON.stringify(value))
+      assert.throws(() => saveConfig(draft))
+    }
+    feed[key] = original
+  }
+})
+
+test('untouched subscription tags follow the selected downloader across saves', () => {
+  const feed = createFeed('qB')
+  Object.assign(feed, { name: '电影', url: legacyFeed.url })
+  assert.equal(Object.hasOwn(feed, 'tags'), false)
+  assert.equal(feedTags(feed, 'qbittorrent'), 'MoviePilot,RSS')
+  assert.equal(feedTags(feed, 'transmission'), '')
+  const saved = saveConfig({ feeds: [feed] })
+  assert.equal(Object.hasOwn(saved.feeds[0], 'tags'), false)
+  const unset = readConfig({ feeds: [{ ...feed, tags: null }] }).feeds[0]
+  assert.equal(feedTags(unset, 'qbittorrent'), 'MoviePilot,RSS')
+  const reopened = readConfig(saved).feeds[0]
+  assert.equal(feedTags(reopened, 'qbittorrent'), 'MoviePilot,RSS')
+  assert.equal(feedTags(reopened, 'transmission'), '')
+})
+
+test('explicit subscription tags, including blank, override downloader defaults after reopening', () => {
+  for (const tags of ['', 'MoviePilot', '自定义,剧集', 'MoviePilot,RSS']) {
+    const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'existing', tags }] })
+    const saved = saveConfig(draft)
+    const reopened = readConfig(saved).feeds[0]
+    assert.equal(saved.feeds[0].tags, tags)
+    assert.equal(feedTags(reopened, 'qbittorrent'), tags)
+    assert.equal(feedTags(reopened, 'transmission'), tags)
   }
 })

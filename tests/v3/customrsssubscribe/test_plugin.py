@@ -1,5 +1,7 @@
+from contextlib import closing
 import importlib.util
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -60,7 +62,7 @@ class PluginTests(unittest.TestCase):
     def test_each_feed_has_its_own_interval_and_callback(self):
         self.plugin.init_plugin({'enabled':True,'feeds':json.dumps(self.feeds)})
         jobs=self.plugin.get_service()
-        self.assertEqual([job['kwargs']['minutes'] for job in jobs],[5,17])
+        self.assertEqual([job['kwargs']['minutes'] for job in jobs],[5,17,1])
         self.assertNotEqual(jobs[0]['id'],jobs[1]['id'])
         seen=[]
         self.plugin._fetch=lambda feed:(seen.append(feed['id']) or [])
@@ -74,10 +76,144 @@ class PluginTests(unittest.TestCase):
         with patch.object(self.plugin_module, 'RssHelper', return_value=helper):
             self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
 
+    def test_rss_read_failures_are_recorded_and_due_retry_processes_recovered_feed(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': [dict(self.feeds[0], retry_count=1)]})
+        fetched = []
+        def read(feed):
+            fetched.append(feed['id'])
+            if len(fetched) == 1:
+                raise OSError('private signed URL')
+            return [{'title': 'Recovered item', 'link': 'https://example.test/item'}]
+        self.plugin._fetch = read
+        self.plugin._submit = lambda *args: ('qb', 'a' * 40)
+        self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
+        entry, = self.plugin.history(status='failed')['items']
+        self.assertEqual((entry['kind'], entry['attempts'], entry['retry_count']), ('feed', 1, 1))
+        self.assertTrue(entry['next_retry_at'])
+        self.assertNotIn('private signed URL', str(entry))
+        self.plugin.refresh_feed('first')
+        self.plugin.retry_pending()
+        self.assertEqual(fetched, ['first'])
+        with closing(sqlite3.connect(self.plugin._store.path)) as db, db:
+            db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE id=?", (entry['id'],))
+        self.plugin.retry_pending()
+        history = self.plugin.history()['items']
+        self.assertEqual([(r['kind'], r['status']) for r in history], [('download', 'success'), ('feed', 'success')])
+        recovered = history[1]
+        self.assertEqual((recovered['attempts'], len(recovered['attempt_log'])), (2, 1))
+        self.assertIsNone(recovered['next_retry_at'])
+        self.plugin.retry_pending()
+        self.assertEqual(fetched, ['first', 'first'])
+
+    def test_rss_failure_budget_exhaustion_allows_next_regular_poll(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': [dict(self.feeds[0], retry_count=0)]})
+        self.plugin._fetch = lambda feed: None
+        self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
+        item, = self.plugin.history()['items']
+        self.assertIn('过期', item['message'])
+        self.assertFalse(item['next_retry_at'])
+        self.assertEqual(len(self.plugin.get_service()), 2)
+        self.plugin._fetch = lambda feed: []
+        self.plugin.retry_pending()
+        self.assertEqual(self.plugin.history()['total'], 1)
+        result = self.plugin.refresh_feed('first')
+        self.assertEqual(result['fetch_failed'], 0)
+        self.assertEqual(self.plugin.history()['total'], 1)
+
+    def test_changing_rss_source_cancels_its_pending_read_retry(self):
+        config = dict(self.feeds[0], retry_count=3, retry_interval_minutes=12)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [config]})
+        self.plugin._fetch = lambda feed: False
+        self.plugin.refresh_feed('first')
+        entry, = self.plugin.history()['items']
+        self.assertTrue(entry['next_retry_at'])
+        self.plugin.init_plugin({'enabled': True, 'feeds': [dict(config, url='https://example.test/new')]})
+        current, = self.plugin.history()['items']
+        self.assertIsNone(current['next_retry_at'])
+        self.plugin._fetch = lambda feed: self.fail('new source was never scheduled for retry')
+        self.plugin.retry_pending()
+        self.assertEqual(self.plugin.history()['total'], 1)
+
+    def test_default_tags_only_for_identified_qbittorrent_and_missing_tags(self):
+        feeds = [
+            self.feeds[0], self.feeds[1], dict(self.feeds[0], id='empty', tags=''),
+            dict(self.feeds[0], id='custom', tags='tv'), dict(self.feeds[0], id='unknown', downloader='gone'),
+        ]
+        configs = {name: types.SimpleNamespace(type=kind) for name, kind in [('qb','qbittorrent'), ('tr','transmission')]}
+        with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
+            helper.return_value.get_configs.return_value = configs
+            self.plugin.init_plugin({'enabled': True, 'feeds': feeds})
+        self.assertEqual([feed['tags'] for feed in self.plugin._feeds], ['MoviePilot,RSS', None, '', 'tv', None])
+        with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
+            helper.return_value.get_configs.side_effect = OSError('offline')
+            self.plugin.init_plugin({'enabled': True, 'feeds': feeds})
+        self.assertEqual([feed['tags'] for feed in self.plugin._feeds], [None, None, '', 'tv', None])
+        self.assertTrue(self.plugin.get_state())
+
+    def test_old_jobs_cannot_run_after_reload_and_retry_job_id_is_reserved(self):
+        feeds = [dict(self.feeds[0], id='retry_pending'), dict(self.feeds[1], id='pending')]
+        self.plugin.init_plugin({'enabled': True, 'feeds': feeds})
+        jobs = self.plugin.get_service()
+        self.assertEqual(len({j['id'] for j in jobs}), 3)
+        self.plugin.init_plugin({'enabled': True, 'feeds': feeds})
+        self.plugin._fetch = lambda feed: self.fail('old refresh accessed RSS')
+        for job in jobs:
+            self.assertEqual(job['func'](**job['func_kwargs']), {'skipped': True})
+
+    def test_pending_work_is_isolated_by_feed_and_phase_even_with_no_retries(self):
+        no_retry = dict(self.feeds[0], id='observe-only', retry_count=0)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [*self.feeds, no_retry]})
+        events = []
+        def retry(feed):
+            events.append(('download', feed['id']))
+            if feed['id'] == 'first':
+                raise OSError('storage offline')
+        def read(feed, fetch, *, retry_only=False):
+            self.assertTrue(retry_only)
+            events.append(('rss', feed['id']))
+            raise OSError('RSS unavailable')
+        def scan(feed, *, current):
+            self.assertTrue(current())
+            events.append(('transfer', feed['id']))
+        self.plugin._engine.retry_due = retry
+        self.plugin._reads.read = read
+        self.plugin._monitor.scan = scan
+        self.plugin.retry_pending()
+        expected = [(phase, feed['id']) for feed in self.feeds for phase in ('download', 'rss', 'transfer')]
+        self.assertCountEqual(events, [*expected, ('transfer', 'observe-only')])
+
+    def test_transfer_scan_can_detect_a_stop_before_contacting_downloader(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        seen = []
+        def scan(feed, *, current):
+            self.assertTrue(current())
+            self.plugin.stop_service()
+            self.assertFalse(current())
+            seen.append(feed['id'])
+        self.plugin._monitor.scan = scan
+        self.plugin.retry_pending()
+        self.assertEqual(seen, ['first'])
+
+    def test_invalid_or_disabled_config_cancels_persisted_retry_deadlines(self):
+        configs = [{'enabled': False, 'feeds': self.feeds}, {'enabled': True, 'feeds': 'broken'}]
+        for config in configs:
+            with self.subTest(config=config):
+                self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+                self.plugin._fetch = lambda feed: False
+                self.plugin.refresh_feed('first')
+                feed = self.plugin._feeds[0]
+                url = 'https://example.test/' + str(config['enabled'])
+                pending = self.plugin._store.prepare(feed, {'title': 'failed'}, url)
+                self.plugin._store.fail(pending, '拒绝')
+                self.assertGreaterEqual(sum(bool(i['next_retry_at']) for i in self.plugin.history()['items']), 2)
+                self.plugin.init_plugin(config)
+                self.assertFalse(self.plugin.get_state())
+                self.assertFalse(any(i['next_retry_at'] for i in self.plugin.history()['items']))
+
     def test_disabled_feed_has_no_job_and_cannot_run_manually(self):
         self.feeds[0]['enabled']=False
         self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
-        self.assertEqual(len(self.plugin.get_service()),1)
+        self.assertEqual(len(self.plugin.get_service()),2)
         self.assertFalse(self.plugin.run('first')['success'])
 
     def test_invalid_config_disables_all_jobs_and_preserves_data(self):
@@ -200,6 +336,20 @@ class PluginTests(unittest.TestCase):
                     self.plugin.history(**kwargs)
                 self.assertEqual(caught.exception.status_code,400)
 
+    def test_stop_during_first_download_does_not_claim_later_items(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        self.plugin._fetch = lambda feed: [
+            {'title': title, 'enclosure': 'https://example.test/' + title} for title in ('one', 'two')]
+        submitted = []
+        def submit(feed, item, url, generation):
+            submitted.append(item['title'])
+            self.plugin.stop_service()
+            return 'qb', 'a' * 40
+        self.plugin._submit = submit
+        self.assertEqual(self.plugin.refresh_feed('first'), {'skipped': True})
+        self.assertEqual(submitted, ['one'])
+        self.assertEqual(self.plugin.history()['total'], 1)
+
     def test_inflight_fetch_cannot_submit_after_stop_or_config_change(self):
         for change_config in (False,True):
             with self.subTest(change_config=change_config):
@@ -215,7 +365,8 @@ class PluginTests(unittest.TestCase):
                 adapter=types.SimpleNamespace(submit=lambda *args:self.fail('must not submit stale feed'))
                 with patch.object(self.plugin_module,'DownloaderAdapter',return_value=adapter) as factory:
                     result=self.plugin.refresh_feed('first')
-                self.assertEqual(result['failed'],1)
+                self.assertEqual(result, {'skipped': True})
+                self.assertEqual(self.plugin.history()['total'], 0)
                 factory.assert_not_called()
 
 

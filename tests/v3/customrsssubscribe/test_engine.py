@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 ENGINE = Path(__file__).resolve().parents[3] / 'plugins.v3/customrsssubscribe/engine.py'
@@ -33,6 +34,9 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.db = Path(self.temp.name) / 'history.sqlite3'
         self.store = self.engine.HistoryStore(self.db)
+        self.clock = patch.object(self.engine, '_now', return_value='2026-01-01T00:00:00+00:00')
+        self.now = self.clock.start()
+        self.addCleanup(self.clock.stop)
 
     def test_json_feeds_have_independent_rules_and_stable_ids(self):
         first = feed()
@@ -52,6 +56,15 @@ class EngineTests(unittest.TestCase):
         for raw in (feed(save_path=''), feed(save_path='   '), {k: v for k, v in feed().items() if k != 'save_path'}):
             parsed, = self.engine.parse_feeds([raw])
             self.assertEqual(parsed['save_path'], '')
+
+    def test_missing_tags_allow_downloader_defaults_and_explicit_empty_disables_them(self):
+        raw = feed()
+        del raw['tags']
+        defaulted, = self.engine.parse_feeds([raw])
+        cleared, = self.engine.parse_feeds([dict(raw, tags='')])
+        self.assertIsNone(defaulted['tags'])
+        self.assertIsNone(self.engine.parse_feeds([dict(raw, tags=None)])[0]['tags'])
+        self.assertEqual(cleared['tags'], '')
 
     def test_keywords_and_tags_normalize_without_regex_interpretation(self):
         parsed = self.engine.parse_feeds([feed(whitelist=' Show\n1080p\n', blacklist=[' cam ', 'TS'],
@@ -101,10 +114,182 @@ class EngineTests(unittest.TestCase):
         url = 'https://torrent.invalid/retry'
         row = self.store.prepare(feed(), {'title': 'Retry'}, url)
         self.store.fail(row, 'Explicit rejection')
+        self.assertIsNone(self.store.prepare(feed(), {'title': 'Retry'}, url))
+        self.now.return_value = '2026-01-01T00:10:00+00:00'
         retried = self.engine.HistoryStore(self.db).prepare(feed(), {'title': 'Retry'}, url)
         self.assertEqual(retried, row)
         self.store.finish(retried, 'qB', 'retry-hash')
         self.assertEqual(self.store.query()['items'][0]['attempts'], 2)
+
+    def test_retry_settings_validate_limits_and_defaults(self):
+        parsed, = self.engine.parse_feeds([feed()])
+        self.assertEqual((parsed['retry_count'], parsed['retry_interval_minutes']), (3, 10))
+        for count, interval in ((0, 1), (100, 525600)):
+            parsed, = self.engine.parse_feeds([feed(retry_count=count, retry_interval_minutes=interval)])
+            self.assertEqual((parsed['retry_count'], parsed['retry_interval_minutes']), (count, interval))
+        for field, values in [('retry_count', (-1, 101, False, '3', 1.5)),
+                              ('retry_interval_minutes', (0, 525601, True, '10', 3.5))]:
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.engine.parse_feeds([feed(**{field: value})])
+
+    def test_due_retry_survives_restart_and_feed_eviction_with_failure_log(self):
+        item = {'title': 'Show', 'description': 'HD', 'link': 'https://torrent.invalid/show'}
+        config = feed(whitelist=['HD'], retry_interval_minutes=3)
+        calls = []
+        def submit(config, item, url):
+            calls.append((config['downloader'], item['title'], url))
+            if len(calls) < 3:
+                self.now.return_value = ('2026-01-01T00:02:00+00:00' if len(calls) == 1
+                                         else '2026-01-01T00:06:01+00:00')
+                raise self.engine.SubmissionRejected.known('下载器明确拒绝添加任务')
+            return config['downloader'], 'abc'
+
+        runner = self.engine.RssEngine(self.store, lambda _: [item], submit)
+        self.assertEqual(runner.refresh(config)['failed'], 1)
+        row, = self.store.query()['items']
+        self.assertEqual(row['next_retry_at'], '2026-01-01T00:05:00+00:00')
+        restarted = self.engine.RssEngine(self.engine.HistoryStore(self.db),
+                                          lambda _: self.fail('retry fetched the feed'), submit)
+        self.now.return_value = '2026-01-01T00:04:59+00:00'
+        self.assertEqual(restarted.retry_due(config)['failed'], 0)
+        self.now.return_value = '2026-01-01T00:05:00+00:00'
+        self.assertEqual(restarted.retry_due(config)['failed'], 1)
+        self.now.return_value = '2026-01-01T00:09:01+00:00'
+        config['downloader'] = 'new'
+        self.assertEqual(restarted.retry_due(config)['downloaded'], 1)
+        row, = self.store.query()['items']
+        self.assertEqual((row['status'], row['attempts'], row['retry_count'], row['next_retry_at']),
+                         ('success', 3, 3, None))
+        self.assertEqual(row['attempt_log'], [
+            {'attempt': 1, 'at': '2026-01-01T00:02:00+00:00', 'message': '下载器明确拒绝添加任务'},
+            {'attempt': 2, 'at': '2026-01-01T00:06:01+00:00', 'message': '下载器明确拒绝添加任务'}])
+        self.assertEqual(calls[-1], ('new', 'Show', item['link']))
+
+    def test_shared_url_cannot_borrow_another_feeds_time_or_retry_budget(self):
+        item = {'title': 'Show', 'link': 'https://torrent.invalid/show'}
+        def reject(*args):
+            raise self.engine.SubmissionRejected()
+        runner = self.engine.RssEngine(self.store, lambda _: [item], reject)
+        config = feed(retry_count=1, retry_interval_minutes=2)
+        other = feed(id='other', retry_count=100, retry_interval_minutes=1)
+        self.assertEqual(runner.refresh(config)['failed'], 1)
+        for tick in ('2026-01-01T00:01:00+00:00', '2026-01-01T00:02:00+00:00'):
+            self.now.return_value = tick
+            self.assertEqual(runner.refresh(other)['duplicate'], 1)
+            self.assertEqual(runner.retry_due(other)['failed'], 0)
+        self.assertEqual(runner.refresh(config)['failed'], 1)
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.assertEqual(runner.retry_due(config)['failed'], 0)
+        self.assertEqual(runner.refresh(other)['duplicate'], 1)
+        row, = self.store.query()['items']
+        self.assertEqual((row['feed_id'], row['attempts'], row['next_retry_at']), ('one', 2, None))
+        self.assertEqual([e['attempt'] for e in row['attempt_log']], [1, 2])
+
+    def test_policy_changes_recalculate_deadline_from_failure_and_respect_disable(self):
+        item = {'title': 'Policy', 'link': 'https://torrent.invalid/policy'}
+        config = feed(retry_count=0)
+        identifier = self.store.prepare(config, item, item['link'])
+        self.store.fail(identifier, 'Rejected')
+        def next_time():
+            return self.store.query()['items'][0]['next_retry_at']
+        self.assertIsNone(next_time())
+        self.now.return_value = '2026-01-01T00:03:00+00:00'
+        config.update(retry_count=1, retry_interval_minutes=5)
+        self.store.configure_retries(config)
+        self.assertEqual(next_time(), '2026-01-01T00:05:00+00:00')
+        self.store.configure_retries(dict(config, enabled=False))
+        self.assertIsNone(next_time())
+        self.store.configure_retries(config)
+        self.store.cancel_inactive(['different'])
+        self.assertIsNone(next_time())
+        self.store.configure_retries(config)
+        self.now.return_value = '2026-01-01T00:05:00+00:00'
+        identifier = self.store.prepare(config, item, item['link'])
+        self.assertIsNotNone(identifier)
+        self.store.cancel_inactive([])
+        self.store.fail(identifier, 'Failed after reload')
+        self.assertIsNone(next_time())
+        self.assertEqual(len(self.store.query()['items'][0]['attempt_log']), 2)
+
+    def test_stale_due_worker_cannot_restore_policy_after_plugin_reload_or_removal(self):
+        item = {'title': 'Pending', 'link': 'https://torrent.invalid/pending'}
+        config = feed(retry_count=1, retry_interval_minutes=1)
+        self.store.configure_retries(config)
+        row = self.store.prepare(config, item, item['link'])
+        self.store.fail(row, 'Offline')
+        self.now.return_value = '2026-01-01T01:00:00+00:00'
+        outdated = self.engine.RssEngine(self.engine.HistoryStore(self.db), lambda _: [item],
+                                         lambda *args: ('qB', 'stale-job'))
+        self.store.configure_retries(dict(config, retry_count=0))
+        self.assertEqual(outdated.retry_due(config)['downloaded'], 0)
+        self.assertEqual(outdated.refresh(config)['downloaded'], 0)
+        self.store.configure_retries(config)
+        self.store.cancel_inactive([])
+        self.assertEqual(outdated.retry_due(config)['downloaded'], 0)
+        self.assertEqual(outdated.refresh(config)['downloaded'], 0)
+        row, = self.store.query()['items']
+        self.assertEqual((row['attempts'], row['next_retry_at']), (1, None))
+
+    def test_changed_source_and_filters_pause_old_snapshot_until_it_matches(self):
+        item = {'title': 'Show', 'description': 'HD version', 'link': 'https://torrent.invalid/show'}
+        config = feed(whitelist=['HD'])
+        row = self.store.prepare(config, item, item['link'])
+        self.store.fail(row, 'Offline')
+        self.now.return_value = '2026-01-01T00:10:00+00:00'
+        runner = self.engine.RssEngine(self.store, lambda _: [], lambda *args: ('qB', 'abc'))
+        for paused in (dict(config, blacklist=['version']), dict(config, url='https://other.invalid/rss')):
+            self.assertEqual(runner.retry_due(paused)['downloaded'], 0)
+            self.assertIsNone(self.store.query()['items'][0]['next_retry_at'])
+        self.assertEqual(runner.retry_due(config)['downloaded'], 1)
+
+    def test_refresh_uses_fetch_override_for_feed_read_retry(self):
+        item = {'title': 'New', 'link': 'https://torrent.invalid/new'}
+        runner = self.engine.RssEngine(self.store, lambda _: [], lambda *args: ('qB', 'abc'))
+        self.assertEqual(runner.refresh(feed(), fetch=lambda _: [item])['downloaded'], 1)
+
+    def test_concurrent_queue_and_regular_refresh_claim_due_url_once(self):
+        item = {'title': 'Concurrent', 'link': 'https://torrent.invalid/job'}
+        row = self.store.prepare(feed(), item, item['link'])
+        self.store.fail(row, 'Offline')
+        self.now.return_value = '2026-01-01T00:10:00+00:00'
+        barrier = threading.Barrier(6, timeout=10)
+        def run(i):
+            store = self.engine.HistoryStore(self.db)
+            runner = self.engine.RssEngine(store, lambda _: [item], lambda *args: ('qB', 'abc'))
+            barrier.wait()
+            return (runner.retry_due if i % 2 else runner.refresh)(feed())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(run, range(6)))
+        self.assertEqual(sum(row['downloaded'] for row in results), 1)
+        self.assertEqual(self.store.query()['items'][0]['attempts'], 2)
+
+    def test_legacy_failures_wait_for_rediscovery_and_keep_only_known_history(self):
+        legacy = self.db.with_name('v112.sqlite3')
+        url = 'https://torrent.invalid/legacy'
+        with closing(sqlite3.connect(legacy)) as connection, connection:
+            connection.execute("""CREATE TABLE downloads (
+                id INTEGER PRIMARY KEY, url_hash TEXT UNIQUE, url TEXT, feed_id TEXT,
+                feed_name TEXT, title TEXT, downloader TEXT, save_path TEXT, tags TEXT,
+                category TEXT, status TEXT, torrent_hash TEXT, created_at TEXT,
+                updated_at TEXT, message TEXT, attempts INTEGER)""")
+            connection.execute("""INSERT INTO downloads VALUES (
+                42, ?, ?, 'one', 'First', 'Old', 'qB', '', '', '', 'failed', '',
+                '2025-01-01T00:00:00+00:00', '2025-01-02T00:00:00+00:00', 'Old rejection', 2)""",
+                               (hashlib.sha256(url.encode()).hexdigest(), url))
+        store = self.engine.HistoryStore(legacy)
+        store.configure_retries(feed())
+        runner = self.engine.RssEngine(store, lambda _: [{'title': 'Old', 'link': url}],
+                                       lambda *args: ('qB', 'accepted'))
+        self.assertEqual(runner.retry_due(feed())['downloaded'], 0)
+        row, = store.query()['items']
+        self.assertIsNone(row['next_retry_at'])
+        self.assertEqual(row['attempt_log'], [{'attempt': 2, 'at': '2025-01-02T00:00:00+00:00',
+                                              'message': 'Old rejection'}])
+        self.assertEqual(runner.refresh(feed())['downloaded'], 1)
+        row, = self.engine.HistoryStore(legacy).query()['items']
+        self.assertEqual((row['id'], row['attempts'], len(row['attempt_log'])), (42, 3, 1))
 
     def test_atomic_reservation_allows_only_one_concurrent_submitter(self):
         barrier = threading.Barrier(8)
@@ -189,7 +374,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(result['duplicate'], 1)
                 self.assertEqual(restarted.query(status=status)['total'], 1)
 
-    def test_alias_skipped_during_submission_can_take_over_after_definite_rejection(self):
+    def test_alias_from_other_feed_cannot_take_over_failed_hash(self):
         item = {'title': 'Mirror', 'enclosure': 'https://torrent.invalid/alias'}
         owner = 'https://torrent.invalid/first'
         row = self.store.prepare(feed(), item, owner)
@@ -204,9 +389,85 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
         self.assertIsNone(self.store.prepare(config, item, item['enclosure']))
         self.store.fail(row, 'Explicit rejection')
-        self.assertEqual(runner.refresh(config)['downloaded'], 1)
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.now.return_value = '2026-02-01T00:00:00+00:00'
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
         self.assertEqual(self.store.query(status='failed')['total'], 1)
+
+    def test_new_signed_urls_share_failed_hash_budget_and_update_pending_url(self):
+        config = feed(retry_count=1, retry_interval_minutes=2)
+        submitted = []
+        items = []
+        def submit(config, item, url):
+            self.store.claim_hash(url, 'ab' * 20)
+            submitted.append(url)
+            raise self.engine.SubmissionRejected()
+        def signed(signature):
+            return {'title': 'Show', 'link': 'https://example.invalid/show?sig=' + signature}
+        runner = self.engine.RssEngine(self.store, lambda _: items, submit)
+        items[:] = [signed('one'), signed('two')]
+        self.assertEqual(runner.refresh(config)['failed'], 1)
+        row, = self.store.query()['items']
+        self.assertEqual((row['attempts'], row['url']), (1, signed('two')['link']))
+        items[:] = [signed('one')]
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.now.return_value = '2026-01-01T00:02:00+00:00'
+        self.assertEqual(runner.retry_due(config)['failed'], 1)
+        items[:] = [signed('three')]
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        self.assertEqual(runner.refresh(config)['duplicate'], 1)
+        self.assertEqual(runner.retry_due(config)['failed'], 0)
+        self.assertEqual(submitted, [signed('one')['link'], signed('two')['link']])
+        row, = self.store.query()['items']
+        self.assertEqual((row['attempts'], len(row['attempt_log']), row['next_retry_at']), (2, 2, None))
+
+    def test_inflight_retry_keeps_previous_hash_reserved_before_metadata_fetch(self):
+        url = 'https://torrent.invalid/original'
+        alias = 'https://torrent.invalid/alias'
+        row = self.store.prepare(feed(), {'title': 'Show'}, url)
+        self.store.claim_hash(url, 'ab' * 20)
+        self.store.fail(row, 'Offline')
+        self.now.return_value = '2026-01-01T00:10:00+00:00'
+        self.assertEqual(self.store.prepare(feed(), {'title': 'Show'}, url), row)
+        self.store.prepare(feed(), {'title': 'Alias'}, alias)
+        with self.assertRaises(self.engine.DuplicateTorrent):
+            self.store.claim_hash(alias, 'ab' * 20)
+        self.store.claim_hash(url, 'ab' * 20)
+        self.store.finish(row, 'qB', 'ab' * 20)
+        self.assertEqual(self.store.query(status='success')['total'], 1)
+
+    def test_stale_engine_does_not_fetch_reconcile_or_process_later_items(self):
+        items = [{'title': str(i), 'link': 'https://torrent.invalid/' + str(i)} for i in range(2)]
+        current = [True]
+        def submit(*args):
+            current[0] = False
+            return 'qB', 'abc'
+        runner = self.engine.RssEngine(self.store, lambda _: items, submit, current=lambda: current[0])
+        self.assertEqual(runner.refresh(feed())['downloaded'], 1)
+        self.assertEqual(runner.refresh(feed(), fetch=lambda _: self.fail('old fetch'))['seen'], 0)
+        self.assertEqual(runner.retry_due(feed())['seen'], 0)
+        self.assertEqual(self.store.query()['total'], 1)
+
+    def test_upgraded_duplicate_failed_hashes_allow_single_owner_to_recover(self):
+        urls = ['https://torrent.invalid/' + name for name in ('first', 'mirror')]
+        for url in urls:
+            row = self.store.prepare(feed(), {'title': 'Old'}, url)
+            self.store.fail(row, 'Old failure')
+        # 1.1.2 allowed different signed links to reach the downloader after
+        # a definite rejection; both historical rows can possess the same hash.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE downloads SET torrent_hash=?", ('ac' * 20,))
+        self.now.return_value = '2026-01-01T00:10:00+00:00'
+        self.assertIsNone(self.store.prepare(feed(), {'title': 'Mirror'}, urls[1]))
+        def submit(config, item, url):
+            self.store.claim_hash(url, 'ac' * 20)
+            return 'qB', 'ac' * 20
+        result = self.engine.RssEngine(self.store, lambda _: [], submit).retry_due(feed())
+        self.assertEqual(result['downloaded'], 1)
+        rows = self.store.query()['items']
+        recovered, = [row for row in rows if row['status'] == 'success']
+        self.assertEqual(recovered['url'], urls[0])
+        self.assertEqual([len(row['attempt_log']) for row in rows], [1, 1])
 
     def test_upgrade_recognizes_multiple_legacy_successes_with_same_hash(self):
         item = {'title': 'Original'}
@@ -241,7 +502,8 @@ class EngineTests(unittest.TestCase):
         result = self.engine.RssEngine(self.store, lambda config: [item], submit).refresh(feed())
         self.assertEqual(result['failed'], 1)
         self.assertEqual(result['uncertain'], 0)
-        self.assertIsNotNone(self.store.prepare(feed(), item, item['enclosure']))
+        self.assertIsNone(self.store.prepare(feed(), item, item['enclosure']))
+        self.assertIn('无法保存种子哈希', self.store.query()['items'][0]['message'])
 
     def test_query_paginates_filters_and_binds_search_parameters(self):
         for title in ('First', 'Second', "literal %_' OR 1=1--"):
@@ -344,6 +606,9 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result['uncertain'], 1)
         self.assertEqual(result['downloaded'], 1)
         engine.refresh(feed())
+        self.assertEqual(calls, ['reject', 'unknown', 'ok'])
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        engine.retry_due(feed())
         self.assertEqual(calls, ['reject', 'unknown', 'ok', 'reject'])
         self.assertNotIn('secret', json.dumps(self.store.query()['items']))
 

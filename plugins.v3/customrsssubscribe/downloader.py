@@ -48,6 +48,12 @@ def _https_origin(url):
         return None
 
 
+def _enclosure_request_failure(status):
+    if isinstance(status, int) and 100 <= status <= 599:
+        return SubmissionRejected.known(f'种子链接返回 HTTP {int(status)}，未提交下载请求')
+    return SubmissionRejected.known('获取种子失败，未提交下载请求')
+
+
 def _fetch_content(url, proxy, feed_url=None):
     from app.sdk.config import settings
     from app.sdk.network import RequestUtils
@@ -73,11 +79,13 @@ def _fetch_content(url, proxy, feed_url=None):
         if _https_origin(url) != trusted:
             site_options = {}
     else:
-        raise SubmissionRejected('种子链接重定向次数过多，未提交下载器')
-    if response is None or response.status_code != 200 or not response.content:
-        raise SubmissionRejected('未能取得有效种子内容，未提交下载器')
+        raise SubmissionRejected.known('种子链接重定向次数过多，未提交下载请求')
+    if response is None or response.status_code != 200:
+        raise _enclosure_request_failure(getattr(response, 'status_code', None))
+    if not response.content:
+        raise SubmissionRejected.known('种子链接返回空内容，未提交下载请求')
     if len(response.content) > 20 * 1024 * 1024:
-        raise SubmissionRejected('种子内容超过20MiB，未提交下载器')
+        raise SubmissionRejected.known('种子内容超过 20 MiB，未提交下载请求')
     return response.content
 
 
@@ -98,33 +106,43 @@ class DownloaderAdapter:
     def submit(self, feed, item, url, *, claim_hash=None):
         try:
             service = self.services.get_service(name=feed['downloader'])
+            if not service or not service.config or not service.config.enabled:
+                raise SubmissionRejected.known('所选下载器未配置或未启用，未提交下载请求')
+            if service.type not in ('qbittorrent', 'transmission'):
+                raise SubmissionRejected.known('所选下载器类型不受支持，请选择 qBittorrent 或 Transmission')
+            attr = 'qbc' if service.type == 'qbittorrent' else 'trc'
+            client = getattr(service.instance, attr, None)
+        except SubmissionRejected:
+            raise
         except Exception:
-            raise SubmissionRejected('无法读取所选下载器，未提交下载请求') from None
-        if not service or not service.config or not service.config.enabled:
-            raise SubmissionRejected('所选下载器未配置或未启用，未提交下载请求')
-        if service.type not in ('qbittorrent', 'transmission'):
-            raise SubmissionRejected('目前支持qBittorrent与Transmission下载器')
-        attr = 'qbc' if service.type == 'qbittorrent' else 'trc'
-        client = getattr(service.instance, attr, None)
+            raise SubmissionRejected.known('无法读取所选下载器，未提交下载请求') from None
         if client is None:
-            raise SubmissionRejected('所选下载器未连接，未提交下载请求')
-        try:
-            mapped = ''
-            if feed.get('save_path'):
+            raise SubmissionRejected.known('所选下载器未连接，未提交下载请求')
+        mapped = ''
+        if feed.get('save_path'):
+            try:
                 mapped = service.module.normalize_path(Path(feed['save_path']), service.name)
-                if not mapped:
-                    raise ValueError
+            except Exception:
+                mapped = None
+            if not mapped:
+                raise SubmissionRejected.known('下载目录映射失败，请检查下载器的路径映射配置')
+        try:
             if urlsplit(url).scheme.lower() == 'magnet':
                 content = 'magnet:' + url.split(':', 1)[1]
             elif self.fetch_content is None:
                 content = _fetch_content(url, feed.get('proxy', False), feed.get('url'))
             else:
                 content = self.fetch_content(url, feed.get('proxy', False))
+        except SubmissionRejected:
+            raise
+        except Exception as error:
+            raise _enclosure_request_failure(getattr(getattr(error, 'response', None), 'status_code', None)) from None
+        try:
             identity = self.hash_content(content)
         except Exception:
-            raise SubmissionRejected('无法取得种子身份或下载目录，未提交下载请求') from None
+            identity = None
         if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?', identity):
-            raise SubmissionRejected('无法解析种子哈希，未提交下载请求')
+            raise SubmissionRejected.known('无法解析种子哈希，请检查种子内容或磁力链接')
         torrent_hash = identity.lower()
         if claim_hash is not None:
             claim_hash(torrent_hash)
@@ -147,11 +165,12 @@ class DownloaderAdapter:
         try:
             existing = self._find_qb(client, torrent_hash)
         except Exception:
-            raise SubmissionRejected('无法查询下载器已有任务，未提交下载请求') from None
+            raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
             return str(existing.get('hash') or torrent_hash)
 
-        data = {'tags': feed.get('tags') or '', 'category': feed.get('category') or '',
+        tags = feed.get('tags')
+        data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
                 'paused': 'false', 'stopped': 'false'}
         if mapped:
             data.update(savepath=mapped, autoTMM='false')
@@ -165,6 +184,10 @@ class DownloaderAdapter:
                                        requests_args={'allow_redirects': False}).text
         except Exception as error:
             status = getattr(getattr(error, 'response', None), 'status_code', None)
+            if status is None:
+                status = getattr(error, 'http_status_code', None)
+            if status in (400, 401, 403, 404, 405, 413, 415):
+                raise SubmissionRejected.known(f'qBittorrent 拒绝添加任务（HTTP {int(status)}）') from None
             if status != 409:
                 raise RuntimeError('下载器添加请求异常，提交结果待确认') from None
             # The daemon may report a duplicate if another client added it
@@ -186,6 +209,8 @@ class DownloaderAdapter:
             try:
                 row = self._find_qb(client, torrent_hash)
             except Exception:
+                if rejected:
+                    break
                 raise RuntimeError('下载器添加后无法确认任务，提交结果待确认') from None
             if row:
                 task_id = str(row.get('hash') or torrent_hash)
@@ -205,7 +230,7 @@ class DownloaderAdapter:
             if attempt < 2:
                 time.sleep(0.5)
         if rejected:
-            raise SubmissionRejected('下载器明确拒绝添加任务')
+            raise SubmissionRejected.known('qBittorrent 明确拒绝添加任务')
         raise RuntimeError('下载器未确认任务是否已接受，请人工确认后处理')
 
     @staticmethod
@@ -217,7 +242,7 @@ class DownloaderAdapter:
         try:
             existing = self._find_tr(client, torrent_hash)
         except Exception:
-            raise SubmissionRejected('无法查询下载器已有任务，未提交下载请求') from None
+            raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
             return existing.hash_string.lower()
 
@@ -227,7 +252,7 @@ class DownloaderAdapter:
                 from app.runtime.settings import get_runtime_setting
                 labels = _labels(get_runtime_setting('TORRENT_TAG', None))
             except Exception:
-                raise SubmissionRejected('无法读取默认种子标签，未提交下载请求') from None
+                raise SubmissionRejected.known('无法读取默认种子标签，未提交下载请求') from None
         if feed.get('category'):
             labels.append(feed['category'])
         labels = list(dict.fromkeys(labels))
@@ -246,10 +271,10 @@ class DownloaderAdapter:
             reply = json.loads(client._http_query({'method': 'torrent-add', 'arguments': args}))
         except Exception:
             raise RuntimeError('下载器添加请求异常，提交结果待确认') from None
-        if not isinstance(reply, dict) or not isinstance(reply.get('result'), str):
+        if not isinstance(reply, dict) or not isinstance(reply.get('result'), str) or not reply['result'].strip():
             raise RuntimeError('下载器响应无效，提交结果待确认')
         if reply['result'] != 'success':
-            raise SubmissionRejected('下载器明确拒绝添加任务')
+            raise SubmissionRejected.known('Transmission 明确拒绝添加任务')
         result = reply.get('arguments')
         if not isinstance(result, dict) or len(result.keys() & {'torrent-added', 'torrent-duplicate'}) != 1:
             raise RuntimeError('下载器未确认任务是否已接受，请人工确认后处理')

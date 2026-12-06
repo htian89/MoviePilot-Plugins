@@ -1,0 +1,117 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3] / 'plugins.v3/customrsssubscribe'
+PACKAGE = '_rss_monitor_test'
+H = 'a' * 40
+
+
+class TransferMonitorTests(unittest.TestCase):
+    def setUp(self):
+        pkg = types.ModuleType(PACKAGE)
+        pkg.__path__ = [str(ROOT)]
+        sys.modules[PACKAGE] = pkg
+        self.assertTrue((ROOT / 'transfer_monitor.py').exists(), 'missing durable transfer error monitor')
+        from _rss_monitor_test.engine import HistoryStore, parse_feeds
+        from _rss_monitor_test.transfer_monitor import TransferMonitor
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = HistoryStore(Path(temp.name) / 'history.sqlite3')
+        self.feed, = parse_feeds([{'id': 'rss', 'name': 'source', 'url': 'https://example.test/rss',
+                                   'downloader': 'Qb', 'retry_count': 1, 'retry_interval_minutes': 7}])
+        self.state = 'error'
+        self.repairs = []
+        self.client = types.SimpleNamespace(inspect=self.inspect, recover=lambda n, h, **kwargs: self.repairs.append((n, h)))
+        self.monitor = TransferMonitor(self.store, self.client)
+        self.monitor.configure([self.feed])
+        row = self.store.prepare(self.feed, {'title': 'file'}, 'https://example.test/t.torrent')
+        self.store.finish(row, 'Qb', H)
+
+    def inspect(self, name, hashes):
+        self.assertEqual(name, 'Qb')
+        return {h: (self.state, '下载器报告本地文件错误' if self.state == 'error' else '') for h in hashes}
+
+    def scan(self):
+        self.monitor.scan(self.feed)
+
+    def issue(self):
+        return next(i for i in self.store.query()['items'] if i['kind'] == 'transfer')
+
+    def due(self):
+        with self.store._connection() as db:
+            db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE kind='transfer'")
+
+    def test_error_record_due_once_then_recovery_preserves_history_and_dedup(self):
+        self.scan()
+        self.scan()
+        issue = self.issue()
+        self.assertEqual((issue['status'], issue['attempts'], issue['retry_count']), ('failed', 1, 1))
+        self.assertTrue(issue['next_retry_at'])
+        self.assertEqual(len(issue['attempt_log']), 1)
+        self.assertEqual(self.repairs, [])
+        self.due()
+        with ThreadPoolExecutor(4) as workers:
+            list(workers.map(lambda _: self.scan(), range(4)))
+        self.assertEqual(self.repairs, [('Qb', H)])
+        self.state = 'checking'
+        self.scan()
+        self.state = 'active'
+        self.scan()
+        recovered = self.issue()
+        self.assertEqual((recovered['status'], recovered['attempts']), ('success', 2))
+        self.assertFalse(recovered['next_retry_at'])
+        self.assertEqual(len(recovered['attempt_log']), 1)
+        self.assertIsNone(self.store.prepare(self.feed, {'title':'again'}, 'https://example.test/t.torrent'))
+        self.assertEqual(self.store.query()['total'], 2)
+
+    def test_exhausted_error_is_not_reopened_or_reissued(self):
+        self.scan()
+        self.due()
+        self.scan()
+        with self.store._connection() as db:
+            db.execute("UPDATE downloads SET updated_at='2000-01-01T00:00:00+00:00' WHERE kind='transfer'")
+        self.scan()
+        self.scan()
+        entry = self.issue()
+        self.assertEqual((entry['attempts'], entry['status']), (2, 'failed'))
+        self.assertFalse(entry['next_retry_at'])
+        self.assertEqual(len(entry['attempt_log']), 2)
+        self.assertEqual(len(self.repairs), 1)
+
+    def test_zero_budget_records_and_paused_and_removed_never_repair(self):
+        self.feed['retry_count'] = 0
+        self.monitor.configure([self.feed])
+        self.scan()
+        self.assertFalse(self.issue()['next_retry_at'])
+        self.state = 'paused'
+        self.scan()
+        self.assertIn('暂停', self.issue()['message'])
+        self.state = 'missing'
+        self.scan()
+        self.state = 'error'
+        self.scan()
+        self.assertEqual(self.store.query()['total'], 2)
+        self.assertFalse(self.repairs)
+
+    def test_disabling_or_changing_source_cancels_due_repair(self):
+        self.scan()
+        changed = dict(self.feed, url='https://other.test/source')
+        self.monitor.configure([changed])
+        self.assertFalse(self.issue()['next_retry_at'])
+        self.monitor.scan(changed)
+        self.monitor.configure([])
+        self.monitor.scan(self.feed, current=lambda: False)
+        self.assertFalse(self.repairs)
+
+    def test_unknown_query_result_cannot_retire_or_repair_task(self):
+        original = self.client.inspect
+        self.client.inspect = lambda *args: {}
+        self.scan()
+        self.client.inspect = original
+        self.scan()
+        self.assertIsNotNone(self.issue()['next_retry_at'])
+        self.assertFalse(self.repairs)

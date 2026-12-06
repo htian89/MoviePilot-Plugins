@@ -21,9 +21,10 @@ def test_market_plugin_reuses_local_config_and_history(monkeypatch, tmp_path):
     store.finish(record_id, "qb", "a" * 40)
 
     plugin.init_plugin(config)
-    job, = plugin.get_service()
+    job, retry_job = plugin.get_service()
+    assert retry_job['kwargs']['minutes'] == 1
     assert job["kwargs"]["minutes"] == 15
-    assert job["func_kwargs"] == {"feed_id": "tv"}
+    assert job["func_kwargs"]["feed_id"] == "tv"
     monkeypatch.setattr(plugin, "_fetch", lambda feed: [item])
     result = job["func"](**job["func_kwargs"])
     assert result["duplicate"] == 1

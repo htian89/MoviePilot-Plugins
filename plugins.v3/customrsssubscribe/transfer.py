@@ -1,0 +1,122 @@
+"""Inspect accepted torrents and request a file check on an existing task."""
+from collections.abc import Sequence
+import re
+
+
+_HASH = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+_MISSING = ('missing', '下载器中未找到完整哈希匹配的任务')
+
+
+def _qb_state(row):
+    state = row['state']
+    if state == 'missingFiles':
+        return 'error', 'qBittorrent 找不到任务文件，请检查文件和下载目录'
+    if state == 'error':
+        return 'error', 'qBittorrent 报告任务错误，请检查文件、磁盘空间和权限'
+    if state in ('checkingDL', 'checkingUP', 'checkingResumeData'):
+        return 'checking', 'qBittorrent 正在校验或等待校验文件'
+    if state not in ('pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP', 'uploading', 'downloading',
+                     'queuedUP', 'queuedDL', 'stalledUP', 'stalledDL', 'forcedUP', 'forcedDL',
+                     'allocating', 'metaDL', 'forcedMetaDL', 'moving'):
+        return None
+    if row['progress'] >= 1:
+        return 'done', '下载已完成'
+    if state in ('pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP'):
+        return 'paused', '任务已暂停'
+    return 'active', '任务未报告传输错误'
+
+
+def _tr_state(row):
+    if row.status in ('check pending', 'checking'):
+        return 'checking', 'Transmission 正在校验或等待校验文件'
+    if row.error == 3:
+        return 'error', 'Transmission 报告本地错误，请检查文件、磁盘空间和权限'
+    if row.error not in (0, 1, 2) or row.status not in ('stopped', 'download pending', 'downloading',
+                                                        'seed pending', 'seeding'):
+        return None
+    if row.percent_done >= 1:
+        return 'done', '下载已完成'
+    if row.status == 'stopped':
+        return 'paused', '任务已暂停'
+    return 'active', '任务未报告本地传输错误'
+
+
+class TransferClient:
+    def __init__(self, service_helper):
+        self.services = service_helper
+
+    def _lookup(self, downloader, requested):
+        """Return each exact identity's RPC task ID and public state in one read."""
+        wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
+        if not wanted:
+            return None, None, {}
+        # Both APIs use a 40-character lookup key. A truncated v2 key selects
+        # candidates only: require a complete returned identity before recovery.
+        query = sorted({value[:40] for value in wanted})
+        full_v2 = {value for value in wanted if len(value) == 64}
+        try:
+            service = self.services.get_service(name=downloader)
+            if not service or service.name != downloader or not service.config.enabled:
+                raise ValueError
+            kind = service.type
+            if kind == 'qbittorrent':
+                client = service.instance.qbc
+                rows = client.torrents_info(torrent_hashes=query)
+            elif kind == 'transmission':
+                client = service.instance.trc
+                rows = client.get_torrents(ids=query, arguments=['hashString', 'status', 'error', 'percentDone'])
+            else:
+                raise ValueError
+            if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+                raise ValueError
+            matched = {}
+            for row in rows:
+                if kind == 'qbittorrent':
+                    task_hash = row['hash'].lower()
+                    aliases = {task_hash, (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()}
+                else:
+                    task_hash = row.hash_string.lower()
+                    aliases = {task_hash}
+                if not _HASH.fullmatch(task_hash):
+                    raise ValueError
+                if full_v2 and not any(len(alias) == 64 for alias in aliases):
+                    for value in full_v2:
+                        if value.startswith(task_hash):
+                            matched.setdefault(value, (None, None))
+                for identity in wanted.intersection(aliases):
+                    state = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
+                    matched[identity] = task_hash, state
+            return kind, client, matched
+        except Exception:
+            raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+
+    def inspect(self, downloader, hashes):
+        requested = list(hashes)
+        _, _, matched = self._lookup(downloader, requested)
+        observations = {}
+        for value in requested:
+            _, state = matched.get(str(value).lower(), (None, _MISSING))
+            if state is not None:
+                observations[value] = state
+        return observations
+
+    def recover(self, downloader, torrent_hash, *, current=lambda: True):
+        kind, client, matched = self._lookup(downloader, [torrent_hash])
+        task_hash, state = matched.get(str(torrent_hash).lower(), (None, _MISSING))
+        if not state or state[0] != 'error':
+            raise RuntimeError('未找到完整哈希匹配且仍然出错的任务')
+        if not current():
+            return
+        try:
+            if kind == 'qbittorrent':
+                # The public recheck method retries ambiguous POST failures.
+                reply = client._request('post', 'torrents', 'recheck', data={'hashes': task_hash},
+                                        requests_args={'allow_redirects': False})
+                if reply.status_code != 200 or reply.text.strip().lower() not in ('', 'ok.', 'ok'):
+                    raise ValueError
+            else:
+                # stopped + local error also occurs on manually paused torrents.
+                # Verification preserves Transmission's saved run/stop intent.
+                client.verify_torrent(ids=task_hash)
+        except Exception:
+            raise RuntimeError('下载器未确认文件校验请求') from None
