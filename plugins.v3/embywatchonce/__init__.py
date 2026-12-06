@@ -1,9 +1,11 @@
 """根据 Emby 用户的已看状态，为刚看完的电影或单集追加该用户的专属标签。"""
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from math import isfinite
 from threading import Event as StopEvent
-from threading import RLock
+from threading import RLock, Timer
+from time import time
 
 from app.plugins import _PluginBase
 from app.schemas.types import EventType
@@ -25,12 +27,18 @@ def _tag(user: str) -> str:
 
 
 @dataclass(frozen=True)
-class _Target:
-    """一次配置生效期间处理的服务器与用户，停用后取消该配置的待处理事件。"""
+class _Item:
+    """按服务器、用户和条目去重，写标签前再核对类型和服务器 ID。"""
 
     server: str
     user: str
-    stopped: StopEvent = field(default_factory=StopEvent)
+    item_id: str
+    item_type: str = field(compare=False)
+    server_id: str | None = field(compare=False)
+
+    @property
+    def target(self) -> str:
+        return f"{self.server}|{self.user}"
 
 
 class _EmbyError(Exception):
@@ -39,6 +47,10 @@ class _EmbyError(Exception):
     def __init__(self, status: int = 0):
         self.status = status
         super().__init__(f"HTTP {status}" if status else "连接失败")
+
+    @property
+    def transient(self) -> bool:
+        return self.status in (0, 408, 429) or self.status >= 500
 
 
 class _Emby:
@@ -65,6 +77,34 @@ class _Emby:
         finally:
             response.close()
 
+    def ready_to_tag(self, item: _Item) -> bool | None:
+        """True 表示可以标记，False 表示未看完，None 表示条目不匹配或已有标签。"""
+        try:
+            detail = self.request(f"Users/{item.user}/Items/{item.item_id}")
+        except _EmbyError as err:
+            if err.status == 404:
+                return None
+            raise
+        if (
+            not isinstance(detail, dict)
+            or detail.get("Type") != item.item_type
+            or _identifier(detail.get("Id")) != item.item_id
+            or (item.server_id and detail.get("ServerId") != item.server_id)
+        ):
+            return None
+        tag = _tag(item.user)
+        if tag in (detail.get("Tags") or []) or any(
+            isinstance(t, dict) and t.get("Name") == tag for t in (detail.get("TagItems") or [])
+        ):
+            return None
+        watched = detail.get("UserData")
+        return isinstance(watched, dict) and watched.get("Played") is True
+
+    def add_tag(self, item: _Item):
+        tag = _tag(item.user)
+        self.request(f"Items/{item.item_id}/Tags/Add", {"Tags": [{"Name": tag}]})
+        logger.info(f"影视防重播已添加 {tag}（{item.server}，{item.item_type} {item.item_id}）")
+
     @classmethod
     def from_config(cls, config):
         """忽略已禁用、非 Emby 和凭据不完整的连接。"""
@@ -78,9 +118,9 @@ class EmbyWatchOnce(_PluginBase):
     """监听播放停止事件，确认用户看完后由 Emby 家长控制限制重播。"""
 
     plugin_name = "Emby 影视防重播"
-    plugin_desc = "限制指定用户重播已看完的电影和电视剧单集，中途退出可续播。"
+    plugin_desc = "可为多个 Emby 用户分别限制电影和单集重播，支持看完后延迟标记。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -91,102 +131,174 @@ class EmbyWatchOnce(_PluginBase):
 
     def __init__(self):
         super().__init__()
-        self._target: _Target | None = None
         self._lock = RLock()
+        self._targets: set[str] = set()
+        self._stopped = StopEvent()
+        self._delay: float | None = 0
+        self._pending: dict[_Item, float] = {}
+        self._timer: Timer | None = None
+        self._next_due: float | None = None
 
     def init_plugin(self, config: dict | None = None):
-        """保存单个目标；未选用户或未启用时不处理事件。"""
+        """迁移单选配置，恢复仍适用于当前用户的延迟标记。"""
         config = config or {}
-        server, _, user = str(config.get("target") or "").rpartition("|")
         with self._lock:
             self.stop_service()
-            if config.get("enabled") is True and server and _identifier(user):
-                self._target = _Target(server, user)
+            targets = config.get("target", [])
+            if isinstance(targets, str):
+                targets = [targets] if targets else []
+                self.update_config({**config, "target": targets})
+            if config.get("enabled") is True and isinstance(targets, list):
+                for value in targets:
+                    if isinstance(value, str):
+                        server, _, user = value.rpartition("|")
+                        if server and _identifier(user):
+                            self._targets.add(value)
+            self._stopped = StopEvent()
+            try:
+                self._delay = float(config.get("delay_minutes") or 0) * 60
+                if not isfinite(self._delay) or self._delay < 0:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                logger.warning("影视防重播的标记延迟应为非负分钟数，请修改配置后保存")
+                self._delay = None
+
+            records = self.get_data("pending") or []
+            self._pending = {}
+            for row in records:
+                item = _Item(row["server"], row["user"], row["item_id"], row["item_type"], row["server_id"])
+                if item.target in self._targets:
+                    self._pending[item] = row["due"]
+            if len(self._pending) != len(records):
+                self._save_pending()
+            self._schedule_next()
 
     def get_state(self) -> bool:
         """返回当前配置是否在监听事件。"""
-        return self._target is not None
+        return bool(self._targets)
 
     def stop_service(self):
-        """唤醒正在等待进度落库的处理器，阻止其按旧配置写入。"""
+        """停止本次配置的计时器和事件处理，保留持久化任务供重启恢复。"""
         with self._lock:
-            if self._target:
-                self._target.stopped.set()
-                self._target = None
+            self._stopped.set()
+            self._targets.clear()
+            if self._timer:
+                self._timer.cancel()
+            self._timer = None
+            self._next_due = None
+
+    def _save_pending(self):
+        self.save_data("pending", [{**asdict(item), "due": due} for item, due in self._pending.items()])
+
+    def _schedule_next(self):
+        """只为最近的截止时间设置计时器，空队列无需轮询。调用方持锁。"""
+        due = min(self._pending.values(), default=None)
+        if due == self._next_due:
+            return
+        if self._timer:
+            self._timer.cancel()
+        self._next_due = due
+        self._timer = None
+        if due is not None:
+            wait = min(max(due - time(), 0), 86400)
+            self._timer = Timer(wait, self._run_due, args=(self._stopped, due))
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _mark_due(self, item: _Item, stopped: StopEvent) -> bool:
+        """返回是否可以移除记录。连接故障保留记录，稍后再查。"""
+        try:
+            client = _Emby.from_config(MediaServerHelper().get_config(item.server))
+            if not client:
+                raise _EmbyError()
+            if client.ready_to_tag(item) and not stopped.is_set():
+                client.add_tag(item)
+        except _EmbyError as err:
+            logger.warning(f"影视防重播延迟标记失败（{item.server}，条目 {item.item_id}）：{err}")
+            return not err.transient
+        except ValueError:
+            logger.warning(f"影视防重播收到无效的 Emby 响应（{item.server}，条目 {item.item_id}）")
+        return True
+
+    def _run_due(self, stopped: StopEvent, due: float):
+        with self._lock:
+            if stopped.is_set() or due != self._next_due:
+                return
+            self._next_due = None
+            self._timer = None
+            if due <= time():
+                item = min(self._pending, key=self._pending.__getitem__)
+                try:
+                    done = self._mark_due(item, stopped)
+                    if stopped.is_set():
+                        return
+                    if done:
+                        del self._pending[item]
+                    else:
+                        self._pending[item] = time() + 60
+                    self._save_pending()
+                except Exception:  # noqa: BLE001 独立计时线程必须在 SDK 或存储异常后恢复调度
+                    logger.exception(f"影视防重播处理延迟标记出错，将重试（{item.server}，条目 {item.item_id}）")
+                    self._pending[item] = time() + 60
+            self._schedule_next()
+
+    def _queue_item(self, item: _Item, delay: float):
+        self._pending[item] = time() + delay
+        try:
+            self._save_pending()
+        except Exception:
+            del self._pending[item]
+            raise
+        self._schedule_next()
 
     @eventmanager.register(EventType.WebhookMessage)
     def on_playback_stop(self, event: Event):
-        """仅处理目标用户在指定服务器停止播放电影或单集的事件。"""
-        target = self._target
+        """仅处理所选用户在对应 Emby 服务器停止播放电影或单集的事件。"""
+        stopped = self._stopped
         info = getattr(event, "event_data", None)
-        if not target or not info or info.channel != "emby" or info.server_name != target.server:
-            return
-        if info.event != "playback.stop" or not isinstance(info.json_object, dict):
+        if not info or info.channel != "emby" or info.event != "playback.stop" or not info.server_name:
             return
         raw = info.json_object
-        user, item = raw.get("User"), raw.get("Item")
-        if not isinstance(user, dict) or _identifier(user.get("Id")) != target.user:
+        if not isinstance(raw, dict):
             return
-        if not isinstance(item, dict) or item.get("Type") not in ("Movie", "Episode"):
+        user, media = raw.get("User"), raw.get("Item")
+        if not isinstance(user, dict) or not isinstance(media, dict) or media.get("Type") not in ("Movie", "Episode"):
             return
-        item_id = _identifier(item.get("Id"))
-        if not item_id:
+        uid, item_id = _identifier(user.get("Id")), _identifier(media.get("Id"))
+        if not uid or not item_id:
             return
-        client = _Emby.from_config(MediaServerHelper().get_config(target.server))
+        item = _Item(info.server_name, uid, item_id, media["Type"], media.get("ServerId"))
+        with self._lock:
+            if stopped.is_set() or item.target not in self._targets or item in self._pending or self._delay is None:
+                return
+        client = _Emby.from_config(MediaServerHelper().get_config(item.server))
         if not client:
-            logger.warning(f"影视防重播找不到可用的 Emby 连接：{target.server}")
+            logger.warning(f"影视防重播找不到可用的 Emby 连接：{item.server}")
             return
 
         for attempt, delay in enumerate(self.RETRY_DELAYS):
-            if target.stopped.wait(delay):
+            if stopped.wait(delay):
                 return
             try:
-                # 串行化同一时刻到达的停止通知，并与停用/重新配置互斥。
                 with self._lock:
-                    if target.stopped.is_set():
+                    if stopped.is_set() or item in self._pending:
                         return
-                    if self._check_item(client, target, item_id, item["Type"], item.get("ServerId")):
+                    ready = client.ready_to_tag(item)
+                    if stopped.is_set() or ready is None:
+                        return
+                    if ready:
+                        if self._delay:
+                            self._queue_item(item, self._delay)
+                        else:
+                            client.add_tag(item)
                         return
             except _EmbyError as err:
-                transient = err.status in (0, 408, 429) or err.status >= 500
-                if not transient or attempt == len(self.RETRY_DELAYS) - 1:
-                    logger.warning(f"影视防重播处理失败（{target.server}，条目 {item_id}）：{err}")
+                if not err.transient or attempt == len(self.RETRY_DELAYS) - 1:
+                    logger.warning(f"影视防重播处理失败（{item.server}，条目 {item_id}）：{err}")
                     return
             except ValueError:
-                logger.warning(f"影视防重播收到无效的 Emby 响应（{target.server}，条目 {item_id}）")
+                logger.warning(f"影视防重播收到无效的 Emby 响应（{item.server}，条目 {item_id}）")
                 return
-
-    @staticmethod
-    def _check_item(
-        client: _Emby, target: _Target, item_id: str, item_type: str, server_id: str | None
-    ) -> bool:
-        """核对条目身份和用户已看状态。返回 False 时应稍后重查播放进度。"""
-        try:
-            detail = client.request(f"Users/{target.user}/Items/{item_id}")
-        except _EmbyError as err:
-            if err.status == 404:
-                return True  # 已屏蔽或已从媒体库移除。
-            raise
-        if (
-            not isinstance(detail, dict)
-            or detail.get("Type") != item_type
-            or _identifier(detail.get("Id")) != item_id
-        ):
-            return True
-        if server_id and detail.get("ServerId") != server_id:
-            return True
-        watched = detail.get("UserData")
-        if not isinstance(watched, dict) or watched.get("Played") is not True:
-            return False
-        tag = _tag(target.user)
-        if tag in (detail.get("Tags") or []) or any(
-            isinstance(t, dict) and t.get("Name") == tag for t in (detail.get("TagItems") or [])
-        ):
-            return True
-        if not target.stopped.is_set():
-            client.request(f"Items/{item_id}/Tags/Add", {"Tags": [{"Name": tag}]})
-            logger.info(f"影视防重播已添加 {tag}（{target.server}，{item_type} {item_id}）")
-        return True
 
     def get_form(self) -> tuple[list[dict], dict]:
         """按服务器列出已启用的用户，并展示需要在 Emby 屏蔽的准确标签。"""
@@ -221,14 +333,34 @@ class EmbyWatchOnce(_PluginBase):
             {"component": "VSwitch", "props": {"model": "enabled", "label": "启用影视防重播"}},
             {
                 "component": "VSelect",
-                "props": {"model": "target", "label": "要限制的 Emby 用户", "items": options},
+                "props": {
+                    "model": "target",
+                    "label": "要限制的 Emby 用户（可多选）",
+                    "items": options,
+                    "multiple": True,
+                    "chips": True,
+                    "closable-chips": True,
+                    "clearable": True,
+                },
+            },
+            {
+                "component": "VTextField",
+                "props": {
+                    "model": "delay_minutes",
+                    "label": "延迟标记（分钟）",
+                    "type": "number",
+                    "min": 0,
+                    "step": "any",
+                    "hint": "从确认看完开始计时。0 表示立即标记，延迟期间可以重播。",
+                    "persistent-hint": True,
+                },
             },
             {
                 "component": "VAlert",
                 "props": {
                     "type": "info",
                     "variant": "tonal",
-                    "text": "在所选用户的 Emby 家长控制中屏蔽选项末尾的 MP-WatchOnce 标签。"
+                    "text": "请在每个所选用户的 Emby 家长控制中，仅添加该用户选项末尾的专属屏蔽标签。"
                     "在 Emby 通知中启用播放停止 Webhook，选中要限制的电影库和剧集库，使用含 data 字段的表单，"
                     "地址为 MoviePilot 后端 /api/v1/webhook/?token=API_TOKEN&source=媒体服务器名。",
                 },
@@ -244,7 +376,7 @@ class EmbyWatchOnce(_PluginBase):
                     },
                 }
             )
-        return [{"component": "VForm", "content": fields}], {"enabled": False, "target": ""}
+        return [{"component": "VForm", "content": fields}], {"enabled": False, "target": [], "delay_minutes": 0}
 
     def get_api(self) -> list:
         """复用 MoviePilot 的 Webhook 路由。"""

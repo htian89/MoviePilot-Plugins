@@ -188,7 +188,9 @@ def test_form_lists_enabled_users_including_admins_without_exposing_credentials(
         "客厅|adm": "客厅 / admin（管理员） · MP-WatchOnce-adm",
     }
     assert "test-key" not in str(form)
-    assert defaults == {"enabled": False, "target": ""}
+    assert select["multiple"] is True
+    assert defaults == {"enabled": False, "target": [], "delay_minutes": 0}
+    assert any(f["props"].get("model") == "delay_minutes" for f in form[0]["content"])
 
 
 @pytest.mark.parametrize("kind,item_id,parsed_id", [("Episode", "27", "10"), ("Movie", "51", "51")])
@@ -279,3 +281,181 @@ def test_sdk_sends_expected_emby_http_requests(monkeypatch):
         ("GET", prefix + "Users/abc/Items/27"),
     ]
     assert tags == ["家庭", "MP-WatchOnce-abc"]
+
+
+def test_multiple_users_and_servers_have_independent_tags(setup_plugin):
+    p, http, _ = setup_plugin
+    servers = plugin_module.MediaServerHelper().get_configs()
+    servers["书房"] = SimpleNamespace(type="emby", config={"host": "second:8096", "apikey": "test-key"})
+    p.init_plugin({"enabled": True, "target": ["客厅|abc", "客厅|def", "书房|abc"]})
+    for server, user in [("客厅", "abc"), ("客厅", "def"), ("书房", "abc"), ("书房", "def")]:
+        p.on_playback_stop(event(user=user, server=server))
+    assert [(c.args[0], c.kwargs["json"]["Tags"][0]["Name"]) for c in http.post_res.call_args_list] == [
+        ("http://nas:8096/emby/Items/27/Tags/Add", "MP-WatchOnce-abc"),
+        ("http://nas:8096/emby/Items/27/Tags/Add", "MP-WatchOnce-def"),
+        ("http://second:8096/emby/Items/27/Tags/Add", "MP-WatchOnce-abc"),
+    ]
+
+
+def test_old_config_migrates_even_if_disabled(setup_plugin):
+    p, _, _ = setup_plugin
+    old = {"enabled": False, "target": "客厅|abc", "other": 1}
+    p.init_plugin(old)
+    assert p.get_config() == {**old, "target": ["客厅|abc"]}
+    assert not p.get_state()
+
+
+@pytest.fixture
+def delayed(setup_plugin, monkeypatch):
+    from threading import Timer
+
+    p, http, _ = setup_plugin
+    timers = []
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(plugin_module, "time", clock)
+
+    def timer(*args, **kwargs):
+        task = Timer(*args, **kwargs)
+        task.start = Mock()
+        timers.append(task)
+        return task
+
+    monkeypatch.setattr(plugin_module, "Timer", timer)
+    config = {"enabled": True, "target": ["客厅|abc", "客厅|def"], "delay_minutes": "2"}
+    p.init_plugin(config)
+    yield p, http, config, clock, timers
+    p.init_plugin({"enabled": False})
+
+
+def fire(timer):
+    timer.function(*timer.args, **timer.kwargs)
+
+
+def test_delay_survives_restart_and_duplicate_notifications(delayed):
+    p, http, config, clock, timers = delayed
+    p.on_playback_stop(event())
+    assert timers[-1].interval == 120
+    clock.return_value = 1030
+    p.on_playback_stop(event())
+    p.on_playback_stop(event(user="def"))
+    http.post_res.assert_not_called()
+    original_timer = timers[-1]
+    p.stop_service()
+    restored = EmbyWatchOnce()
+    restored.init_plugin({**config, "delay_minutes": 0})
+    assert timers[-1].interval == 90
+    restored.on_playback_stop(event())
+    http.post_res.assert_not_called()
+    clock.return_value = 1120
+    fire(original_timer)
+    http.post_res.assert_not_called()
+    fire(timers[-1])
+    assert http.post_res.call_args.kwargs["json"]["Tags"] == [{"Name": "MP-WatchOnce-abc"}]
+    assert timers[-1].interval == 30
+    clock.return_value = 1150
+    fire(timers[-1])
+    assert http.post_res.call_args.kwargs["json"]["Tags"] == [{"Name": "MP-WatchOnce-def"}]
+    assert http.post_res.call_count == 2
+    restored.stop_service()
+
+
+@pytest.mark.parametrize("targets", [[], ["客厅|def"]])
+def test_removing_user_cancels_pending_even_if_reselected(delayed, targets):
+    p, http, config, clock, timers = delayed
+    p.on_playback_stop(event())
+    old_timer = timers[-1]
+    p.init_plugin({**config, "target": targets})
+    p.init_plugin(config)
+    clock.return_value = 1200
+    fire(old_timer)
+    http.post_res.assert_not_called()
+    assert len(timers) == 1
+
+
+@pytest.mark.parametrize("detail", [{"UserData": {"Played": False}}, {"Tags": ["MP-WatchOnce-abc"]}])
+def test_delayed_movie_rechecks_watched_state_and_existing_tag(delayed, detail):
+    p, http, _, clock, timers = delayed
+    movie = {**EPISODE, "Id": "51", "Type": "Movie"}
+    http.get_res.return_value = response(movie)
+    p.on_playback_stop(event(kind="Movie"))
+    http.get_res.return_value = response({**movie, **detail})
+    clock.return_value = 1120
+    fire(timers[-1])
+    assert http.get_res.call_count == 2
+    http.post_res.assert_not_called()
+
+
+def test_delayed_transient_failure_retries(delayed):
+    p, http, _, clock, timers = delayed
+    p.on_playback_stop(event())
+    clock.return_value = 1120
+    http.get_res.return_value = response(status=503)
+    fire(timers[-1])
+    http.post_res.assert_not_called()
+    retry = timers[-1].interval
+    assert retry > 0
+    clock.return_value += retry
+    http.get_res.return_value = response(EPISODE)
+    fire(timers[-1])
+    http.post_res.assert_called_once()
+
+
+def test_real_timer_applies_delayed_tag_and_drains_durable_queue(setup_plugin):
+    from threading import Event
+
+    p, http, _ = setup_plugin
+    posted = Event()
+
+    def post(*args, **kwargs):
+        posted.set()
+        return response(status=204)
+
+    http.post_res.side_effect = post
+    try:
+        p.init_plugin({"enabled": True, "target": ["客厅|abc"], "delay_minutes": 0.001})
+        p.on_playback_stop(event())
+        assert posted.wait(5)
+    finally:
+        p.stop_service()
+    assert p.get_data("pending") == []
+    assert http.get_res.call_count == 2
+
+
+def test_overdue_on_restart_and_unwatched_stop(delayed):
+    p, http, config, clock, timers = delayed
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": False}})
+    p.on_playback_stop(event())
+    assert not timers
+    http.get_res.return_value = response(EPISODE)
+    p.on_playback_stop(event())
+    p.stop_service()
+    clock.return_value += 600
+    restarted = EmbyWatchOnce()
+    restarted.init_plugin(config)
+    assert timers[-1].interval == 0
+    fire(timers[-1])
+    http.post_res.assert_called_once()
+    restarted.stop_service()
+
+
+def test_disabling_and_reenabling_discards_pending(delayed):
+    p, http, config, clock, timers = delayed
+    p.on_playback_stop(event())
+    p.init_plugin({**config, "enabled": False})
+    p.init_plugin(config)
+    clock.return_value += 600
+    fire(timers[-1])
+    assert len(timers) == 1
+    http.post_res.assert_not_called()
+
+
+def test_removing_user_preserves_other_users_deadline(delayed):
+    p, http, config, clock, timers = delayed
+    p.on_playback_stop(event())
+    clock.return_value += 30
+    p.on_playback_stop(event(user="def"))
+    p.init_plugin({**config, "target": ["客厅|def"]})
+    clock.return_value += 120
+    fire(timers[-1])
+    http.post_res.assert_called_once()
+    assert http.post_res.call_args.kwargs["json"]["Tags"] == [{"Name": "MP-WatchOnce-def"}]
