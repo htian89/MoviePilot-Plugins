@@ -21,7 +21,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.3.2'
+    plugin_version = '1.4.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -104,12 +104,23 @@ class CustomRssSubscribe(_PluginBase):
         if not self.get_state():
             return []
         generation = self._generation
-        jobs = [{'id': 'CustomRssSubscribe_' + feed['id'],
-                 'name': f"{self.plugin_name}：{feed['name']}",
-                 'trigger': 'interval', 'func': self.refresh_feed,
-                 'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
-                 'kwargs': {'minutes': feed['interval_minutes'], 'max_instances': 1, 'coalesce': True}}
-                for feed in self._feeds if feed['enabled']]
+        jobs = []
+        for feed in self._feeds:
+            if not feed['enabled']:
+                continue
+            period = feed['interval_minutes']
+            if isinstance(period, str):
+                # Passing fields to the host scheduler inherits its configured timezone.
+                trigger = 'cron'
+                timing = dict(zip(('minute', 'hour', 'day', 'month', 'day_of_week'), period.split(), strict=True))
+            else:
+                trigger = 'interval'
+                timing = {'minutes': period}
+            jobs.append({'id': 'CustomRssSubscribe_' + feed['id'],
+                         'name': f"{self.plugin_name}：{feed['name']}",
+                         'trigger': trigger, 'func': self.refresh_feed,
+                         'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
+                         'kwargs': {**timing, 'max_instances': 1, 'coalesce': True}})
         jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': f'{self.plugin_name}：重试与下载任务检查',
                      'trigger': 'interval', 'func': self.retry_pending, 'func_kwargs': {'generation': generation},
                      'kwargs': {'minutes': 1, 'max_instances': 1, 'coalesce': True}})

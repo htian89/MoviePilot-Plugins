@@ -60,6 +60,28 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.get_service(),[])
         self.assertFalse(self.plugin.run()['success'])
 
+    def test_cron_and_interval_feeds_use_moviepilot_scheduler_and_keep_the_retry_job(self):
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo('Asia/Shanghai')
+        scheduler = BackgroundScheduler(timezone=zone)
+        default = {key: value for key, value in self.feeds[0].items() if key != 'interval_minutes'}
+        self.plugin.init_plugin({'enabled': True, 'feeds': [
+            default, dict(self.feeds[1], interval_minutes=' 0  1 * * * '),
+            dict(default, id='off', enabled=False, interval_minutes='*/15 * * * *'),
+        ]})
+        regular, daily, retry = self.plugin.get_service()
+        self.assertEqual((regular['trigger'], regular['kwargs']['minutes']), ('interval', 5))
+        self.assertEqual((retry['trigger'], retry['kwargs']['minutes']), ('interval', 1))
+        self.assertEqual((daily['id'], daily['func_kwargs']['feed_id']), ('CustomRssSubscribe_second', 'second'))
+        job = scheduler.add_job(daily['func'], daily['trigger'], kwargs=daily['func_kwargs'], **daily['kwargs'])
+        self.assertEqual((job.max_instances, job.coalesce), (1, True))
+        now = datetime(2026, 12, 6, 23, 50, tzinfo=zone)
+        self.assertEqual(job.trigger.get_next_fire_time(None, now), datetime(2026, 12, 7, 1, tzinfo=zone))
+        self.plugin.init_plugin({'enabled': True, 'feeds': [dict(default, interval_minutes='0 24 * * *')]})
+        self.assertEqual(self.plugin.get_service(), [])
+
     def test_preview_unsaved_source_uses_draft_rules_without_running_plugin(self):
         route = next(r for r in self.plugin.get_api() if r['path'] == '/preview')
         self.assertEqual((route['methods'], route['auth']), (['POST'], 'bear'))

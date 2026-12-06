@@ -21,12 +21,12 @@ function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
     id = legacyId, name = `RSS ${index + 1}`, url = '', enabled = true, proxy = false,
-    interval_minutes = 30, retry_count = 1, retry_interval_minutes = 10,
+    interval_minutes = 5, retry_count = 1, retry_interval_minutes = 10,
     whitelist = [], blacklist = [], downloader = '', save_path = '', tags, category = '',
   } = raw
   if (!text(id, '原订阅标识')) throw new Error('无法读取原订阅标识。')
   if (typeof enabled !== 'boolean' || typeof proxy !== 'boolean') throw new Error('订阅开关或代理设置格式有误。')
-  if (typeof interval_minutes !== 'number') throw new Error('刷新周期格式有误。')
+  if (typeof interval_minutes !== 'number' && typeof interval_minutes !== 'string') throw new Error('刷新周期格式有误。')
   if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
     id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy,
@@ -81,11 +81,51 @@ function integerInRange(value, min, max) {
   return Number.isInteger(value) && value >= min && value <= max
 }
 
+// Field order and weekday numbering follow MoviePilot's APScheduler.
+const cronFields = [
+  [0, 59], [0, 23], [1, 31], [1, 12, 'jan feb mar apr may jun jul aug sep oct nov dec'],
+  [0, 6, 'mon tue wed thu fri sat sun'],
+]
+
+function validCronPart(part, index) {
+  const [min, max, names] = cronFields[index]
+  if (index === 2 && part === 'last') return true
+  const named = /^([a-z]{3})(?:-([a-z]{3}))?$/.exec(part)
+  if (named && names) {
+    const values = names.split(' ')
+    const start = values.indexOf(named[1])
+    return start >= 0 && values.indexOf(named[2] ?? named[1]) >= start
+  }
+  const numeric = /^(?:\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part)
+  if (!numeric) return false
+  const start = numeric[1] === undefined ? min : Number(numeric[1])
+  const end = numeric[2] === undefined ? max : Number(numeric[2])
+  return start >= min && start <= end && end <= max
+    && (numeric[3] === undefined || integerInRange(numeric[3], 1, end - start))
+}
+
+function refreshPeriod(value) {
+  const input = typeof value === 'string' ? value.trim() : value
+  if (typeof input === 'number' || (typeof input === 'string' && /^\d+$/.test(input))) {
+    return integerInRange(input, 1, 525600) ? Number(input) : null
+  }
+  if (typeof input !== 'string') return null
+  const fields = input.split(/\s+/)
+  return fields.length === 5 && fields.every((field, i) =>
+    field.toLowerCase().split(',').every(part => validCronPart(part, i))) ? fields.join(' ') : null
+}
+
+export function refreshLabel(value) {
+  const period = refreshPeriod(value)
+  if (typeof period === 'number') return `每 ${period} 分钟`
+  return period ? `Cron · ${period}` : '刷新周期待填写'
+}
+
 export function feedErrors(feed) {
   const errors = {}
   if (!feed.name?.trim()) errors.name = '请输入订阅名称'
   if (!feedHostname(feed.url)) errors.url = '请输入完整的 HTTP 或 HTTPS 地址'
-  if (!integerInRange(feed.interval_minutes, 1, 525600)) errors.interval_minutes = '请输入 1 至 525600 的整数分钟'
+  if (refreshPeriod(feed.interval_minutes) === null) errors.interval_minutes = '请输入 1 至 525600 的整数分钟，或有效的五段 Cron 表达式'
   if (!integerInRange(feed.retry_count, 0, 100)) errors.retry_count = '请输入 0 至 100 的整数次数'
   if (!integerInRange(feed.retry_interval_minutes, 1, 525600)) errors.retry_interval_minutes = '请输入 1 至 525600 的整数分钟'
   if (!feed.downloader?.trim()) errors.downloader = '请选择下载器实例'
@@ -102,7 +142,7 @@ export function saveConfig(draft) {
   const feeds = draft.feeds.map((feed, index) => {
     const [error] = Object.values(feedErrors(feed))
     if (error) throw new Error(`第 ${index + 1} 条订阅：${error}`)
-    return readFeed({ ...feed, interval_minutes: Number(feed.interval_minutes),
+    return readFeed({ ...feed, interval_minutes: refreshPeriod(feed.interval_minutes),
       retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
   })
   return { enabled: draft.enabled, feeds, ...historyConfig(draft) }

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
-import { createFeed, feedErrors, feedHostname, feedTags, readConfig, saveConfig } from './feedConfig.mjs'
+import { createFeed, feedErrors, feedHostname, feedTags, readConfig, refreshLabel, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps({
@@ -246,7 +246,7 @@ function backupOriginal() {
             <span class="feed-icon"><VIcon icon="mdi-rss" size="20" /></span>
             <span class="feed-summary">
               <strong>{{ feed.name || '未命名订阅' }}</strong>
-              <span class="feed-meta"><span v-if="feedHostname(feed.url)">{{ feedHostname(feed.url) }}</span><span>每 {{ feed.interval_minutes || '—' }} 分钟</span><span v-if="feed.downloader">{{ feed.downloader }}</span></span>
+              <span class="feed-meta"><span v-if="feedHostname(feed.url)">{{ feedHostname(feed.url) }}</span><span>{{ refreshLabel(feed.interval_minutes) }}</span><span v-if="feed.downloader">{{ feed.downloader }}</span></span>
             </span>
             <span class="feed-status" :class="{ active: feed.enabled }">{{ feed.enabled ? '已启用' : '已停用' }}</span>
             <VIcon :icon="openId === feed.id ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="20" />
@@ -256,7 +256,9 @@ function backupOriginal() {
               <legend>基本设置</legend>
               <div class="fields">
                 <VTextField v-model="feed.name" v-bind="field" label="订阅名称" placeholder="例如：纪录片" data-field="name" :error-messages="errors.get(feed.id)?.name" />
-                <VTextField v-model="feed.interval_minutes" v-bind="field" label="刷新周期" type="number" min="1" max="525600" step="1" suffix="分钟" data-field="interval_minutes" :error-messages="errors.get(feed.id)?.interval_minutes" />
+                <VTextField v-model="feed.interval_minutes" v-bind="field" label="刷新周期" placeholder="5 或 0 1 * * *"
+                  hint="填分钟数或五段 Cron。5 表示每 5 分钟，0 1 * * * 表示每天凌晨 1 点（MoviePilot 时区）。" persistent-hint
+                  autocomplete="off" :spellcheck="false" data-field="interval_minutes" :error-messages="errors.get(feed.id)?.interval_minutes" />
                 <div class="full feed-url">
                   <VTextField v-model="feed.url" v-bind="field" label="RSS 地址" placeholder="https://…" type="url" autocomplete="off" :spellcheck="false" data-field="url" :error-messages="errors.get(feed.id)?.url" />
                   <VBtn variant="tonal" color="primary" :loading="preview?.loading" :disabled="!previewInput?.url || preview?.loading"

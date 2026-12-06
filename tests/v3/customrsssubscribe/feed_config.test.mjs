@@ -19,7 +19,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     const saved = saveConfig(draft)
     assert.deepEqual(saved, {
       enabled: true, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
-      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, interval_minutes: 30,
+      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, interval_minutes: 5,
         retry_count: 1, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
@@ -72,6 +72,24 @@ test('requires a host immediately after the RSS URL scheme', () => {
   for (const invalid of ['https:///missing-host/rss', 'https://?feed=1', 'https://#fragment']) {
     draft.feeds[0].url = invalid
     assert.ok(feedErrors(draft.feeds[0]).url, invalid)
+  }
+})
+
+test('refresh period defaults to five minutes and round-trips minutes or five cron fields', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'existing', interval_minutes: 30 }] })
+  const [feed] = draft.feeds
+  assert.equal(createFeed().interval_minutes, 5)
+  assert.equal(saveConfig(draft).feeds[0].interval_minutes, 30)
+  for (const [input, expected] of [[' 0  1 * * * ', '0 1 * * *'], ['*/15 8-18 * jan,mar mon-fri', '*/15 8-18 * jan,mar mon-fri'], ['10', 10]]) {
+    feed.interval_minutes = input
+    const saved = saveConfig(draft)
+    assert.equal(saved.feeds[0].interval_minutes, expected)
+    assert.equal(readConfig(saved).feeds[0].interval_minutes, expected)
+  }
+  for (const value of ['* * * *', '* * * * * *', '0 24 * * *', '60 * * * *', '*/0 * * * *', '0 1 * * foo', '0 1 * * mon??']) {
+    feed.interval_minutes = value
+    assert.ok(feedErrors(feed).interval_minutes, value)
+    assert.throws(() => saveConfig(draft))
   }
 })
 

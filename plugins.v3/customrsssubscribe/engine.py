@@ -71,6 +71,23 @@ def _http_url(value):
         return False
 
 
+def _refresh_period(value):
+    if type(value) is int and 1 <= value <= 525600:
+        return value
+    fields = value.split() if isinstance(value, str) else []
+    if len(fields) == 5:
+        from apscheduler.triggers.cron import CronTrigger
+
+        # APScheduler 3 matches named ranges by prefix. Reject trailing text
+        # instead of silently turning an invalid expression into a different job.
+        token = r'(?:(?:\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?|[a-z]{3}(?:-[a-z]{3})?|last)'
+        if all(re.fullmatch(token, part, re.ASCII | re.I) for field in fields for part in field.split(',')):
+            expression = ' '.join(fields)
+            CronTrigger.from_crontab(expression, timezone=timezone.utc)
+            return expression
+    raise ValueError('刷新周期必须为 1 至 525600 的整数分钟或五段 Cron 表达式')
+
+
 def parse_feeds(value):
     """Validate an entire JSON feed array, returning independent normalized dicts."""
     if isinstance(value, str):
@@ -91,9 +108,7 @@ def parse_feeds(value):
         if identifier in identifiers:
             raise ValueError('RSS ID 不能重复')
         identifiers.add(identifier)
-        interval = raw.get('interval_minutes', 30)
-        if type(interval) is not int or interval < 1 or interval > 525600:
-            raise ValueError('刷新周期必须为 1 至 525600 的整数分钟')
+        interval = _refresh_period(raw.get('interval_minutes', 5))
         retry_count = raw.get('retry_count', DEFAULT_RETRY_COUNT)
         if type(retry_count) is not int or not 0 <= retry_count <= 100:
             raise ValueError('重试次数必须为 0 至 100 的整数')
