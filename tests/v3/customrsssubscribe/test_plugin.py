@@ -135,6 +135,43 @@ class PluginTests(unittest.TestCase):
             {'id': self.plugin._feeds[0]['id'], 'name': 'A'}
         ])
 
+    def test_categories_read_only_from_selected_qb_even_when_plugin_disabled(self):
+        self.plugin.init_plugin({})
+        entries = {name: {'savePath': '/private/path'} for name in ('TV/剧集', '01-test', 'anime')}
+        qb = types.SimpleNamespace(torrents_categories=lambda: entries)
+        service = types.SimpleNamespace(type='qbittorrent', config=types.SimpleNamespace(enabled=True),
+                                        instance=types.SimpleNamespace(qbc=qb))
+        with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
+            resolver = helper.return_value.get_service
+            resolver.return_value = service
+            route = next((r for r in self.plugin.get_api() if r['path'] == '/categories'), None)
+            self.assertIsNotNone(route, 'missing qB category lookup')
+            self.assertEqual((route['methods'], route['auth']), (['GET'], 'bear'))
+            self.assertEqual(route['endpoint']('qb-office'), {'categories': ['01-test', 'anime', 'TV/剧集']})
+            resolver.assert_called_once_with(name='qb-office', type_filter='qbittorrent')
+
+    def test_categories_distinguish_empty_missing_and_failed_downloader(self):
+        def offline():
+            raise OSError('private address')
+        service = types.SimpleNamespace(type='qbittorrent', config=types.SimpleNamespace(enabled=True),
+                                        instance=types.SimpleNamespace(qbc=types.SimpleNamespace(torrents_categories=offline)))
+        with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
+            helper.return_value.get_service.return_value = service
+            with self.assertRaises(self.http_error) as err:
+                self.plugin.categories('qb')
+            self.assertEqual(err.exception.status_code, 502)
+            self.assertNotIn('private address', str(err.exception))
+            service.instance.qbc.torrents_categories = lambda: {}
+            self.assertEqual(self.plugin.categories('qb'), {'categories': []})
+            service.config.enabled = False
+            with self.assertRaises(self.http_error) as err:
+                self.plugin.categories('qb')
+            self.assertEqual(err.exception.status_code, 404)
+            helper.return_value.get_service.return_value = None
+            with self.assertRaises(self.http_error) as err:
+                self.plugin.categories('tr')
+            self.assertEqual(err.exception.status_code, 404)
+
     def test_removed_subscription_remains_in_history_filter(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         feed = self.plugin._feeds[0]

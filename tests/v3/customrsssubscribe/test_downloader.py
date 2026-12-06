@@ -38,9 +38,9 @@ class Qb:
         assert (http_method, api_namespace, api_method) == ('post', 'torrents', 'add')
         self.added.append((data, files))
         if self.appear:
-            self.rows = [{'hash': HASH, 'save_path': data['savepath'],
+            self.rows = [{'hash': HASH, 'save_path': data.get('savepath', '/qb/default'),
                           'category': data['category'], 'tags': data['tags'],
-                          'auto_tmm': False}]
+                          'auto_tmm': data.get('autoTMM') == 'true'}]
         result = self.response if isinstance(self.response, str) else json.dumps(self.response)
         return types.SimpleNamespace(text=result)
 
@@ -65,7 +65,7 @@ class Transmission:
         if isinstance(self.response, Exception):
             raise self.response
         if not self.rows:
-            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, download_dir=args['download-dir'],
+            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, download_dir=args.get('download-dir', '/tr/default'),
                         labels=[] if self.ignore_labels_on_add else args.get('labels', []))]
         return json.dumps(self.response)
 
@@ -98,6 +98,38 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(args['category'], 'shows')
         self.assertEqual(args['tags'], 'rss,tv')
         self.assertEqual(args['autoTMM'], 'false')
+
+    def test_qb_blank_path_uses_category_rules_or_client_defaults(self):
+        for category in ('series', ''):
+            with self.subTest(category=category):
+                self.qb.rows.clear()
+                feed = dict(self.feed, save_path='', category=category)
+                with patch.object(self.service.module, 'normalize_path') as normalize:
+                    self.assertEqual(self.adapter().submit(feed, {}, URL), ('qb-main', HASH))
+                    normalize.assert_not_called()
+                params, _ = self.qb.added[-1]
+                self.assertNotIn('savepath', params)
+                self.assertEqual(params.get('autoTMM'), 'true' if category else None)
+                self.assertEqual(params['category'], category)
+
+    def test_qb_category_auto_management_must_take_effect(self):
+        add = self.qb._request
+        def manual_task(*args, **kwargs):
+            result = add(*args, **kwargs)
+            self.qb.rows[0]['auto_tmm'] = False
+            return result
+        self.qb._request = manual_task
+        with self.assertRaises(RuntimeError):
+            self.adapter().submit(dict(self.feed, save_path=''), {}, URL)
+        self.assertEqual(len(self.qb.added), 1)
+
+    def test_transmission_blank_path_delegates_to_session_default(self):
+        client = self.transmission()
+        self.feed['save_path'] = ''
+        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        self.assertNotIn('download-dir', client.added[0])
+        self.assertEqual(client.rows[0].download_dir, '/tr/default')
+        self.assertEqual(client.rows[0].labels, ['rss', 'tv', 'shows'])
 
     def test_uppercase_magnet_scheme_is_not_fetched_as_http(self):
         def must_not_fetch(url,proxy):

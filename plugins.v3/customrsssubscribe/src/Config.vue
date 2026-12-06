@@ -3,7 +3,11 @@ import { computed, getCurrentInstance, nextTick, ref, toRaw, watch } from 'vue'
 import { createFeed, feedErrors, feedHostname, readConfig, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps({ initialConfig: { type: Object, default: () => ({}) } })
+const props = defineProps({
+  initialConfig: { type: Object, default: () => ({}) },
+  api: { type: Object, required: true },
+  pluginId: { type: String, required: true },
+})
 const emit = defineEmits(['save', 'close'])
 const prefix = `rss-config-${getCurrentInstance().uid}`
 const root = ref(null)
@@ -53,10 +57,41 @@ function downloaderItems(feed) {
   }
   return items
 }
+const openQb = computed(() => {
+  const feed = draft.value?.feeds.find(item => item.id === openId.value)
+  return feed && downloaderType(feed) === 'qbittorrent' ? feed.downloader : ''
+})
+const categories = ref([])
+const categoryStatus = ref('')
+watch([openQb, () => props.pluginId], async ([downloader, pluginId], _, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  categories.value = []
+  categoryStatus.value = ''
+  if (!downloader) return
+  categoryStatus.value = 'loading'
+  try {
+    const response = await props.api.get(`plugin/${pluginId}/categories`, {
+      params: { downloader }, feedback: 'silent',
+    })
+    if (!current) return
+    const names = (response?.data ?? response)?.categories
+    if (!Array.isArray(names)) throw new Error()
+    categories.value = names
+    categoryStatus.value = names.length ? 'ready' : 'empty'
+  } catch {
+    if (current) categoryStatus.value = 'failed'
+  }
+})
 function categoryHint(feed) {
   const type = downloaderType(feed)
   if (type.includes('transmission') || type === 'tr') return 'Transmission 会把分类作为一个额外标签。'
-  if (type.includes('qbittorrent') || type === 'qb') return '填写 qBittorrent 中已有的分类名称。'
+  if (type === 'qbittorrent') {
+    if (categoryStatus.value === 'loading') return '正在读取 qBittorrent 分类…'
+    if (categoryStatus.value === 'failed') return '分类读取失败，可手动填写已有分类名称。'
+    if (categoryStatus.value === 'empty') return '该实例暂无分类，可先在 qBittorrent 中创建。'
+    return '选择或输入该 qBittorrent 实例已有的分类。'
+  }
   return 'qBittorrent 使用已有分类，Transmission 将分类作为额外标签。'
 }
 async function focusField(name) {
@@ -155,7 +190,7 @@ function backupOriginal() {
         <div v-if="!draft.feeds.length" class="empty-list">
           <VIcon icon="mdi-rss-box" size="32" color="primary" />
           <h4>还没有 RSS 订阅</h4>
-          <p>添加订阅地址，选择下载器和保存目录。</p>
+          <p>添加订阅地址，并选择下载器。</p>
           <VBtn class="add-feed" variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addFeed">添加订阅</VBtn>
         </div>
         <article v-for="(feed, index) in draft.feeds" :key="feed.id" class="feed-card" :class="{ expanded: openId === feed.id }">
@@ -198,9 +233,13 @@ function backupOriginal() {
               </div>
               <div class="fields">
                 <VSelect v-model="feed.downloader" v-bind="field" :items="downloaderItems(feed)" label="下载器实例" no-data-text="暂无可用下载器" data-field="downloader" :error-messages="errors.get(feed.id)?.downloader" />
-                <VTextField v-model="feed.save_path" v-bind="field" label="保存目录" placeholder="/downloads/tv" hint="使用 MoviePilot 侧的绝对目录。" persistent-hint data-field="save_path" :error-messages="errors.get(feed.id)?.save_path" />
+                <VCombobox v-if="openQb" :model-value="feed.category" @update:model-value="feed.category = $event ?? ''"
+                  v-bind="field" :items="categories" :loading="categoryStatus === 'loading'" :return-object="false" clearable
+                  label="分类（选填）" :hint="categoryHint(feed)" persistent-hint data-field="category" :error-messages="errors.get(feed.id)?.category" />
+                <VTextField v-else v-model="feed.category" v-bind="field" label="分类（选填）" :hint="categoryHint(feed)" persistent-hint data-field="category" :error-messages="errors.get(feed.id)?.category" />
+                <VTextField v-model="feed.save_path" v-bind="field" label="保存目录（选填）" placeholder="/downloads/tv"
+                  :hint="openQb ? '留空时按 qBittorrent 的分类和默认目录保存。可填写 MoviePilot 侧的绝对目录。' : '留空时使用下载器默认目录。可填写 MoviePilot 侧的绝对目录。'" persistent-hint data-field="save_path" :error-messages="errors.get(feed.id)?.save_path" />
                 <VTextField v-model="feed.tags" v-bind="field" label="标签（选填）" hint="多个标签用英文逗号分隔。" persistent-hint data-field="tags" :error-messages="errors.get(feed.id)?.tags" />
-                <VTextField v-model="feed.category" v-bind="field" label="分类（选填）" :hint="categoryHint(feed)" persistent-hint data-field="category" :error-messages="errors.get(feed.id)?.category" />
               </div>
             </fieldset>
             <div class="edit-actions">

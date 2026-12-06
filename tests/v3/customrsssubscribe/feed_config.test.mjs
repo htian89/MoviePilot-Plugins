@@ -74,3 +74,11 @@ test('requires a host immediately after the RSS URL scheme', () => {
     assert.ok(feedErrors(draft.feeds[0]).url, invalid)
   }
 })
+
+test('missing and blank save directories round-trip as downloader defaults', () => {
+  for (const path of [undefined, '', '  ']) {
+    const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'default-path', save_path: path }] })
+    assert.deepEqual(feedErrors(draft.feeds[0]), {})
+    assert.equal(saveConfig(draft).feeds[0].save_path, '')
+  }
+})

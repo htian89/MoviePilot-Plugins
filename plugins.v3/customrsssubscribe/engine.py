@@ -81,8 +81,8 @@ def parse_feeds(value):
         enabled, proxy = raw.get('enabled', True), raw.get('proxy', False)
         if type(enabled) is not bool or type(proxy) is not bool:
             raise ValueError('enabled 和 proxy 必须为布尔值')
-        save_path = _string(raw.get('save_path', ''), '下载路径', required=True)
-        if not PurePosixPath(save_path).is_absolute():
+        save_path = _string(raw.get('save_path', ''), '下载路径')
+        if save_path and not PurePosixPath(save_path).is_absolute():
             raise ValueError('下载路径必须是绝对路径')
         result.append({
             'id': identifier,

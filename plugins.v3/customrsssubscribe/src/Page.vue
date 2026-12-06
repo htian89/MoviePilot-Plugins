@@ -111,7 +111,7 @@ watch(() => props.pluginId, initialize, { immediate: true })
         </summary>
         <dl>
           <dt>下载器</dt><dd>{{ item.downloader }}</dd>
-          <dt>下载目录</dt><dd>{{ item.save_path }}</dd>
+          <dt>配置目录</dt><dd>{{ item.save_path || '由下载器决定' }}</dd>
           <dt>标签 / 分类</dt><dd>{{ item.tags || '—' }} / {{ item.category || '—' }}</dd>
           <dt>种子哈希</dt><dd>{{ item.torrent_hash || '—' }}</dd>
           <dt>下载链接</dt><dd>{{ item.url }}</dd>

@@ -16,7 +16,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多RSS自定义订阅'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.1.1'
+    plugin_version = '1.1.2'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -124,6 +124,8 @@ class CustomRssSubscribe(_PluginBase):
 
     def get_api(self):
         return [
+            {'path': '/categories', 'endpoint': self.categories, 'methods': ['GET'],
+             'summary': '查询所选 qBittorrent 实例的分类名称', 'auth': 'bear'},
             {'path': '/history', 'endpoint': self.history, 'methods': ['GET'],
              'summary': '按关键词、状态和RSS查询自动下载历史', 'auth': 'bear'},
             {'path': '/history-options', 'endpoint': self.history_options, 'methods': ['GET'],
@@ -131,6 +133,18 @@ class CustomRssSubscribe(_PluginBase):
             {'path': '/run', 'endpoint': self.run, 'methods': ['POST'],
              'summary': '手动刷新已启用RSS订阅', 'auth': 'bear'},
         ]
+
+    def categories(self, downloader: str, _user: Any = Depends(get_current_active_superuser)):
+        try:
+            service = DownloaderHelper().get_service(name=downloader, type_filter='qbittorrent')
+            if not service or not service.config or not service.config.enabled:
+                raise HTTPException(status_code=404, detail='所选 qBittorrent 实例不存在或未启用')
+            names = service.instance.qbc.torrents_categories()
+            return {'categories': sorted(names.keys(), key=str.casefold)}
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=502, detail='无法读取 qBittorrent 分类') from None
 
     def history(self, search: str = '', status: str = '', feed_id: str = '',
                 page: int = 1, page_size: int = 50,

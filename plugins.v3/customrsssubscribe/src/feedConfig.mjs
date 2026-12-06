@@ -76,7 +76,8 @@ export function feedErrors(feed) {
   const minutes = Number(feed.interval_minutes)
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) errors.interval_minutes = '请输入 1 至 525600 的整数分钟'
   if (!feed.downloader?.trim()) errors.downloader = '请选择下载器实例'
-  if (!feed.save_path?.trim().startsWith('/')) errors.save_path = '请输入以 / 开头的绝对目录'
+  const path = feed.save_path?.trim()
+  if (path && !path.startsWith('/')) errors.save_path = '请输入以 / 开头的绝对目录'
   for (const [field, value] of Object.entries(feed)) {
     const values = Array.isArray(value) ? value : [value]
     if (values.some(item => typeof item === 'string' && item.includes('\0'))) errors[field] = '请移除无效的空字符'

@@ -109,9 +109,11 @@ class DownloaderAdapter:
         if client is None:
             raise SubmissionRejected('所选下载器未连接，未提交下载请求')
         try:
-            mapped = service.module.normalize_path(Path(feed['save_path']), service.name)
-            if not mapped:
-                raise ValueError
+            mapped = ''
+            if feed.get('save_path'):
+                mapped = service.module.normalize_path(Path(feed['save_path']), service.name)
+                if not mapped:
+                    raise ValueError
             if urlsplit(url).scheme.lower() == 'magnet':
                 content = 'magnet:' + url.split(':', 1)[1]
             elif self.fetch_content is None:
@@ -149,8 +151,12 @@ class DownloaderAdapter:
         if existing:
             return str(existing.get('hash') or torrent_hash)
 
-        data = {'savepath': mapped, 'tags': feed.get('tags') or '', 'category': feed.get('category') or '',
-                'autoTMM': 'false', 'paused': 'false', 'stopped': 'false'}
+        data = {'tags': feed.get('tags') or '', 'category': feed.get('category') or '',
+                'paused': 'false', 'stopped': 'false'}
+        if mapped:
+            data.update(savepath=mapped, autoTMM='false')
+        elif data['category']:
+            data['autoTMM'] = 'true'
         files = {'urls': (None, content)} if isinstance(content, str) else {'torrents': ('rss.torrent', content)}
         # The public torrents_add retries even after a timeout/5xx in the pinned
         # SDK. MoviePilot's authenticated client disables HTTPAdapter retries.
@@ -189,7 +195,9 @@ class DownloaderAdapter:
                     added_ids = {str(value).lower() for value in result['added_torrent_ids']}
                     if added_ids.isdisjoint((task_id.lower(), torrent_hash, torrent_hash[:40])):
                         raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
-                if (not _same_path(row.get('save_path'), mapped) or row.get('auto_tmm') is not False
+                if 'autoTMM' in data and row.get('auto_tmm') is not (data['autoTMM'] == 'true'):
+                    raise RuntimeError('任务已出现，但自动种子管理设置未生效，请人工确认')
+                if ((mapped and not _same_path(row.get('save_path'), mapped))
                         or (data['category'] and row.get('category') != data['category'])
                         or not set(_labels(data['tags'])).issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
@@ -223,7 +231,9 @@ class DownloaderAdapter:
         if feed.get('category'):
             labels.append(feed['category'])
         labels = list(dict.fromkeys(labels))
-        args = {'download-dir': mapped, 'paused': False}
+        args = {'paused': False}
+        if mapped:
+            args['download-dir'] = mapped
         if labels:
             args['labels'] = labels
         if isinstance(content, bytes):
@@ -254,7 +264,7 @@ class DownloaderAdapter:
             return task_hash
         try:
             row = self._find_tr(client, torrent_hash)
-            if not row or row.id != task['id'] or not _same_path(row.download_dir, mapped):
+            if not row or row.id != task['id'] or (mapped and not _same_path(row.download_dir, mapped)):
                 raise ValueError
             if labels and not set(labels).issubset(row.labels):
                 # RPC 16 supports torrent-set labels but ignores labels on add.

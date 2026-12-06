@@ -48,6 +48,11 @@ class EngineTests(unittest.TestCase):
         parsed[0]['whitelist'].append('new')
         self.assertEqual(parsed[1]['whitelist'], [])
 
+    def test_missing_and_blank_paths_use_downloader_defaults(self):
+        for raw in (feed(save_path=''), feed(save_path='   '), {k: v for k, v in feed().items() if k != 'save_path'}):
+            parsed, = self.engine.parse_feeds([raw])
+            self.assertEqual(parsed['save_path'], '')
+
     def test_keywords_and_tags_normalize_without_regex_interpretation(self):
         parsed = self.engine.parse_feeds([feed(whitelist=' Show\n1080p\n', blacklist=[' cam ', 'TS'],
                                                 tags=[' rss ', 'new', 'rss'])])[0]
