@@ -1,4 +1,5 @@
 """Independent RSS download schedules with persistent, queryable deduplication."""
+import sqlite3
 from typing import Any
 
 from fastapi import Depends, HTTPException
@@ -9,8 +10,9 @@ from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
 
 from .downloader import DownloaderAdapter
-from .engine import HistoryStore, RssEngine, SubmissionRejected, parse_feeds
+from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, parse_feeds
 from .feed_reads import FeedReads
+from .preview import preview_entries, preview_source
 from .transfer import TransferClient
 from .transfer_monitor import TransferMonitor
 
@@ -19,7 +21,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多RSS自定义订阅'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.2.0'
+    plugin_version = '1.3.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -199,15 +201,47 @@ class CustomRssSubscribe(_PluginBase):
 
     def get_api(self):
         return [
+            {'path': '/preview', 'endpoint': self.preview, 'methods': ['POST'],
+             'summary': '只读预览 RSS 地址和当前过滤结果', 'auth': 'bear'},
             {'path': '/categories', 'endpoint': self.categories, 'methods': ['GET'],
              'summary': '查询所选 qBittorrent 实例的分类名称', 'auth': 'bear'},
             {'path': '/history', 'endpoint': self.history, 'methods': ['GET'],
              'summary': '按关键词、状态和RSS查询自动下载历史', 'auth': 'bear'},
+            {'path': '/history/{record_id}', 'endpoint': self.delete_history, 'methods': ['DELETE'],
+             'summary': '删除历史和对应的去重记录', 'auth': 'bear'},
             {'path': '/history-options', 'endpoint': self.history_options, 'methods': ['GET'],
              'summary': '查询可筛选的订阅及历史页初始条件', 'auth': 'bear'},
             {'path': '/run', 'endpoint': self.run, 'methods': ['POST'],
              'summary': '手动刷新已启用RSS订阅', 'auth': 'bear'},
         ]
+
+    def preview(self, payload: dict, _user: Any = Depends(get_current_active_superuser)):
+        try:
+            source = preview_source(payload)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        try:
+            entries = self._fetch(source)
+        except Exception:
+            entries = False
+        if entries is None:
+            raise HTTPException(status_code=502, detail='RSS 地址可能已过期，请检查订阅地址')
+        if not isinstance(entries, (list, tuple)):
+            raise HTTPException(status_code=502, detail='无法读取 RSS，请检查地址、网络和代理设置')
+        return preview_entries(source, entries)
+
+    def delete_history(self, record_id: int, _user: Any = Depends(get_current_active_superuser)):
+        if not 1 <= record_id <= 2**63 - 1:
+            raise HTTPException(status_code=400, detail='无效的历史记录编号')
+        if self._store is None:
+            raise HTTPException(status_code=503, detail='历史数据库不可用')
+        try:
+            deleted = self._store.delete_history(record_id)
+        except HistoryBusy:
+            raise HTTPException(status_code=409, detail='记录正在处理，请稍后再试') from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail='无法删除记录，请检查历史数据库后再试') from None
+        return {'success': True, 'deleted': deleted}
 
     def categories(self, downloader: str, _user: Any = Depends(get_current_active_superuser)):
         try:

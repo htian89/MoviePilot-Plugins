@@ -30,7 +30,7 @@
     "name": "多RSS自定义订阅",
     "description": "本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。",
     "labels": "RSS,订阅,下载",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -38,6 +38,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.3.0": "支持在配置页直接预览 RSS 条目和过滤结果。删除下载历史时同步清除关联去重记录，下次订阅匹配后可重新下载。",
       "v1.2.0": "每条 RSS 可配置失败重试次数和间隔，记录 RSS 读取、种子提交及下载器本地任务错误。qB 默认标签为 MoviePilot,RSS，可删除或清空。",
       "v1.1.2": "支持选择 qBittorrent 已有分类。保存目录改为选填，留空时 qBittorrent 按分类和实例设置保存，Transmission 使用默认目录。",
       "v1.1.1": "同站种子下载支持 MoviePilot 已保存的站点登录信息，修正地址校验和历史库并发初始化。",

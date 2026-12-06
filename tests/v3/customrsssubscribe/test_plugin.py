@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime, timezone
 import importlib.util
 import json
 import sqlite3
@@ -58,6 +59,75 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(self.plugin.get_state())
         self.assertEqual(self.plugin.get_service(),[])
         self.assertFalse(self.plugin.run()['success'])
+
+    def test_preview_unsaved_source_uses_draft_rules_without_running_plugin(self):
+        route = next(r for r in self.plugin.get_api() if r['path'] == '/preview')
+        self.assertEqual((route['methods'], route['auth']), (['POST'], 'bear'))
+        seen = []
+        date = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        private = 'https://rss.example/feed?passkey=private'
+        def fetch(feed):
+            seen.append((feed['url'], feed['proxy']))
+            return [
+                {'title': 'A', 'description': '<b>Movie</b>', 'enclosure': private, 'size': 123, 'pubdate': date},
+                {'title': 'Movie CAM', 'link': private}, {'title': 'Movie 2', 'link': 'invalid'},
+                None, {'title': '   '},
+                *[{'title': 'Movie', 'link': private} for _ in range(55)],
+            ]
+        self.plugin._fetch = fetch
+        result = route['endpoint']({'url': ' ' + private, 'proxy': True,
+                                    'whitelist': 'movie', 'blacklist': ['cam']})
+        self.assertEqual(seen, [(private, True)])
+        self.assertEqual((result['total'], result['matched'], len(result['items'])), (58, 56, 50))
+        self.assertEqual(result['items'][0], {'title': 'A', 'size': 123, 'published_at': date.isoformat(),
+                         'matched': True, 'downloadable': True})
+        self.assertEqual([(i['matched'], i['downloadable']) for i in result['items'][1:3]],
+                         [(False, True), (False, False)])
+        self.assertNotIn('passkey', json.dumps(result))
+
+    def test_preview_empty_and_read_errors_do_not_create_history(self):
+        self.plugin.init_plugin()
+        payload = {'url': 'https://example.test/rss'}
+        for entries in ([], False, None, OSError('passkey=private')):
+            with self.subTest(entries=type(entries)):
+                with patch.object(self.plugin, '_fetch') as fetch:
+                    if isinstance(entries, OSError):
+                        fetch.side_effect = entries
+                    else:
+                        fetch.return_value = entries
+                    if entries == []:
+                        self.assertEqual(self.plugin.preview(payload), {'items': [], 'total': 0, 'matched': 0})
+                    else:
+                        with self.assertRaises(self.http_error) as error:
+                            self.plugin.preview(payload)
+                        self.assertEqual(error.exception.status_code, 502)
+                        self.assertNotIn('passkey', str(error.exception))
+        self.assertEqual(self.plugin.history()['total'], 0)
+        with patch.object(self.plugin, '_fetch') as fetch:
+            for invalid in ({}, {'url': 'file:///tmp/file'}, dict(payload, proxy='false'),
+                            dict(payload, whitelist=[123])):
+                with self.assertRaises(self.http_error) as error:
+                    self.plugin.preview(invalid)
+                self.assertEqual(error.exception.status_code, 400)
+            fetch.assert_not_called()
+
+    def test_delete_history_api_maps_outcomes(self):
+        route = next(r for r in self.plugin.get_api() if r['path'] == '/history/{record_id}')
+        self.assertEqual((route['methods'], route['auth']), (['DELETE'], 'bear'))
+        self.plugin.init_plugin()
+        with patch.object(self.plugin._store, 'delete_history') as delete:
+            delete.side_effect = [3, 0, self.plugin_module.HistoryBusy(), sqlite3.OperationalError('private')]
+            self.assertEqual(route['endpoint'](1), {'success': True, 'deleted': 3})
+            self.assertEqual(route['endpoint'](1), {'success': True, 'deleted': 0})
+            for code in (409, 503):
+                with self.assertRaises(self.http_error) as error:
+                    route['endpoint'](1)
+                self.assertEqual(error.exception.status_code, code)
+                self.assertNotIn('private', str(error.exception))
+            with self.assertRaises(self.http_error) as error:
+                route['endpoint'](0)
+            self.assertEqual(error.exception.status_code, 400)
+            self.assertEqual(delete.call_count, 4)
 
     def test_each_feed_has_its_own_interval_and_callback(self):
         self.plugin.init_plugin({'enabled':True,'feeds':json.dumps(self.feeds)})

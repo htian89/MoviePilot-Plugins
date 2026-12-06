@@ -4,7 +4,7 @@ Only confirmed downloader acceptance is a success. A committed reservation is
 created before contacting a downloader. Interrupted or ambiguous submissions are
 kept and skipped, since retrying an unknown result could start a second task.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
@@ -32,6 +32,10 @@ class SubmissionRejected(Exception):
 
 class DuplicateTorrent(Exception):
     """Another submission already owns this torrent's info hash."""
+
+
+class HistoryBusy(Exception):
+    """The downloader request for this history record is still running."""
 
 
 def _string(value, field, required=False):
@@ -221,6 +225,13 @@ class HistoryStore:
             if 'retired' not in {row['name'] for row in connection.execute('PRAGMA table_info(duplicate_urls)')}:
                 connection.execute('ALTER TABLE duplicate_urls ADD COLUMN retired INTEGER NOT NULL DEFAULT 0')
 
+            connection.execute("""CREATE TABLE IF NOT EXISTS rss_reads (
+                feed_id TEXT NOT NULL, source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                retry_count INTEGER NOT NULL, interval_minutes INTEGER NOT NULL,
+                history_id INTEGER, token TEXT, lease_until TEXT, PRIMARY KEY(feed_id,source)
+            )""")
+            connection.execute('CREATE TABLE IF NOT EXISTS completed_transfers (download_id INTEGER PRIMARY KEY)')
+
     @contextmanager
     def _connection(self):
         connection = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
@@ -281,7 +292,7 @@ class HistoryStore:
 
     def due_items(self, feed):
         with self._connection() as connection:
-            return [dict(row) for row in connection.execute("""SELECT title,description,url AS enclosure
+            return [dict(row) for row in connection.execute("""SELECT id AS history_id,title,description,url AS enclosure
                 FROM downloads WHERE feed_id=? AND kind='download' AND status='failed'
                 AND feed_url_hash=? AND retry_policy=? AND next_retry_at<=?
                 ORDER BY next_retry_at,id""", (feed['id'], _digest(feed['url']), _policy_key(feed), _now()))]
@@ -303,6 +314,8 @@ class HistoryStore:
             if managed and managed['policy'] != policy:
                 return None
             row = connection.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
+            if not rediscovered and (not row or row['id'] != item.get('history_id')):
+                return None
             if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
                 return None
             alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
@@ -436,6 +449,88 @@ class HistoryStore:
                                (status, now, message, due, identifier))
             connection.execute('INSERT INTO download_failures(download_id,attempt,at,message) VALUES (?,?,?,?)',
                                (identifier, row['attempts'], now, message))
+
+    def _activity_path(self, identifier):
+        return self.path.with_name(f'.{self.path.name}.{identifier}.lock')
+
+    @staticmethod
+    def _lock_activity(path):
+        # An exclusive transaction on a separate, empty SQLite file works across
+        # processes and releases on process exit without blocking other records.
+        guard = sqlite3.connect(path, timeout=0)
+        try:
+            guard.execute('BEGIN EXCLUSIVE')
+        except sqlite3.Error as error:
+            guard.close()
+            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                raise HistoryBusy() from None
+            raise
+        return guard
+
+    @contextmanager
+    def processing(self, identifier):
+        """Protect a live request; a deleted or superseded reservation must skip I/O."""
+        path = self._activity_path(identifier)
+        guard = None
+        try:
+            with self._connection() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute("SELECT 1 FROM downloads WHERE id=? AND status='submitting'",
+                                 (identifier,)).fetchone()
+                if row:
+                    guard = self._lock_activity(path)
+            yield guard is not None
+        finally:
+            if guard is not None:
+                # Serialize opening/unlinking the guard with deletion and the next
+                # retry. A crashed worker may leave an unlocked file behind.
+                try:
+                    with self._connection() as db, db:
+                        db.execute('BEGIN IMMEDIATE')
+                        guard.close()
+                        path.unlink(missing_ok=True)
+                except (sqlite3.Error, OSError):
+                    guard.close()
+
+    def delete_history(self, record_id: int) -> int:
+        """Forget a feed read or all plugin history and identities for one torrent."""
+        if type(record_id) is not int or not 1 <= record_id <= 2**63 - 1:
+            raise ValueError('历史记录 ID 必须是正整数')
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            record = db.execute('SELECT id,kind,url_hash,torrent_hash FROM downloads WHERE id=?',
+                                (record_id,)).fetchone()
+            if not record:
+                return 0
+            related = [record]
+            if record['kind'] == 'feed':
+                db.execute('UPDATE rss_reads SET history_id=NULL,token=NULL,lease_until=NULL WHERE history_id=?',
+                           (record_id,))
+            else:
+                digest = record['torrent_hash'].strip().lower()
+                if not digest:
+                    alias = db.execute('SELECT torrent_hash FROM duplicate_urls WHERE url_hash=?',
+                                       (record['url_hash'],)).fetchone()
+                    if alias:
+                        digest = alias['torrent_hash'].strip().lower()
+                if digest:
+                    related = db.execute("""SELECT id,url_hash FROM downloads WHERE kind IN ('download','transfer')
+                        AND (id=? OR lower(trim(torrent_hash))=? OR url_hash IN
+                            (SELECT url_hash FROM duplicate_urls WHERE lower(trim(torrent_hash))=?))""",
+                                         (record_id, digest, digest)).fetchall()
+                    db.execute('DELETE FROM duplicate_urls WHERE lower(trim(torrent_hash))=?', (digest,))
+                for row in related:
+                    path = self._activity_path(row['id'])
+                    if path.exists():
+                        # A live guard raises HistoryBusy and rolls back this entire deletion.
+                        with closing(self._lock_activity(path)):
+                            pass
+                        path.unlink()
+                db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
+            ids = [(r['id'],) for r in related]
+            db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
+            db.executemany('DELETE FROM download_failures WHERE download_id=?', ids)
+            return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
 
     def query(self, search='', status='', feed_id='', page=1, page_size=50):
         if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 200:
@@ -573,6 +668,16 @@ class RssEngine:
         if identifier is None:
             counters['duplicate'] += 1
             return
+        try:
+            with self.store.processing(identifier) as active:
+                if active:
+                    self._submit_reserved(feed, item, url, identifier, counters)
+                else:
+                    counters['duplicate'] += 1
+        except (sqlite3.Error, OSError, HistoryBusy):
+            counters['failed'] += 1
+
+    def _submit_reserved(self, feed, item, url, identifier, counters):
         try:
             result = self.submit(feed, item, url)
             if (not isinstance(result, (tuple, list)) or len(result) != 2

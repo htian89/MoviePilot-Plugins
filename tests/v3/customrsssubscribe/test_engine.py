@@ -5,6 +5,8 @@ import importlib.util
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -447,6 +449,109 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.refresh(feed(), fetch=lambda _: self.fail('old fetch'))['seen'], 0)
         self.assertEqual(runner.retry_due(feed())['seen'], 0)
         self.assertEqual(self.store.query()['total'], 1)
+
+    def test_forget_torrent_releases_signed_aliases_and_legacy_rows_only(self):
+        config = feed()
+        first, retired, alias, mirror, unrelated = [
+            'https://t.invalid/?key=' + key for key in ('one', 'old', 'alias', 'mirror', 'other')]
+        item = {'title': 'Same title'}
+        digest = 'ab' * 20
+        owner = self.store.prepare(config, item, retired)
+        self.store.claim_hash(retired, digest)
+        self.store.fail(owner, 'Unavailable')
+        self.store.prepare(config, item, first)
+        with self.assertRaises(self.engine.DuplicateTorrent):
+            self.store.claim_hash(first, digest)
+        # A retry that resolves to another owner keeps its failure log and an alias,
+        # but no hash on its downloads row. The user can also delete from this row.
+        child = self.store.prepare(config, item, alias)
+        self.store.fail(child, 'Unavailable')
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        self.assertEqual(self.store.prepare(config, item, alias), child)
+        with self.assertRaises(self.engine.DuplicateTorrent):
+            self.store.claim_hash(alias, digest)
+        legacy = self.store.prepare(config, item, mirror)
+        self.store.finish(legacy, 'Qb', '  ' + digest.upper() + '  ')
+        keep = self.store.prepare(config, item, unrelated)
+        self.store.fail(keep, 'Other failure')
+        self.assertEqual(self.store.delete_history(child), 3)
+        remaining, = self.store.query()['items']
+        self.assertEqual((remaining['id'], len(remaining['attempt_log'])), (keep, 1))
+        with self.store._connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM duplicate_urls').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM download_failures').fetchone()[0], 1)
+        submissions = []
+        def submit(config, item, url):
+            self.store.claim_hash(url, digest)
+            submissions.append(url)
+            return 'Qb', digest
+        items = [dict(item, link=url) for url in (retired, first, alias, mirror, retired)]
+        runner = self.engine.RssEngine(self.store, lambda _: items, submit)
+        result = runner.refresh(config)
+        self.assertEqual((result['downloaded'], result['duplicate'], submissions), (1, 4, [retired]))
+        for old_id in (child, owner, legacy):
+            self.assertEqual(self.store.delete_history(old_id), 0)
+        self.assertEqual(self.store.query()['total'], 2)
+
+    def test_delete_while_submitting_and_after_interrupted_submission(self):
+        item = {'title': 'Active', 'link': 'https://t.invalid/active'}
+        started, release = threading.Event(), threading.Event()
+        def submit(config, item, url):
+            self.store.claim_hash(url, 'ff' * 20)
+            started.set()
+            release.wait(5)
+            return 'Qb', 'ff' * 20
+        runner = self.engine.RssEngine(self.store, lambda _: [item], submit)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            job = pool.submit(runner.refresh, feed())
+            try:
+                self.assertTrue(started.wait(5))
+                active, = self.store.query()['items']
+                other = self.engine.HistoryStore(self.db)
+                with self.assertRaises(self.engine.HistoryBusy):
+                    other.delete_history(active['id'])
+                interrupted = other.prepare(feed(), item, 'https://t.invalid/interrupted')
+                self.assertEqual(other.delete_history(interrupted), 1)
+            finally:
+                release.set()
+            self.assertEqual(job.result(5)['downloaded'], 1)
+        self.assertEqual(self.store.delete_history(active['id']), 1)
+
+    def test_crashed_process_releases_live_guard_without_waiting(self):
+        url = 'https://t.invalid/interrupted'
+        identifier = self.store.prepare(feed(), {'title': 'Interrupted'}, url)
+        worker = """import sys
+from engine import HistoryStore
+with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
+    print(int(active), flush=True)
+    sys.stdin.readline()
+"""
+        with subprocess.Popen([sys.executable, '-c', worker, str(self.db), str(identifier)], cwd=ENGINE.parent,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertEqual(process.stdout.readline().strip(), '1')
+                with self.assertRaises(self.engine.HistoryBusy):
+                    self.store.delete_history(identifier)
+            finally:
+                process.kill()
+                process.communicate(timeout=5)
+        self.assertEqual(self.store.delete_history(identifier), 1)
+        self.assertIsNotNone(self.store.prepare(feed(), {'title': 'Fresh'}, url))
+
+    def test_stale_due_item_cannot_claim_a_new_record_at_the_same_url(self):
+        config, url = feed(), 'https://t.invalid/retry'
+        item = {'title': 'Item'}
+        original = self.store.prepare(config, item, url)
+        self.store.fail(original, 'Offline')
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        stale, = self.store.due_items(config)
+        self.assertEqual(self.store.delete_history(original), 1)
+        replacement = self.store.prepare(config, item, url)
+        self.store.fail(replacement, 'Offline again')
+        self.now.return_value = '2026-01-03T00:00:00+00:00'
+        self.assertIsNone(self.store.prepare(config, stale, url, rediscovered=False))
+        fresh, = self.store.due_items(config)
+        self.assertEqual(self.store.prepare(config, fresh, url, rediscovered=False), replacement)
 
     def test_upgraded_duplicate_failed_hashes_allow_single_owner_to_recover(self):
         urls = ['https://torrent.invalid/' + name for name in ('first', 'mirror')]

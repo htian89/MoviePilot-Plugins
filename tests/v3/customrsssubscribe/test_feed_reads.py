@@ -67,6 +67,32 @@ class FeedReadTests(unittest.TestCase):
         self.assertEqual(self.reads.read(changed, lambda _: []), [])
         self.assertEqual(self.store.query()['total'], 0)
 
+    def test_deleting_feed_history_cancels_only_its_inflight_retry(self):
+        seed = self.store.prepare(self.config, {'title': 'Seed'}, 'https://news.invalid/seed')
+        self.store.fail(seed, 'Seed failed')
+        self.assertIs(self.reads.read(self.config, lambda _: False), False)
+        history, = self.store.query(search='RSS 读取')['items']
+        self.clock.return_value = '2026-01-01T00:03:00+00:00'
+        def delete_during_retry(_):
+            self.assertEqual(self.store.delete_history(history['id']), 1)
+            return [{'title': 'Stale'}]
+        self.assertEqual(self.reads.read(self.config, delete_during_retry, retry_only=True), [])
+        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('unexpected retry'), retry_only=True), [])
+        self.assertEqual(self.reads.read(self.config, lambda _: ['new']), ['new'])
+        remaining, = self.store.query()['items']
+        self.assertEqual((remaining['id'], len(remaining['attempt_log'])), (seed, 1))
+        with self.store._connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM download_failures').fetchone()[0], 1)
+
+    def test_deleting_a_spent_cycle_keeps_new_normal_poll_in_flight(self):
+        self.reads.configure([dict(self.config, retry_count=0)])
+        self.assertIs(self.reads.read(self.config, lambda _: False), False)
+        history, = self.store.query()['items']
+        def delete_previous(_):
+            self.store.delete_history(history['id'])
+            return ['new']
+        self.assertEqual(self.reads.read(self.config, delete_previous), ['new'])
+
     def test_interrupted_read_recovers_after_restart_and_old_worker_cannot_overwrite_it(self):
         started = threading.Event()
         release = threading.Event()

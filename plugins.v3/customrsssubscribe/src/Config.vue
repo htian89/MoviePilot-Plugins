@@ -1,5 +1,5 @@
 <script setup>
-import { computed, getCurrentInstance, nextTick, ref, toRaw, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
 import { createFeed, feedErrors, feedHostname, feedTags, readConfig, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
@@ -57,10 +57,53 @@ function downloaderItems(feed) {
   }
   return items
 }
+const openFeed = computed(() => draft.value?.feeds.find(item => item.id === openId.value))
 const openQb = computed(() => {
-  const feed = draft.value?.feeds.find(item => item.id === openId.value)
+  const feed = openFeed.value
   return feed && downloaderType(feed) === 'qbittorrent' ? feed.downloader : ''
 })
+const previewInput = computed(() => {
+  const feed = openFeed.value
+  if (!feed) return null
+  return {
+    url: (feed.url || '').trim(), proxy: feed.proxy,
+    whitelist: feed.whitelist.map(word => word.trim()).filter(Boolean),
+    blacklist: feed.blacklist.map(word => word.trim()).filter(Boolean),
+  }
+})
+const preview = ref(null)
+let previewRequest = 0
+function resetPreview() {
+  ++previewRequest
+  preview.value = null
+}
+watch([previewInput, () => props.pluginId], resetPreview, { flush: 'sync' })
+onBeforeUnmount(resetPreview)
+
+async function readPreview() {
+  const input = previewInput.value
+  if (!feedHostname(input?.url)) {
+    preview.value = { error: '请输入完整的 HTTP 或 HTTPS 地址。' }
+    return
+  }
+  const request = ++previewRequest
+  preview.value = { loading: true }
+  try {
+    const response = await props.api.post(`plugin/${props.pluginId}/preview`, input, { feedback: 'silent' })
+    if (request !== previewRequest) return
+    const data = response?.data ?? response
+    if (response?.success === false || !Array.isArray(data?.items)
+      || !Number.isInteger(data.total) || !Number.isInteger(data.matched)) throw new Error()
+    preview.value = { items: data.items.slice(0, 50), total: data.total, matched: data.matched }
+  } catch {
+    if (request === previewRequest) preview.value = { error: 'RSS 读取失败，请检查订阅地址和代理设置后重试。' }
+  }
+}
+function previewSize(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  const index = Math.min(units.length - 1, Math.floor(Math.log2(bytes) / 10))
+  return `${Number((bytes / 1024 ** index).toFixed(2))} ${units[index]}`
+}
 const categories = ref([])
 const categoryStatus = ref('')
 watch([openQb, () => props.pluginId], async ([downloader, pluginId], _, onCleanup) => {
@@ -121,7 +164,11 @@ function save() {
 }
 function close() {
   if (dirty.value) confirmation.value = { action: 'discard', title: '放弃未保存的修改？', button: '放弃修改' }
-  else emit('close')
+  else closeForm()
+}
+function closeForm() {
+  resetPreview()
+  emit('close')
 }
 function requestDelete(feed) {
   confirmation.value = { action: 'delete', feed, title: `删除「${feed.name || '未命名订阅'}」？`,
@@ -134,7 +181,7 @@ function requestRebuild() {
 function confirmAction() {
   const choice = confirmation.value
   confirmation.value = null
-  if (choice.action === 'discard') emit('close')
+  if (choice.action === 'discard') closeForm()
   if (choice.action === 'delete') {
     const index = draft.value.feeds.findIndex(feed => feed.id === choice.feed.id)
     if (index >= 0) draft.value.feeds.splice(index, 1)
@@ -210,7 +257,32 @@ function backupOriginal() {
               <div class="fields">
                 <VTextField v-model="feed.name" v-bind="field" label="订阅名称" placeholder="例如：纪录片" data-field="name" :error-messages="errors.get(feed.id)?.name" />
                 <VTextField v-model="feed.interval_minutes" v-bind="field" label="刷新周期" type="number" min="1" max="525600" step="1" suffix="分钟" data-field="interval_minutes" :error-messages="errors.get(feed.id)?.interval_minutes" />
-                <VTextField v-model="feed.url" v-bind="field" class="full" label="RSS 地址" placeholder="https://…" type="url" autocomplete="off" :spellcheck="false" data-field="url" :error-messages="errors.get(feed.id)?.url" />
+                <div class="full feed-url">
+                  <VTextField v-model="feed.url" v-bind="field" label="RSS 地址" placeholder="https://…" type="url" autocomplete="off" :spellcheck="false" data-field="url" :error-messages="errors.get(feed.id)?.url" />
+                  <VBtn variant="tonal" color="primary" :loading="preview?.loading" :disabled="!previewInput?.url || preview?.loading"
+                    @click="readPreview">{{ preview?.error ? '重试预览' : '读取预览' }}</VBtn>
+                </div>
+              </div>
+              <div v-if="preview" class="feed-preview">
+                <p v-if="preview.loading" role="status">正在读取 RSS…</p>
+                <p v-else-if="preview.error" role="alert">{{ preview.error }}</p>
+                <template v-else>
+                  <p role="status">
+                    <template v-if="preview.total">共 {{ preview.total }} 条，命中 {{ preview.matched }} 条<span v-if="preview.total > preview.items.length"> · 显示前 {{ preview.items.length }} 条</span></template>
+                    <template v-else>RSS 暂无条目。</template>
+                  </p>
+                  <ul v-if="preview.items.length" class="preview-list" aria-label="RSS 预览条目" tabindex="0">
+                    <li v-for="(item, position) in preview.items" :key="position">
+                      <strong>{{ item.title || '无标题' }}</strong>
+                      <div class="preview-meta">
+                        <span :class="{ matched: item.matched }">{{ item.matched ? '命中' : '已过滤' }}</span>
+                        <span v-if="!item.downloadable">无下载链接</span>
+                        <span v-if="item.size > 0">{{ previewSize(item.size) }}</span>
+                        <time v-if="item.published_at" :datetime="item.published_at">{{ new Date(item.published_at).toLocaleString() }}</time>
+                      </div>
+                    </li>
+                  </ul>
+                </template>
               </div>
               <div class="feed-switches">
                 <VSwitch v-model="feed.enabled" label="启用此订阅" color="primary" density="compact" :mobile-layout="false" hide-details inset />
@@ -329,6 +401,14 @@ function backupOriginal() {
 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; }
 .fields > * { min-width: 0; }
 .fields .full { grid-column: 1 / -1; }
+.feed-url { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .55rem; }
+.feed-url .v-btn { margin-top: .35rem; }
+.feed-preview { border: 1px solid var(--line); border-radius: .55rem; margin-top: .65rem; padding: .7rem .85rem; font-size: .85rem; }
+.feed-preview [role="alert"] { color: rgb(var(--v-theme-error)); }
+.preview-list { list-style: none; margin: .5rem 0 0; padding: 0; overflow: auto; max-height: 17rem; }
+.preview-list li { padding: .45rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.preview-meta { display: flex; flex-wrap: wrap; gap: .1rem .7rem; color: var(--muted); font-size: .78rem; }
+.preview-meta .matched { color: rgb(var(--v-theme-success)); }
 .feed-switches { flex-wrap: wrap; gap: .2rem 1.25rem; margin-top: .45rem; }
 .feed-switches > * { flex: none; }
 .download-warning { gap: .45rem; align-items: flex-start; font-size: .83rem; color: var(--muted); margin: -.15rem 0 .9rem; }

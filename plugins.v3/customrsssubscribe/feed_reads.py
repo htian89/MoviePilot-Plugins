@@ -8,12 +8,6 @@ from .engine import _digest, _now, _retry_time
 class FeedReads:
     def __init__(self, store):
         self.store = store
-        with self.store._connection() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS rss_reads (
-                feed_id TEXT NOT NULL, source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-                retry_count INTEGER NOT NULL, interval_minutes INTEGER NOT NULL,
-                history_id INTEGER, token TEXT, lease_until TEXT, PRIMARY KEY(feed_id,source)
-            )""")
 
     def configure(self, feeds):
         """Reconcile schedules and invalidate requests for removed or replaced feeds."""
@@ -61,9 +55,10 @@ class FeedReads:
             # a lost read after the lease expires; only the current token wins.
             token = uuid4().hex
             until = (datetime.fromisoformat(now) + timedelta(minutes=15)).isoformat()
-            db.execute('UPDATE rss_reads SET token=?,lease_until=? WHERE feed_id=? AND source=?',
-                       (token, until, *key))
-            return token, row['history_id'] if due else None
+            history_id = row['history_id'] if due else None
+            db.execute('UPDATE rss_reads SET token=?,lease_until=?,history_id=? WHERE feed_id=? AND source=?',
+                       (token, until, history_id, *key))
+            return token, history_id
 
     def read(self, feed, fetch, *, retry_only=False):
         """Return items, [] for skipped work, or False for a recorded read failure."""

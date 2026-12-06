@@ -68,6 +68,50 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertIsNone(self.store.prepare(self.feed, {'title':'again'}, 'https://example.test/t.torrent'))
         self.assertEqual(self.store.query()['total'], 2)
 
+    def test_delete_from_transfer_history_removes_closed_open_and_completed_state(self):
+        self.scan()
+        self.state = 'active'
+        self.scan()
+        closed = self.issue()
+        self.state = 'error'
+        self.scan()
+        self.state = 'done'
+        self.scan()
+        self.assertEqual(self.store.delete_history(closed['id']), 3)
+        with self.store._connection() as db:
+            for table in ('downloads', 'completed_transfers', 'download_failures'):
+                self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
+        self.assertEqual(self.repairs, [])
+
+    def test_stale_inspection_cannot_recreate_deleted_or_readded_task_history(self):
+        task, = self.store.query()['items']
+        def stale_result(name, hashes):
+            self.store.delete_history(task['id'])
+            new = self.store.prepare(self.feed, {'title': 'Again'}, task['url'])
+            self.store.finish(new, name, H)
+            return {H: ('error', 'Old snapshot')}
+        self.client.inspect = stale_result
+        self.scan()
+        new, = self.store.query()['items']
+        self.assertEqual(new['title'], 'Again')
+        self.assertFalse(self.repairs)
+
+    def test_delete_is_busy_only_during_recovery_rpc(self):
+        from _rss_monitor_test.engine import HistoryBusy
+        self.scan()
+        issue = self.issue()
+        self.due()
+        busy = []
+        def recover(*args, **kwargs):
+            try:
+                self.store.delete_history(issue['id'])
+            except HistoryBusy:
+                busy.append(True)
+        self.client.recover = recover
+        self.scan()
+        self.assertEqual(busy, [True])
+        self.assertEqual(self.store.delete_history(issue['id']), 2)
+
     def test_exhausted_error_is_not_reopened_or_reissued(self):
         self.scan()
         self.due()

@@ -10,8 +10,6 @@ class TransferMonitor:
     def __init__(self, store, client):
         self.store = store
         self.client = client
-        with store._connection() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS completed_transfers (download_id INTEGER PRIMARY KEY)')
 
     def configure(self, feeds):
         by_id = {feed['id']: feed for feed in feeds}
@@ -66,19 +64,29 @@ class TransferMonitor:
                     key = 'transfer:' + _digest(name + '\0' + digest)
                     if state == 'checking' or (state in ('active', 'paused') and key not in open_hashes):
                         continue
-                    if self._observe(feed, tasks[digest], digest, key, state, detail) and current():
+                    reserved = self._observe(feed, tasks[digest], digest, key, state, detail)
+                    if reserved and current():
                         try:
-                            self.client.recover(name, digest, current=current)
+                            with self.store.processing(reserved) as active:
+                                if active and current():
+                                    self.client.recover(name, digest, current=current)
                         except Exception:
                             # The request may already have reached the daemon. The
                             # reservation consumes one retry; confirm by observing again.
                             pass
 
     def _observe(self, feed, task, digest, key, state, detail):
-        """Return True only to the worker that reserved this recovery attempt."""
+        """Return the history ID only to the worker that reserved this recovery attempt."""
         now = _now()
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
+            # The RPC may return after deletion and even after a new submission of
+            # the same hash. Only the original accepted row can own this observation.
+            live = db.execute("""SELECT 1 FROM downloads d LEFT JOIN completed_transfers c ON c.download_id=d.id
+                WHERE d.id=? AND d.kind='download' AND d.status='success' AND c.download_id IS NULL""",
+                              (task['id'],)).fetchone()
+            if not live:
+                return False
             row = db.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
             if state in ('done', 'missing'):
                 db.execute('INSERT OR IGNORE INTO completed_transfers(download_id) VALUES (?)', (task['id'],))
@@ -123,7 +131,7 @@ class TransferMonitor:
             db.execute("""UPDATE downloads SET status='submitting',attempts=attempts+1,message=?,
                        next_retry_at=NULL,updated_at=? WHERE id=?""",
                        ('正在恢复原下载任务，等待下载器确认', now, row['id']))
-            return True
+            return row['id']
 
     @staticmethod
     def _log_failure(db, identifier, attempt, timestamp, detail):
