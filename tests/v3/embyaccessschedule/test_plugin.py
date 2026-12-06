@@ -6,7 +6,7 @@ import pytest
 from app.plugins import embyaccessschedule as plugin_module
 from app.plugins.embyaccessschedule import EmbyAccessSchedule
 
-ACCOUNT = {"server": "NAS", "server_id": "nas1", "user_id": "user1", "name": "家庭"}
+ACCOUNT = {"server": "NAS", "server_id": "nas1", "user_id": "user1", "name": "测试用户"}
 DENY = {**ACCOUNT, "week": [[] for _ in range(7)]}
 
 
@@ -15,7 +15,7 @@ def host(monkeypatch):
     storage = {}
     policy = {"IsDisabled": False, "IsAdministrator": False, "BlockedTags": ["private"]}
     def user():
-        return {"Id": "user1", "ServerId": "nas1", "Name": "家庭", "Policy": deepcopy(policy)}
+        return {"Id": "user1", "ServerId": "nas1", "Name": "测试用户", "Policy": deepcopy(policy)}
 
     def response(payload=None):
         obj = Mock(status_code=200)
@@ -67,7 +67,7 @@ def test_weekly_rule_at_host_entrypoints(host):
     assert policy == {"IsDisabled": True, "IsAdministrator": False, "BlockedTags": ["private"]}
     assert p.get_form()[1]["accounts"] == [ACCOUNT]
     assert p.get_form()[1]["rules"] == [DENY]
-    assert p.status()["rows"][0]["name"] == "家庭"
+    assert p.status()["rows"][0]["name"] == "测试用户"
     assert p.get_render_mode() == ("vue", "dist/assets")
     job, = p.get_service()
     job["func"](**job["func_kwargs"])

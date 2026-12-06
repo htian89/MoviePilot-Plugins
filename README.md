@@ -1,4 +1,4 @@
-# htian89 的 MoviePilot 插件
+# MoviePilot 插件
 
 **Emby 播放时段控制**可为每个 Emby 用户按分钟设置每周播放时间。支持在半小时网格上拖选，点击双色格可微调起止时间。MoviePilot 按北京时间启用和禁用受管账号。[使用说明](plugins.v3/embyaccessschedule/README.md)
 
@@ -8,11 +8,7 @@
 
 ## 在 MoviePilot V3 中安装
 
-1. 打开「插件 → 插件市场设置」，将下面的地址追加到现有市场源。
-
-   ```text
-   https://github.com/htian89/MoviePilot-Plugins/
-   ```
+1. 在 GitHub 仓库首页复制地址栏中的仓库网址，再到 MoviePilot 的「插件 → 插件市场设置」中将网址追加到现有市场源。
 
 2. 保存并刷新市场，搜索所需插件的名称，点击安装。
 3. 使用「多源 RSS 自动下载」时，填写 RSS 配置并启用自动下载。使用 Emby 影视防重播时，依次选择 Emby 服务器和账号，设置完成条件、次数和延迟，并按说明配置各账号的屏蔽标签和 Emby Webhook。

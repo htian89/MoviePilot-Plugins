@@ -11,7 +11,7 @@ import pytest
 MODULE = Path(__file__).resolve().parents[3] / "plugins.v3/embyaccessschedule/backend.py"
 RED = "0" * 48
 GREEN = "1" * 48
-SUNDAY = [RED] * 6 + ["0" * 20 + "1" * 20 + "0" * 8]
+THURSDAY = [RED] * 3 + ["0" * 27 + "11" + "0" * 19] + [RED] * 3
 
 
 @pytest.fixture(scope="module")
@@ -24,7 +24,7 @@ def backend():
 
 def rule(week=None, **identity):
     return {
-        "server": "家庭", "server_id": "nas-1", "user_id": "u1", "name": "小明",
+        "server": "示例服务器 A", "server_id": "nas-1", "user_id": "u1", "name": "测试用户",
         "week": [[] for _ in range(7)] if week is None else week,
         **identity,
     }
@@ -33,7 +33,7 @@ def rule(week=None, **identity):
 class Client:
     def __init__(self, server_id="nas-1"):
         self.user = {
-            "Id": "u1", "Name": "小明", "ServerId": server_id,
+            "Id": "u1", "Name": "测试用户", "ServerId": server_id,
             "Policy": {
                 "IsDisabled": False, "IsAdministrator": False,
                 "AccessSchedules": [{"DayOfWeek": "Sunday", "StartHour": 8}],
@@ -63,14 +63,14 @@ class Deployment:
     def __init__(self, backend):
         self.backend = backend
         self.client = Client()
-        self.clients = {"家庭": self.client}
+        self.clients = {"示例服务器 A": self.client}
         self.disk = {}
         self.owned = {}
 
     def persist(self, value):
         self.disk = json.loads(json.dumps(value))
 
-    def sync(self, rules, when="2026-12-06T12:00:00Z", persist=None):
+    def sync(self, rules, when="2024-02-01T06:30:00Z", persist=None):
         return self.backend.sync(
             rules, self.owned, self.clients.__getitem__, persist or self.persist,
             datetime.fromisoformat(when.replace("Z", "+00:00")),
@@ -129,21 +129,21 @@ def test_invalid_minute_range_rejects_the_whole_week(backend, interval):
 
 
 def test_beijing_boundary_preserves_policy_and_recovers_after_restart(dep):
-    schedule = [rule(SUNDAY)]
+    schedule = [rule(THURSDAY)]
     initial = deepcopy(dep.client.user["Policy"])
-    row, = dep.sync(schedule, "2026-12-06T11:59:59Z")
-    assert row["server"] == "家庭" and row["name"] == "小明"
-    assert "允许" in row["state"] and "20:00" in row["next_change"]
+    row, = dep.sync(schedule, "2024-02-01T06:29:59Z")
+    assert row["server"] == "示例服务器 A" and row["name"] == "测试用户"
+    assert "允许" in row["state"] and "14:30" in row["next_change"]
     assert not dep.client.writes
     row, = dep.sync(schedule)
-    assert "禁用" in row["state"] and "12-13 10:00" in row["next_change"]
+    assert "禁用" in row["state"] and "02-08 13:30" in row["next_change"]
     assert dep.client.user["Policy"] == dict(initial, IsDisabled=True)
-    dep.sync(schedule, "2026-12-07T08:18:00+08:00")
+    dep.sync(schedule, "2024-02-02T08:18:00+08:00")
     assert dep.client.writes == [True]
     dep.restart()
     dep.client.user["Policy"]["EnableAudioPlaybackTranscoding"] = True
     dep.client.user["Name"] = "新名称"
-    row, = dep.sync(schedule, "2026-12-13T04:28:00Z")
+    row, = dep.sync(schedule, "2024-02-08T06:09:00Z")
     assert row["name"] == "新名称" and "允许" in row["state"]
     assert dep.client.user["Policy"] == dict(initial, EnableAudioPlaybackTranscoding=True)
     assert dep.client.writes == [True, False]
@@ -204,7 +204,7 @@ def test_known_owned_removed_while_offline_restores_after_restart(dep):
 
 def test_connection_rename_survives_removal(dep):
     dep.sync([rule()])
-    dep.clients["新连接"] = dep.clients.pop("家庭")
+    dep.clients["新连接"] = dep.clients.pop("示例服务器 A")
     dep.sync([rule(server="新连接")])
     dep.restart()
     dep.sync([])
@@ -212,11 +212,11 @@ def test_connection_rename_survives_removal(dep):
 
 
 def test_same_named_users_on_different_servers_are_independent(dep):
-    other = dep.clients["公寓"] = Client("nas-2")
-    first, second = dep.sync([rule(), rule([GREEN] * 7, server="公寓", server_id="nas-2")])
-    assert first["server"] == "家庭" and second["server"] == "公寓"
+    other = dep.clients["示例服务器 B"] = Client("nas-2")
+    first, second = dep.sync([rule(), rule([GREEN] * 7, server="示例服务器 B", server_id="nas-2")])
+    assert first["server"] == "示例服务器 A" and second["server"] == "示例服务器 B"
     assert dep.client.user["Policy"]["IsDisabled"] and not other.user["Policy"]["IsDisabled"]
-    dep.sync([rule(server="公寓", server_id="nas-2")])
+    dep.sync([rule(server="示例服务器 B", server_id="nas-2")])
     assert not dep.client.user["Policy"]["IsDisabled"] and other.user["Policy"]["IsDisabled"]
 
 

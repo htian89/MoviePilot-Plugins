@@ -2,36 +2,36 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as schedule from '../../../plugins.v3/embyaccessschedule/src/schedule.mjs'
 
-const home = { server: '家用', server_id: 's1', user_id: 'u1', name: '孩子' }
-const remote = { ...home, server: '另一台', server_id: 's2' }
+const sampleAccount = { server: '示例服务器 A', server_id: 's1', user_id: 'u1', name: '测试用户' }
+const remote = { ...sampleAccount, server: '示例服务器 B', server_id: 's2' }
 const open = '1'.repeat(48)
 const closed = '0'.repeat(48)
 const openWeek = Array.from({ length: 7 }, () => [[0, 1440]])
 const emptyWeek = () => Array.from({ length: 7 }, () => [])
 
 test('new accounts start fully allowed with independent intervals for each account and day', () => {
-  const a = schedule.newRule(home)
+  const a = schedule.newRule(sampleAccount)
   const b = schedule.newRule(remote)
-  assert.deepEqual(a, { ...home, week: openWeek })
+  assert.deepEqual(a, { ...sampleAccount, week: openWeek })
   a.week[0][0][1] = 600
   assert.deepEqual(a.week[1], [[0, 1440]])
   assert.deepEqual(b.week, openWeek)
 })
 
 test('server and user IDs distinguish accounts even with identical names', () => {
-  assert.notEqual(schedule.accountKey(home), schedule.accountKey(remote))
-  assert.notEqual(schedule.accountKey(home), schedule.accountKey({ ...home, user_id: 'u2' }))
-  assert.equal(schedule.accountKey(home), schedule.accountKey({ ...home, name: '新名字' }))
+  assert.notEqual(schedule.accountKey(sampleAccount), schedule.accountKey(remote))
+  assert.notEqual(schedule.accountKey(sampleAccount), schedule.accountKey({ ...sampleAccount, user_id: 'u2' }))
+  assert.equal(schedule.accountKey(sampleAccount), schedule.accountKey({ ...sampleAccount, name: '新名字' }))
 })
 
 test('a fast reverse diagonal drag paints the whole rectangle with the inverse starting color', () => {
   const week = [...openWeek]
   week[5] = [[0, 1115], [1132, 1440]]
-  const start = { day: 6, slot: 39 }
-  const end = { day: 4, slot: 20 }
-  assert.deepEqual(schedule.rectangleRange(start, end), { days: [4, 5, 6], start: 600, end: 1200 })
+  const start = { day: 6, slot: 40 }
+  const end = { day: 4, slot: 35 }
+  assert.deepEqual(schedule.rectangleRange(start, end), { days: [4, 5, 6], start: 1050, end: 1230 })
   const result = schedule.paintRectangle(week, start, end)
-  const painted = [[0, 600], [1200, 1440]]
+  const painted = [[0, 1050], [1230, 1440]]
   assert.deepEqual(result.slice(4), [painted, painted, painted])
   assert.deepEqual(result.slice(0, 4), openWeek.slice(0, 4))
   assert.deepEqual(week[5], [[0, 1115], [1132, 1440]])
@@ -97,16 +97,16 @@ test('mixed grid cells show each allowed and blocked piece at the exact minute b
 })
 
 test('range feedback uses calendar order and spells out disjoint weekdays and minutes', () => {
-  assert.equal(schedule.describeRange([6], 601, 1219), '周日 10:01–20:19')
+  assert.equal(schedule.describeRange([3], 493, 536), '周四 08:13–08:56')
   assert.equal(schedule.describeRange([6, 5, 4], 1439, 1440), '周五至周日 23:59–24:00')
   assert.equal(schedule.describeRange([6, 1], 0, 1), '周二、周日 00:00–00:01')
 })
 
 test('legacy half-hours round-trip as exact minute intervals in editable fields', () => {
   const legacy = [open, closed, '1101' + '0'.repeat(43) + '1', closed, closed, closed, closed]
-  const config = { enabled: true, accounts: [home], form_error: '', rules: [{ ...home, week: legacy }] }
+  const config = { enabled: true, accounts: [sampleAccount], form_error: '', rules: [{ ...sampleAccount, week: legacy }] }
   const draft = schedule.configPayload(config)
-  assert.deepEqual(draft, { enabled: true, rules: [{ ...home, week: [
+  assert.deepEqual(draft, { enabled: true, rules: [{ ...sampleAccount, week: [
     [[0, 1440]], [], [[0, 60], [90, 120], [1410, 1440]], [], [], [], [],
   ] }] })
   assert.deepEqual(schedule.configPayload(draft), draft)
@@ -115,7 +115,7 @@ test('legacy half-hours round-trip as exact minute intervals in editable fields'
 
 test('a minute draft merges out-of-order, adjacent and overlapping intervals without changing the source', () => {
   const day = [[710, 799], [602, 617], [701, 710], [702, 706], [604, 623]]
-  const config = { enabled: true, rules: [{ ...home, week: [day, ...emptyWeek().slice(1)] }] }
+  const config = { enabled: true, rules: [{ ...sampleAccount, week: [day, ...emptyWeek().slice(1)] }] }
   const draft = schedule.configPayload(config)
   assert.deepEqual(draft.rules[0].week[0], [[602, 623], [701, 799]])
   draft.rules[0].week[0][0][0] = 600
@@ -124,11 +124,11 @@ test('a minute draft merges out-of-order, adjacent and overlapping intervals wit
 
 test('malformed config and duplicate targets cannot be saved as new or partially valid schedules', () => {
   for (const config of [{}, { enabled: 'false', rules: [] }, { enabled: false, rules: [{}] },
-    { enabled: false, rules: [{ ...home, week: openWeek.slice(1) }] },
-    { enabled: true, rules: [{ ...home, week: ['x'.repeat(48), ...Array(6).fill(open)] }] },
-    { enabled: true, rules: [{ ...home, week: [open, ...openWeek.slice(1)] }] },
-    { enabled: true, rules: [{ ...home, week: [[], ...Array(6).fill(closed)] }] },
-    { enabled: true, rules: [{ ...home, week: openWeek }, { ...home, week: openWeek }] }]) {
+    { enabled: false, rules: [{ ...sampleAccount, week: openWeek.slice(1) }] },
+    { enabled: true, rules: [{ ...sampleAccount, week: ['x'.repeat(48), ...Array(6).fill(open)] }] },
+    { enabled: true, rules: [{ ...sampleAccount, week: [open, ...openWeek.slice(1)] }] },
+    { enabled: true, rules: [{ ...sampleAccount, week: [[], ...Array(6).fill(closed)] }] },
+    { enabled: true, rules: [{ ...sampleAccount, week: openWeek }, { ...sampleAccount, week: openWeek }] }]) {
     assert.throws(() => schedule.configPayload(config), /配置|时段|重复|账号/)
   }
 })
@@ -137,7 +137,7 @@ test('malformed minute intervals are rejected without rounding or dropping inval
   for (const interval of [[-1, 5], [0, 1441], [30, 30], [31, 30], [1.5, 8], [0, 9.2], ['2', 5],
     [true, 5], [null, 10], [0, 3, 10], [4], {}, '08:00', null]) {
     const week = [[[0, 5], interval], ...emptyWeek().slice(1)]
-    assert.throws(() => schedule.configPayload({ enabled: true, rules: [{ ...home, week }] }), /时段/)
+    assert.throws(() => schedule.configPayload({ enabled: true, rules: [{ ...sampleAccount, week }] }), /时段/)
   }
 })
 
@@ -149,7 +149,7 @@ test('invalid edits are rejected before changing an existing schedule', () => {
 })
 
 test('status loads show the server error beside rows produced by the last valid schedule', () => {
-  const rows = [{ server: '家用', name: '孩子', state: '允许播放', next_change: '周日 20:00' }]
+  const rows = [{ server: '示例服务器 A', name: '测试用户', state: '允许播放', next_change: '周四 14:30' }]
   const error = '时段无效，已沿用上次配置。'
   assert.deepEqual(schedule.statusResult({ data: { rows, error } }), { rows, error })
   assert.deepEqual(schedule.statusResult({ rows }), { rows, error: '' })
@@ -158,8 +158,8 @@ test('status loads show the server error beside rows produced by the last valid 
 })
 
 test('two MoviePilot connections to the same account can be selected by connection name until either is managed', () => {
-  const alias = { ...home, server: '备用连接' }
-  const choices = schedule.accountOptions([home, alias, remote], [])
-  assert.deepEqual(choices.map(choice => choice.value.server), ['家用', '备用连接', '另一台'])
-  assert.deepEqual(schedule.accountOptions([home, alias, remote], [{ ...alias, week: openWeek }]).map(choice => choice.value.server), ['另一台'])
+  const alias = { ...sampleAccount, server: '备用连接' }
+  const choices = schedule.accountOptions([sampleAccount, alias, remote], [])
+  assert.deepEqual(choices.map(choice => choice.value.server), ['示例服务器 A', '备用连接', '示例服务器 B'])
+  assert.deepEqual(schedule.accountOptions([sampleAccount, alias, remote], [{ ...alias, week: openWeek }]).map(choice => choice.value.server), ['示例服务器 B'])
 })
