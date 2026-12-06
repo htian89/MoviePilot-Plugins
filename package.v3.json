@@ -23,5 +23,21 @@
       "v1.0.1": "插件更名为 Emby 影视防重播。",
       "v1.0.0": "通过播放停止通知核对用户已看状态，按单集追加用户专属标签。"
     }
+  },
+  "CustomRssSubscribe": {
+    "name": "多RSS自定义订阅",
+    "description": "本插件仅供个人使用，不建议安装。多RSS独立刷新、关键词过滤和自动下载，数据库持久化去重与历史查询。",
+    "labels": "RSS,订阅,下载",
+    "version": "1.0.1",
+    "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
+    "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
+    "author": "htian89",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.1": "通过 MoviePilot V3 插件市场安装和更新，沿用本地版的订阅配置和下载历史。",
+      "v1.0.0": "本地版，支持多 RSS 独立刷新、关键词过滤、下载去重和历史查询。"
+    }
   }
 }
