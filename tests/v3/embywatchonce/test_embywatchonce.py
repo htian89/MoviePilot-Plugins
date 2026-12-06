@@ -496,3 +496,133 @@ def test_removing_user_preserves_other_users_deadline(delayed):
     fire(timers[-1])
     http.post_res.assert_called_once()
     assert http.post_res.call_args.kwargs["json"]["Tags"] == [{"Name": "MP-WatchOnce-def"}]
+
+
+def history_rows(plugin):
+    def nodes(items):
+        for node in items:
+            yield node
+            yield from nodes(node.get("content", []))
+
+    tables = [n for n in nodes(plugin.get_page()) if n["component"] == "tbody"]
+    return [[cell["text"] for cell in row["content"]] for table in tables for row in table["content"]]
+
+
+def test_history_lists_confirmed_tag_once_and_survives_reload(setup_plugin):
+    p, http, _ = setup_plugin
+    p.save_data("history", [])
+    notice = event()
+    notice.event_data.json_object["User"]["Name"] = "小明"
+    detail = {**EPISODE, "SeriesName": "海岸", "ParentIndexNumber": 1, "IndexNumber": 4, "Name": "归来"}
+    http.get_res.side_effect = [response(detail), response({**detail, "Tags": ["MP-WatchOnce-abc"]})]
+    p.on_playback_stop(notice)
+    p.on_playback_stop(notice)
+    restarted = EmbyWatchOnce()
+    row, = history_rows(restarted)
+    for expected in ["海岸 S01E04 归来", "小明", "客厅", "立即标记", "MP-WatchOnce-abc"]:
+        assert expected in row
+    http.post_res.assert_called_once()
+
+
+def test_delayed_history_uses_completion_time_and_preserves_webhook_names(delayed):
+    p, http, config, clock, timers = delayed
+    p.save_data("history", [])
+    notice = event(kind="Movie")
+    notice.event_data.json_object["User"]["Name"] = "小华"
+    notice.event_data.json_object["Item"]["Name"] = "星海"
+    http.get_res.return_value = response({**EPISODE, "Id": "51", "Type": "Movie"})
+    p.on_playback_stop(notice)
+    assert not history_rows(p)
+    p.stop_service()
+    restarted = EmbyWatchOnce()
+    restarted.init_plugin(config)
+    clock.return_value += 120
+    fire(timers[-1])
+    row, = history_rows(restarted)
+    assert all(value in row for value in ["小华", "星海", "延迟标记"])
+    assert restarted.get_data("history")[0]["time"] == clock.return_value
+    restarted.stop_service()
+
+
+def test_skips_and_failed_writes_do_not_create_history(setup_plugin):
+    p, http, _ = setup_plugin
+    p.save_data("history", [])
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": False}})
+    p.on_playback_stop(event())
+    http.get_res.return_value = response(EPISODE)
+    http.post_res.return_value = response(status=403)
+    p.on_playback_stop(event())
+    assert not history_rows(p)
+    assert "暂无打标记录" in str(p.get_page())
+
+
+def test_history_newest_first_and_bounded(setup_plugin, monkeypatch):
+    p, http, _ = setup_plugin
+    p.save_data("history", [])
+    monkeypatch.setattr(p, "HISTORY_LIMIT", 2)
+    for name in ("第一部", "第二部", "第三部"):
+        http.get_res.return_value = response({**EPISODE, "Type": "Movie", "Id": "51", "Name": name})
+        p.on_playback_stop(event(kind="Movie"))
+    latest, previous = history_rows(p)
+    assert "第三部" in latest and "第二部" in previous
+    assert len(p.get_data("history")) == 2
+
+
+def test_pending_from_previous_version_uses_detail_title_and_user_id(delayed):
+    p, http, config, clock, timers = delayed
+    p.save_data("history", [])
+    p.save_data("pending", [{
+        "server": "客厅", "user": "abc", "item_id": "27", "item_type": "Episode",
+        "server_id": "nas1", "due": clock.return_value,
+    }])
+    p.init_plugin(config)
+    http.get_res.return_value = response({**EPISODE, "Name": "重逢"})
+    fire(timers[-1])
+    row, = history_rows(p)
+    assert "重逢" in row and "abc" in row and "MP-WatchOnce-abc" in row
+
+
+def test_upgrade_imports_only_confirmed_log_entries_once(setup_plugin, monkeypatch, tmp_path):
+    p, http, _ = setup_plugin
+    p.del_data("history")
+    monkeypatch.setattr(plugin_module, "settings", SimpleNamespace(LOG_PATH=tmp_path, TZ="Asia/Shanghai"))
+    logs = tmp_path / "plugins"
+    logs.mkdir()
+    prefix = "【INFO】2026-12-06 09:00:00,123 [-] - embywatchonce - "
+    filename = logs / "embywatchonce.log"
+    filename.with_suffix(".log.1").write_text(prefix + "影视防重播已添加 MP-WatchOnce-abc（客厅，Episode 27）\n")
+    filename.write_text(
+        prefix + "影视防重播处理失败（客厅，条目 51）\n"
+        + prefix.replace("09:00", "09:01") + "影视防重播已添加 MP-WatchOnce-def（客厅，Movie 51）\n"
+    )
+    def get(url, **kwargs):
+        if url.endswith("/Users"):
+            return response([{"Id": "abc", "Name": "小明"}, {"Id": "def", "Name": "小华"}])
+        assert "/Items?Ids=" in url
+        return response({"Items": [{**EPISODE, "Name": "归来"}, {"Id": "51", "Type": "Movie", "Name": "星海"}]})
+
+    http.get_res.side_effect = get
+    p.init_plugin({})
+    newest, oldest = history_rows(p)
+    assert all(v in newest for v in ("小华", "星海", "旧版日志", "MP-WatchOnce-def"))
+    assert all(v in oldest for v in ("小明", "归来", "旧版日志", "MP-WatchOnce-abc"))
+    reloaded = EmbyWatchOnce()
+    reloaded.init_plugin({})
+    assert history_rows(reloaded) == [newest, oldest]
+    assert http.get_res.call_count == 2
+    http.post_res.assert_not_called()
+
+
+def test_old_log_for_unavailable_server_still_shows_ids(setup_plugin, monkeypatch, tmp_path):
+    p, http, _ = setup_plugin
+    p.del_data("history")
+    monkeypatch.setattr(plugin_module, "settings", SimpleNamespace(LOG_PATH=tmp_path, TZ="Asia/Shanghai"))
+    logs = tmp_path / "plugins"
+    logs.mkdir()
+    (logs / "embywatchonce.log").write_text(
+        "【INFO】2026-12-06 09:00:00,123 [-] - embywatchonce - 影视防重播已添加 MP-WatchOnce-abc（旧服务器，Movie 51）\n"
+    )
+    p.init_plugin({})
+    row, = history_rows(p)
+    assert all(v in row for v in ("旧服务器", "abc", "条目 51", "旧版日志"))
+    http.get_res.assert_not_called()

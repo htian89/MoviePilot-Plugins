@@ -10,10 +10,13 @@ from time import time
 
 from app.plugins import _PluginBase
 from app.schemas.types import EventType
+from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.network import RequestUtils, UrlUtils
 from app.sdk.services import MediaServerHelper
+
+from .history import history_page, read_legacy_history
 
 
 def _identifier(value) -> str:
@@ -27,6 +30,19 @@ def _tag(user: str) -> str:
     return f"MP-WatchOnce-{user}"
 
 
+def _media_title(media: dict) -> str:
+    name = str(media.get("Name") or "")
+    series = str(media.get("SeriesName") or "")
+    if media.get("Type") != "Episode" or not (series or name):
+        return name
+    episode = "".join(
+        f"{prefix}{media[key]:02d}"
+        for prefix, key in (("S", "ParentIndexNumber"), ("E", "IndexNumber"))
+        if type(media.get(key)) is int
+    )
+    return " ".join(part for part in (series, episode, name) if part)
+
+
 @dataclass(frozen=True)
 class _Item:
     """按服务器、用户和条目去重，写标签前再核对类型和服务器 ID。"""
@@ -36,6 +52,8 @@ class _Item:
     item_id: str
     item_type: str = field(compare=False)
     server_id: str | None = field(compare=False)
+    user_name: str = field(default="", compare=False)
+    title: str = field(default="", compare=False)
 
     @property
     def target(self) -> str:
@@ -78,8 +96,8 @@ class _Emby:
         finally:
             response.close()
 
-    def ready_to_tag(self, item: _Item) -> bool | None:
-        """True 表示可以标记，False 表示未看完，None 表示条目不匹配或已有标签。"""
+    def untagged_item(self, item: _Item) -> dict | None:
+        """返回身份匹配且尚未添加用户专属标签的 Emby 条目。"""
         try:
             detail = self.request(f"Users/{item.user}/Items/{item.item_id}")
         except _EmbyError as err:
@@ -98,8 +116,7 @@ class _Emby:
             isinstance(t, dict) and t.get("Name") == tag for t in (detail.get("TagItems") or [])
         ):
             return None
-        watched = detail.get("UserData")
-        return isinstance(watched, dict) and watched.get("Played") is True
+        return detail
 
     def add_tag(self, item: _Item):
         tag = _tag(item.user)
@@ -121,13 +138,14 @@ class EmbyWatchOnce(_PluginBase):
     plugin_name = "Emby 影视防重播"
     plugin_desc = "可为多个 Emby 用户分别限制电影和单集重播，支持看完后延迟标记。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.3.0"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
     plugin_order = 16
     auth_level = 1
 
+    HISTORY_LIMIT = 100
     RETRY_DELAYS = (0, 1, 3)
 
     def __init__(self):
@@ -164,10 +182,16 @@ class EmbyWatchOnce(_PluginBase):
                 logger.warning("影视防重播的标记延迟应为非负分钟数，请修改配置后保存")
                 self._delay = None
 
+            if self.get_data("history") is None:
+                self._import_log_history()
+
             records = self.get_data("pending") or []
             self._pending = {}
             for row in records:
-                item = _Item(row["server"], row["user"], row["item_id"], row["item_type"], row["server_id"])
+                item = _Item(
+                    row["server"], row["user"], row["item_id"], row["item_type"], row["server_id"],
+                    row.get("user_name", ""), row.get("title", ""),
+                )
                 if item.target in self._targets:
                     self._pending[item] = row["due"]
             if len(self._pending) != len(records):
@@ -212,8 +236,7 @@ class EmbyWatchOnce(_PluginBase):
             client = _Emby.from_config(MediaServerHelper().get_config(item.server))
             if not client:
                 raise _EmbyError()
-            if client.ready_to_tag(item) and not stopped.is_set():
-                client.add_tag(item)
+            self._check_item(client, item, stopped, delayed=True)
         except _EmbyError as err:
             logger.warning(f"影视防重播延迟标记失败（{item.server}，条目 {item.item_id}）：{err}")
             return not err.transient
@@ -252,6 +275,76 @@ class EmbyWatchOnce(_PluginBase):
             raise
         self._schedule_next()
 
+    def _check_item(self, client: _Emby, item: _Item, stopped: StopEvent, *, delayed: bool) -> bool:
+        """在锁内复核已看状态并执行标记。返回 False 表示进度仍为未看。"""
+        detail = client.untagged_item(item)
+        if stopped.is_set() or detail is None:
+            return True
+        watched = detail.get("UserData")
+        if not isinstance(watched, dict) or watched.get("Played") is not True:
+            return False
+        if self._delay and not delayed:
+            self._queue_item(item, self._delay)
+        else:
+            client.add_tag(item)
+            self._record_tag(item, detail, delayed)
+        return True
+
+    def _import_log_history(self):
+        logfile = settings.LOG_PATH / "plugins" / f"{type(self).__name__.lower()}.log"
+        history = read_legacy_history(logfile, self.HISTORY_LIMIT)
+        for server in {record["server"] for record in history}:
+            client = _Emby.from_config(MediaServerHelper().get_config(server))
+            if not client:
+                continue
+            # 旧日志只有 ID，按服务器批量补全显示信息。离线时保留原始记录。
+            rows = [record for record in history if record["server"] == server]
+            try:
+                users = client.request("Users")
+                names = {
+                    str(u["Id"]): u["Name"]
+                    for u in users or [] if isinstance(u, dict) and u.get("Id") and u.get("Name")
+                }
+                for row in rows:
+                    row["account"] = names.get(row["account"], row["account"])
+            except (_EmbyError, ValueError):
+                logger.warning(f"影视防重播无法为旧记录补全账号名（{server}）")
+            try:
+                ids = ",".join(dict.fromkeys(row["item_id"] for row in rows))
+                result = client.request(f"Items?Ids={ids}")
+                items = (result.get("Items") or []) if isinstance(result, dict) else []
+                titles = {
+                    (_identifier(media.get("Id")), media.get("Type")): _media_title(media)
+                    for media in items if isinstance(media, dict)
+                }
+                for row in rows:
+                    kind = "Movie" if row["type"] == "电影" else "Episode"
+                    row["title"] = titles.get((row["item_id"], kind)) or row["title"]
+            except (_EmbyError, ValueError):
+                logger.warning(f"影视防重播无法为旧记录补全影视名称（{server}）")
+        self.save_data("history", history)
+
+    def _record_tag(self, item: _Item, detail: dict, delayed: bool):
+        """仅在 Emby 已确认写入后追加记录；立即和延迟任务共用同一把锁。"""
+        title = _media_title(detail)
+        if not detail.get("SeriesName"):
+            title = item.title or title
+        record = {
+            "time": int(time()),
+            "server": item.server,
+            "account": item.user_name or item.user,
+            "item_id": item.item_id,
+            "title": title or f"条目 {item.item_id}",
+            "type": "电影" if item.item_type == "Movie" else "单集",
+            "mode": "延迟标记" if delayed else "立即标记",
+            "tag": _tag(item.user),
+        }
+        try:
+            history = self.get_data("history") or []
+            self.save_data("history", [record, *history[: self.HISTORY_LIMIT - 1]])
+        except Exception:  # noqa: BLE001 Emby 已完成写入，记录存储故障不应触发再次打标
+            logger.exception(f"影视防重播已打标，但保存打标记录失败（{item.server}，条目 {item.item_id}）")
+
     @eventmanager.register(EventType.WebhookMessage)
     def on_playback_stop(self, event: Event):
         """仅处理所选用户在对应 Emby 服务器停止播放电影或单集的事件。"""
@@ -268,7 +361,10 @@ class EmbyWatchOnce(_PluginBase):
         uid, item_id = _identifier(user.get("Id")), _identifier(media.get("Id"))
         if not uid or not item_id:
             return
-        item = _Item(info.server_name, uid, item_id, media["Type"], media.get("ServerId"))
+        item = _Item(
+            info.server_name, uid, item_id, media["Type"], media.get("ServerId"),
+            user_name=str(user.get("Name") or info.user_name or ""), title=_media_title(media),
+        )
         with self._lock:
             if stopped.is_set() or item.target not in self._targets or item in self._pending or self._delay is None:
                 return
@@ -284,14 +380,7 @@ class EmbyWatchOnce(_PluginBase):
                 with self._lock:
                     if stopped.is_set() or item in self._pending:
                         return
-                    ready = client.ready_to_tag(item)
-                    if stopped.is_set() or ready is None:
-                        return
-                    if ready:
-                        if self._delay:
-                            self._queue_item(item, self._delay)
-                        else:
-                            client.add_tag(item)
+                    if self._check_item(client, item, stopped, delayed=False):
                         return
             except _EmbyError as err:
                 if not err.transient or attempt == len(self.RETRY_DELAYS) - 1:
@@ -419,5 +508,5 @@ class EmbyWatchOnce(_PluginBase):
         return []
 
     def get_page(self) -> list:
-        """使用插件配置页显示操作说明。"""
-        return []
+        """展示最近成功写入 Emby 的标签，最新记录在前。"""
+        return history_page(self.get_data("history") or [], settings.TZ)
