@@ -189,7 +189,7 @@ function confirmAction() {
     nextTick(() => root.value?.querySelector('.add-feed')?.focus())
   }
   if (choice.action === 'rebuild') {
-    draft.value = readConfig({ ...props.initialConfig, enabled: false, feeds: [] })
+    draft.value = readConfig({ ...props.initialConfig, enabled: false, notify: props.initialConfig.notify === true, feeds: [] })
     original.value = ''
     loadError.value = ''
     formWarning.value = ''
@@ -227,6 +227,13 @@ function backupOriginal() {
       <div class="master-switch">
         <div><h3>自动下载</h3><p>按各订阅的刷新周期抓取 RSS，并将匹配条目提交给下载器。</p></div>
         <VSwitch v-model="draft.enabled" aria-label="启用自动下载" color="primary" density="compact" hide-details inset />
+      </div>
+      <div class="master-switch">
+        <div>
+          <h3><label :for="`${prefix}-notify`">订阅通知</label></h3>
+          <p :id="`${prefix}-notify-hint`">开启后，MoviePilot 会为勾选「此订阅发送通知」的订阅推送新下载和失败消息。</p>
+        </div>
+        <VSwitch v-model="draft.notify" :id="`${prefix}-notify`" :aria-describedby="`${prefix}-notify-hint`" color="primary" density="compact" hide-details inset />
       </div>
 
       <section class="subscriptions" :aria-labelledby="`${prefix}-feeds`">
@@ -289,6 +296,7 @@ function backupOriginal() {
               <div class="feed-switches">
                 <VSwitch v-model="feed.enabled" label="启用此订阅" color="primary" density="compact" :mobile-layout="false" hide-details inset />
                 <VSwitch v-model="feed.proxy" label="使用系统代理" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+                <VSwitch v-model="feed.notify" label="此订阅发送通知" color="primary" density="compact" :mobile-layout="false" hide-details inset />
               </div>
             </fieldset>
             <fieldset>

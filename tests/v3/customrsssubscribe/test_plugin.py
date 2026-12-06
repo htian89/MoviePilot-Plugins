@@ -8,7 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PACKAGE=Path(__file__).resolve().parents[3]/'plugins.v3/customrsssubscribe'
 
@@ -37,6 +37,8 @@ class PluginTests(unittest.TestCase):
             'app.sdk.network':module('app.sdk.network',RssHelper=lambda:None),
             'app.sdk.services':module('app.sdk.services',DownloaderHelper=lambda:types.SimpleNamespace(get_configs=lambda:{})),
             'app.sdk.logging':module('app.sdk.logging',logger=types.SimpleNamespace(info=lambda *a:None,error=lambda *a:None)),
+            'app.schemas':module('app.schemas',__path__=[]),
+            'app.schemas.types':module('app.schemas.types',MessageType=types.SimpleNamespace(Plugin='Plugin')),
             'app.api':module('app.api',__path__=[]),'app.api.dependencies':module('app.api.dependencies',__path__=[]),
             'app.api.dependencies.auth':module('app.api.dependencies.auth',get_current_active_superuser=lambda:None),
             'fastapi':module('fastapi',Depends=lambda fn:types.SimpleNamespace(dependency=fn),HTTPException=HttpError),
@@ -59,6 +61,100 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(self.plugin.get_state())
         self.assertEqual(self.plugin.get_service(),[])
         self.assertFalse(self.plugin.run()['success'])
+
+    def test_notification_switches_gate_new_and_failed_tasks_independently(self):
+        first = dict(self.feeds[0], blacklist=['blocked'])
+        second = dict(self.feeds[1], notify=False)
+        third = dict(self.feeds[1], id='third', notify=True)
+        self.plugin.post_message = Mock()
+        def run(feed_id):
+            self.plugin._fetch = lambda feed: [{'title':'Episode', 'link': 'https://site.test/' + feed_id},
+                                                {'title':'blocked', 'link':'https://site.test/ignore'}]
+            return self.plugin.refresh_feed(feed_id)
+        self.plugin._submit = lambda *a: ('qb', '1' * 40)
+        self.plugin.init_plugin({'enabled': True, 'feeds':[first]})
+        self.assertIs(self.plugin.get_form()[1]['notify'], False)
+        self.assertIs(self.plugin._feeds[0]['notify'], True)
+        self.assertEqual(run('first')['downloaded'], 1)
+        self.plugin.post_message.assert_not_called()
+        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[first,second,third]})
+        self.plugin._submit = Mock(side_effect=RuntimeError('https://secret.test/token?passkey=private'))
+        self.assertEqual(run('second')['uncertain'], 2)
+        self.plugin.post_message.assert_not_called()
+        self.plugin._fetch = lambda _: [{'title':'New episode https://site.test/page?passkey=private',
+                                        'link':'https://site.test/new?passkey=private'}]
+        self.plugin._submit = lambda *a: ('qb', '2' * 40)
+        self.assertEqual(self.plugin.run(feed_id='first')['results']['first']['downloaded'], 1)
+        message = self.plugin.post_message.call_args.kwargs
+        self.assertEqual(message['mtype'], 'Plugin')
+        self.assertIn('新增下载', message['title'])
+        self.assertIn('New episode', message['text'])
+        self.assertIn('qb', message['text'])
+        self.assertIn(first['name'], message['text'])
+        self.assertNotIn('private', str(message))
+        self.plugin.run(feed_id='first')
+        self.assertEqual(self.plugin.post_message.call_count, 1)
+        self.plugin._fetch = lambda _: [{'title':'Reused','link':'https://site.test/reuse'}]
+        engine = sys.modules[self.plugin_module.__name__ + '.engine']
+        self.plugin._submit = lambda *a: engine.ExistingTask('tr', '4' * 40)
+        self.assertEqual(self.plugin.refresh_feed('third')['downloaded'], 1)
+        self.assertEqual(self.plugin.post_message.call_count, 1)
+        self.plugin._fetch = lambda _: [{'title':'Ambiguous','link':'https://site.test/uncertain'}]
+        self.plugin._submit = Mock(side_effect=RuntimeError('arbitrary private text'))
+        self.assertEqual(self.plugin.refresh_feed('third')['uncertain'], 1)
+        self.assertIn('待确认', self.plugin.post_message.call_args.kwargs['title'])
+        self.assertNotIn('arbitrary private', str(self.plugin.post_message.call_args))
+
+    def test_notification_errors_do_not_change_attempts_or_retry_new_download(self):
+        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[self.feeds[0]]})
+        self.plugin.post_message = Mock(side_effect=OSError('channel failed'))
+        self.plugin._fetch = lambda _: [{'title':'Example','link':'https://site.test/item'}]
+        self.plugin._submit = Mock(side_effect=[self.plugin_module.SubmissionRejected.known('下载器明确拒绝'),
+                                               ('qb', '5' * 40)])
+        self.assertEqual(self.plugin.refresh_feed('first')['failed'], 1)
+        self.assertIn('下载器明确拒绝', self.plugin.post_message.call_args.kwargs['text'])
+        with closing(sqlite3.connect(self.plugin._store.path)) as db, db:
+            db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00'")
+        self.plugin.retry_pending()
+        self.plugin.retry_pending()
+        self.assertEqual(self.plugin.refresh_feed('first')['duplicate'], 1)
+        item, = self.plugin.history()['items']
+        self.assertEqual((item['status'], item['attempts']), ('success', 2))
+        self.assertEqual(self.plugin._submit.call_count, 2)
+        self.assertEqual(self.plugin.post_message.call_count, 2)
+        self.assertIn('新增下载', self.plugin.post_message.call_args.kwargs['title'])
+
+    def test_reload_during_submit_suppresses_notification_from_old_settings(self):
+        config = {'enabled': True, 'notify': True, 'feeds': [self.feeds[0]]}
+        self.plugin.init_plugin(config)
+        self.plugin.post_message = Mock()
+        self.plugin._fetch = lambda _: [{'title': 'Example', 'link': 'https://site.test/item'}]
+        def finish_after_reload(*args):
+            self.plugin.init_plugin(dict(config, notify=False))
+            return 'qb', '1' * 40
+        self.plugin._submit = finish_after_reload
+        self.assertEqual(self.plugin.refresh_feed('first'), {'skipped': True})
+        self.assertEqual(self.plugin.history()['items'][0]['status'], 'success')
+        self.plugin.post_message.assert_not_called()
+
+    def test_read_and_transfer_errors_notify_once_per_new_failure(self):
+        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[self.feeds[0]]})
+        self.plugin.post_message = Mock()
+        self.plugin._fetch = lambda _: False
+        self.plugin.refresh_feed('first')
+        self.plugin.refresh_feed('first')
+        self.assertEqual(self.plugin.post_message.call_count, 1)
+        self.assertIn('RSS 读取失败', self.plugin.post_message.call_args.kwargs['title'])
+        feed = self.plugin._feeds[0]
+        row = self.plugin._store.prepare(feed, {'title':'Fixture'}, 'https://site.test/task?passkey=private')
+        self.plugin._store.finish(row, 'original-client', '7' * 40)
+        self.plugin._monitor.client.inspect = lambda *a: {'7' * 40: ('error', '磁盘错误')}
+        self.plugin.retry_pending()
+        self.plugin.retry_pending()
+        self.assertEqual(self.plugin.post_message.call_count, 2)
+        self.assertIn('下载任务出错', self.plugin.post_message.call_args.kwargs['title'])
+        self.assertIn('original-client', self.plugin.post_message.call_args.kwargs['text'])
+        self.assertNotIn('passkey', str(self.plugin.post_message.call_args_list))
 
     def test_cron_and_interval_feeds_use_moviepilot_scheduler_and_keep_the_retry_job(self):
         from apscheduler.schedulers.background import BackgroundScheduler

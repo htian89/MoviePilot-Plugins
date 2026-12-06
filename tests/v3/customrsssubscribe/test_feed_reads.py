@@ -29,6 +29,30 @@ class FeedReadTests(unittest.TestCase):
         self.clock = self.enterContext(patch.object(reads, '_now', return_value='2026-01-01T00:00:00+00:00'))
         self.reads.configure([self.config])
 
+    def test_notifies_after_each_committed_failed_read_and_retry(self):
+        events = []
+
+        def on_event(feed, event, title, detail, downloader):
+            record, = self.store.query()['items']
+            events.append((feed, event, title, detail, downloader, len(record['attempt_log'])))
+
+        reads = type(self.reads)(self.store, on_event=on_event)
+        self.assertEqual(reads.read(self.config, lambda _: ['healthy']), ['healthy'])
+        self.assertIs(reads.read(self.config, lambda _: None), False)
+        self.assertEqual(reads.read(self.config, lambda _: self.fail('too early'), retry_only=True), [])
+        self.clock.return_value = '2026-01-01T00:03:00+00:00'
+
+        def fail(_):
+            raise RuntimeError(self.config['url'])
+
+        self.assertIs(reads.read(self.config, fail, retry_only=True), False)
+        self.assertEqual(reads.read(self.config, lambda _: [], retry_only=True), [])
+        self.assertEqual(reads.read(self.config, lambda _: ['recovered']), ['recovered'])
+        self.assertEqual(events, [
+            (self.config, 'RSS 读取失败', '', 'RSS 链接可能已过期，请检查订阅源', '', 1),
+            (self.config, 'RSS 读取失败', '', 'RSS 读取失败，请检查订阅源及网络连接', '', 2),
+        ])
+
     def test_expired_read_uses_completion_deadline_and_keeps_earlier_failed_cycles(self):
         def expire(_):
             self.clock.return_value = '2026-01-01T00:05:04+00:00'
@@ -52,10 +76,11 @@ class FeedReadTests(unittest.TestCase):
     def test_concurrent_read_and_changed_source_discard_stale_results(self):
         started = threading.Event()
         release = threading.Event()
+        self.reads = type(self.reads)(self.store, on_event=lambda *args: self.fail('stale RSS notification'))
         def fetch(_):
             started.set()
             self.assertTrue(release.wait(5))
-            return [{'title': 'Old source'}]
+            return False
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             worker = pool.submit(self.reads.read, self.config, fetch)
             self.assertTrue(started.wait(5))

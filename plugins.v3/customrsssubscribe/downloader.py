@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-from .engine import SubmissionRejected
+from .engine import ExistingTask, SubmissionRejected
 
 
 def _torrent_hash(content):
@@ -147,9 +147,11 @@ class DownloaderAdapter:
         if claim_hash is not None:
             claim_hash(torrent_hash)
         if service.type == 'qbittorrent':
-            task_id = self._qb_submit(client, feed, content, torrent_hash, str(mapped))
+            task_id, added = self._qb_submit(client, feed, content, torrent_hash, str(mapped))
         else:
-            task_id = self._tr_submit(client, feed, content, torrent_hash, str(mapped))
+            task_id, added = self._tr_submit(client, feed, content, torrent_hash, str(mapped))
+        if not added:
+            return ExistingTask(service.name, task_id)
         return service.name, task_id
 
     @staticmethod
@@ -167,7 +169,7 @@ class DownloaderAdapter:
         except Exception:
             raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
-            return str(existing.get('hash') or torrent_hash)
+            return str(existing.get('hash') or torrent_hash), False
 
         tags = feed.get('tags')
         data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
@@ -200,10 +202,9 @@ class DownloaderAdapter:
                 result = json.loads(response)
             except ValueError:
                 result = response.strip().lower()
-        rejected = result in ('fails.', 'fails') or (
-            isinstance(result, dict) and result.get('failure_count') == 1
-            and result.get('success_count') == 0 and result.get('pending_count') == 0
-            and not result.get('added_torrent_ids'))
+        no_additions = (isinstance(result, dict) and result.get('success_count') == 0
+                        and result.get('pending_count') == 0 and not result.get('added_torrent_ids'))
+        rejected = result in ('fails.', 'fails') or (no_additions and result.get('failure_count') == 1)
 
         for attempt in range(3):
             try:
@@ -214,8 +215,8 @@ class DownloaderAdapter:
                 raise RuntimeError('下载器添加后无法确认任务，提交结果待确认') from None
             if row:
                 task_id = str(row.get('hash') or torrent_hash)
-                if conflict or rejected:
-                    return task_id
+                if conflict or rejected or no_additions:
+                    return task_id, False
                 if isinstance(result, dict) and result.get('added_torrent_ids'):
                     added_ids = {str(value).lower() for value in result['added_torrent_ids']}
                     if added_ids.isdisjoint((task_id.lower(), torrent_hash, torrent_hash[:40])):
@@ -226,7 +227,7 @@ class DownloaderAdapter:
                         or (data['category'] and row.get('category') != data['category'])
                         or not set(_labels(data['tags'])).issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
-                return task_id
+                return task_id, True
             if attempt < 2:
                 time.sleep(0.5)
         if rejected:
@@ -244,7 +245,7 @@ class DownloaderAdapter:
         except Exception:
             raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
-            return existing.hash_string.lower()
+            return existing.hash_string.lower(), False
 
         labels = _labels(feed.get('tags'))
         if not labels:
@@ -286,7 +287,7 @@ class DownloaderAdapter:
         if task_hash not in (torrent_hash, torrent_hash[:40]):
             raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
         if duplicate:
-            return task_hash
+            return task_hash, False
         try:
             row = self._find_tr(client, torrent_hash)
             if not row or row.id != task['id'] or (mapped and not _same_path(row.download_dir, mapped)):
@@ -299,4 +300,4 @@ class DownloaderAdapter:
                     raise ValueError
         except Exception:
             raise RuntimeError('任务已添加，但目录或标签未能确认，请人工确认') from None
-        return task_hash
+        return task_hash, True

@@ -1,10 +1,12 @@
 """Independent RSS download schedules with persistent, queryable deduplication."""
+import re
 import sqlite3
 from typing import Any
 
 from fastapi import Depends, HTTPException
 from app.api.dependencies.auth import get_current_active_superuser
 from app.plugins import _PluginBase
+from app.schemas.types import MessageType
 from app.sdk.logging import logger
 from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
@@ -21,7 +23,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.4.1'
+    plugin_version = '1.5.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -32,6 +34,7 @@ class CustomRssSubscribe(_PluginBase):
         self.stop_service()
         config = config if isinstance(config, dict) else {}
         self._enabled = config.get('enabled') is True
+        self._notify_enabled = config.get('notify') is True
         self._feeds = []
         self._store = None
         self._engine = None
@@ -57,6 +60,12 @@ class CustomRssSubscribe(_PluginBase):
         except (ValueError, TypeError):
             self._error = '订阅配置无效，请检查订阅设置。自动下载已暂停。'
             self._enabled = False
+        generation = self._generation
+
+        def on_event(feed, action, title, detail, downloader):
+            if self._current(generation) and self._notify_enabled and feed['notify']:
+                self._send_notification(feed, action, title, detail, downloader)
+
         try:
             helper = DownloaderHelper()
             try:
@@ -71,9 +80,9 @@ class CustomRssSubscribe(_PluginBase):
             self._store.cancel_inactive(feed['id'] for feed in active)
             for feed in active:
                 self._store.configure_retries(feed)
-            self._reads = FeedReads(self._store)
+            self._reads = FeedReads(self._store, on_event=on_event)
             self._reads.configure(active)
-            self._monitor = TransferMonitor(self._store, TransferClient(helper))
+            self._monitor = TransferMonitor(self._store, TransferClient(helper), on_event=on_event)
             self._monitor.configure(active)
         except Exception:
             self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
@@ -81,11 +90,23 @@ class CustomRssSubscribe(_PluginBase):
             logger.error(f'{self.plugin_name}：重试计划初始化失败，未启用下载任务')
             return
 
-        generation = self._generation
         self._engine = RssEngine(self._store, lambda feed: self._read(feed, generation),
                                  lambda feed, item, url: self._submit(feed, item, url, generation),
-                                 current=lambda: self._current(generation))
+                                 current=lambda: self._current(generation), on_event=on_event)
         self._stopped = False
+
+    def _send_notification(self, feed, action, title, detail, downloader):
+        try:
+            fields = [('订阅', feed['name']), ('条目', title), ('下载器', downloader), ('原因', detail)]
+            lines = []
+            for label, value in fields:
+                if value:
+                    # RSS titles and user-supplied names may themselves contain signed links.
+                    value = re.sub(r'(?:https?://|magnet:\?)\S+', '[链接]', value, flags=re.IGNORECASE)
+                    lines.append(f"{label}：{' '.join(value.split())[:300]}")
+            self.post_message(mtype=MessageType.Plugin, title=f'{self.plugin_name} · {action}', text='\n'.join(lines))
+        except Exception:
+            logger.error(f'{self.plugin_name}：发送通知失败，请检查 MoviePilot 插件消息渠道')
 
     @staticmethod
     def _integer(value, default, low, high):
@@ -301,7 +322,7 @@ class CustomRssSubscribe(_PluginBase):
             options = []
         # MoviePilot 将已保存的配置合并到 model。下载器只提供名称和类型。
         return [], {
-            'enabled': False, 'feeds': [], 'downloader_options': options,
+            'enabled': False, 'notify': False, 'feeds': [], 'downloader_options': options,
             'legacy_feed_ids': [feed['id'] for feed in self._feeds],
             'form_error': self._error,
         }

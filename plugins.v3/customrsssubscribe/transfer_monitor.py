@@ -7,9 +7,10 @@ from .engine import _digest, _now, _retry_time
 
 
 class TransferMonitor:
-    def __init__(self, store, client):
+    def __init__(self, store, client, *, on_event=None):
         self.store = store
         self.client = client
+        self.on_event = on_event
 
     def configure(self, feeds):
         by_id = {feed['id']: feed for feed in feeds}
@@ -114,9 +115,8 @@ class TransferMonitor:
                     (key, task['url'], feed['id'], feed['name'], task['title'], task['downloader'],
                      task['save_path'], task['tags'], task['category'], digest, _digest(feed['url']),
                      detail, count, interval, now, now, due))
-                self._log_failure(db, entry.lastrowid, 1, now, detail)
-                return False
-            if row['status'] == 'submitting':
+                identifier, attempt = entry.lastrowid, 1
+            elif row['status'] == 'submitting':
                 # Give the asynchronous verify command time to enter the checking
                 # state. Concurrent scans may hold an observation from before it ran.
                 if datetime.fromisoformat(now) - datetime.fromisoformat(row['updated_at']) < timedelta(minutes=1):
@@ -124,14 +124,18 @@ class TransferMonitor:
                 due = _retry_time(now, row['attempts'], count, interval, True)
                 db.execute("""UPDATE downloads SET status='failed',message=?,updated_at=?,next_retry_at=?
                            WHERE id=?""", (detail, now, due, row['id']))
-                self._log_failure(db, row['id'], row['attempts'], now, detail)
-                return False
-            if not row['next_retry_at'] or row['next_retry_at'] > now or row['attempts'] > count:
-                return False
-            db.execute("""UPDATE downloads SET status='submitting',attempts=attempts+1,message=?,
-                       next_retry_at=NULL,updated_at=? WHERE id=?""",
-                       ('正在恢复原下载任务，等待下载器确认', now, row['id']))
-            return row['id']
+                identifier, attempt = row['id'], row['attempts']
+            else:
+                if not row['next_retry_at'] or row['next_retry_at'] > now or row['attempts'] > count:
+                    return False
+                db.execute("""UPDATE downloads SET status='submitting',attempts=attempts+1,message=?,
+                           next_retry_at=NULL,updated_at=? WHERE id=?""",
+                           ('正在恢复原下载任务，等待下载器确认', now, row['id']))
+                return row['id']
+            self._log_failure(db, identifier, attempt, now, detail)
+        if self.on_event is not None:
+            self.on_event(feed, '下载任务出错', task['title'], detail, task['downloader'])
+        return False
 
     @staticmethod
     def _log_failure(db, identifier, attempt, timestamp, detail):

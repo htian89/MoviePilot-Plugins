@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import time
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 
@@ -35,6 +36,13 @@ class SubmissionRejected(Exception):
 
 class DuplicateTorrent(Exception):
     """Another submission already owns this torrent's info hash."""
+
+
+class ExistingTask(NamedTuple):
+    """A confirmed downloader/hash pair for a reused task, including add conflicts."""
+
+    downloader: str
+    torrent_hash: str
 
 
 class HistoryBusy(Exception):
@@ -118,6 +126,9 @@ def parse_feeds(value):
         enabled, proxy = raw.get('enabled', True), raw.get('proxy', False)
         if type(enabled) is not bool or type(proxy) is not bool:
             raise ValueError('enabled 和 proxy 必须为布尔值')
+        notify = raw.get('notify', True)
+        if type(notify) is not bool:
+            raise ValueError('订阅通知开关必须为布尔值')
         save_path = _string(raw.get('save_path', ''), '下载路径')
         if save_path and not PurePosixPath(save_path).is_absolute():
             raise ValueError('下载路径必须是绝对路径')
@@ -126,6 +137,7 @@ def parse_feeds(value):
             'name': _string(raw.get('name', 'RSS ' + str(position)), 'RSS 名称', True),
             'url': url,
             'enabled': enabled,
+            'notify': notify,
             'interval_minutes': interval,
             'retry_count': retry_count,
             'retry_interval_minutes': retry_interval,
@@ -629,9 +641,10 @@ def _download_url(item):
 
 
 class RssEngine:
-    def __init__(self, store, fetch, submit, *, current=lambda: True):
+    def __init__(self, store, fetch, submit, *, current=lambda: True, on_event=None):
         self.store, self.fetch, self.submit = store, fetch, submit
         self.current = current
+        self.on_event = on_event
 
     @staticmethod
     def _counters():
@@ -686,14 +699,18 @@ class RssEngine:
         if identifier is None:
             counters['duplicate'] += 1
             return
+        event = None
         try:
             with self.store.processing(identifier) as active:
                 if active:
-                    self._submit_reserved(feed, item, url, identifier, counters)
+                    event = self._submit_reserved(feed, item, url, identifier, counters)
                 else:
                     counters['duplicate'] += 1
         except (sqlite3.Error, OSError, HistoryBusy):
             counters['failed'] += 1
+        if event and self.on_event:
+            action, detail, downloader = event
+            self.on_event(feed, action, item['title'], detail, downloader)
 
     def _submit_reserved(self, feed, item, url, identifier, counters):
         try:
@@ -704,27 +721,30 @@ class RssEngine:
         except DuplicateTorrent:
             counters['duplicate'] += 1
         except SubmissionRejected as error:
-            self._record_failure(identifier, uncertain=False, message=error.public_message)
             counters['failed'] += 1
+            return self._record_failure(identifier, feed, uncertain=False, message=error.public_message)
         except Exception:
-            self._record_failure(identifier, uncertain=True)
             counters['uncertain'] += 1
+            return self._record_failure(identifier, feed, uncertain=True)
         else:
             try:
                 self.store.finish(identifier, result[0], result[1])
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.
-                self._record_failure(identifier, uncertain=True)
                 counters['uncertain'] += 1
+                return self._record_failure(identifier, feed, uncertain=True)
             else:
                 counters['downloaded'] += 1
+                if not isinstance(result, ExistingTask):
+                    return '新增下载', '', result[0]
 
-    def _record_failure(self, identifier, uncertain, message=None):
+    def _record_failure(self, identifier, feed, uncertain, message=None):
         message = message or ('下载提交结果待确认；为避免重复下载，不会自动重发'
                               if uncertain else '下载器明确拒绝或提交前检查失败')
         try:
             self.store.fail(identifier, message, uncertain=uncertain)
         except Exception:
             # Leave the committed reservation intact if the database is unavailable.
-            pass
+            return None
+        return ('提交结果待确认' if uncertain else '下载提交失败', message, feed['downloader'])

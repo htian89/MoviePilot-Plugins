@@ -18,8 +18,8 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     const draft = readConfig(model)
     const saved = saveConfig(draft)
     assert.deepEqual(saved, {
-      enabled: true, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
-      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, interval_minutes: 5,
+      enabled: true, notify: false, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
+      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, interval_minutes: 5,
         retry_count: 1, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
@@ -28,6 +28,35 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(legacyFeed.whitelist, [' A ', 'A', '含\n换行'])
   })
 }
+
+test('master notification switch preserves independent preferences of existing and new feeds', () => {
+  let draft = readConfig({ feeds: [{ ...legacyFeed, id: 'existing' }] })
+  const added = createFeed('qB')
+  Object.assign(added, { name: '新订阅', url: legacyFeed.url })
+  draft.feeds.push(added)
+  assert.equal(draft.notify, false)
+  assert.deepEqual(draft.feeds.map(feed => feed.notify), [true, true])
+  draft.feeds[0].notify = false
+  for (const master of [false, true, false]) {
+    draft.notify = master
+    const saved = saveConfig(draft)
+    assert.equal(saved.notify, master)
+    assert.deepEqual(saved.feeds.map(feed => feed.notify), [false, true])
+    draft = readConfig(saved)
+    assert.equal(draft.notify, master)
+    assert.deepEqual(draft.feeds.map(feed => feed.notify), [false, true])
+  }
+})
+
+test('malformed notification flags are rejected at each level on read and save', () => {
+  for (const value of ['false', 0, null]) {
+    for (const convert of [readConfig, saveConfig]) {
+      assert.throws(() => convert({ notify: value, feeds: [] }), /通知/)
+      const feed = { ...readConfig({ feeds: [{ ...legacyFeed, id: 'a' }] }).feeds[0], notify: value }
+      assert.throws(() => convert({ feeds: [feed] }), /通知/)
+    }
+  }
+})
 
 test('corrupt legacy data and missing identities cannot become an empty save', () => {
   for (const model of [{}, { feeds: null }, { feeds: '{' }, { feeds: {} }, { feeds: [false] },

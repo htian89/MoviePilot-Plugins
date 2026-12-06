@@ -84,6 +84,8 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertEqual(self.repairs, [])
 
     def test_stale_inspection_cannot_recreate_deleted_or_readded_task_history(self):
+        self.monitor = type(self.monitor)(self.store, self.client,
+                                          on_event=lambda *args: self.fail('stale transfer notification'))
         task, = self.store.query()['items']
         def stale_result(name, hashes):
             self.store.delete_history(task['id'])
@@ -113,6 +115,15 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertEqual(self.store.delete_history(issue['id']), 2)
 
     def test_exhausted_error_is_not_reopened_or_reissued(self):
+        events = []
+
+        def on_event(feed, event, title, detail, downloader):
+            events.append((feed, event, title, detail, downloader, len(self.issue()['attempt_log'])))
+
+        self.monitor = type(self.monitor)(self.store, self.client, on_event=on_event)
+        self.feed = dict(self.feed, downloader='Replacement')
+        self.monitor.configure([self.feed])
+        self.scan()
         self.scan()
         self.due()
         self.scan()
@@ -125,6 +136,10 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertFalse(entry['next_retry_at'])
         self.assertEqual(len(entry['attempt_log']), 2)
         self.assertEqual(len(self.repairs), 1)
+        self.assertEqual(events, [
+            (self.feed, '下载任务出错', 'file', '下载器报告本地文件错误', 'Qb', 1),
+            (self.feed, '下载任务出错', 'file', '下载器报告本地文件错误', 'Qb', 2),
+        ])
 
     def test_zero_budget_records_and_paused_and_removed_never_repair(self):
         self.feed['retry_count'] = 0

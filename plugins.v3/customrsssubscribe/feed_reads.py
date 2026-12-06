@@ -6,8 +6,9 @@ from .engine import _digest, _now, _retry_time
 
 
 class FeedReads:
-    def __init__(self, store):
+    def __init__(self, store, *, on_event=None):
         self.store = store
+        self.on_event = on_event
 
     def configure(self, feeds):
         """Reconcile schedules and invalidate requests for removed or replaced feeds."""
@@ -96,6 +97,8 @@ class FeedReads:
                 history_id = None
             db.execute("""UPDATE rss_reads SET history_id=?,token=NULL,lease_until=NULL
                 WHERE feed_id=? AND source=?""", (history_id, *key))
+        if message and self.on_event is not None:
+            self.on_event(feed, 'RSS 读取失败', '', message, '')
         return False if message else items
 
     @staticmethod

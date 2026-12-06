@@ -164,7 +164,9 @@ class AdapterTests(unittest.TestCase):
             self.qb.rows = [{'hash': HASH, 'save_path': '/elsewhere', 'tags': 'manual', 'auto_tmm': True}]
             raise Conflict
         self.qb._request = racing_add
-        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('qb-main', HASH))
+        result = self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(result, ('qb-main', HASH))
+        self.assertIsInstance(result, self.module.ExistingTask)
         self.assertEqual(self.qb.rows[0]['tags'], 'manual')
 
     def test_qb_explicit_http_rejections_preserve_only_the_status(self):
@@ -204,6 +206,13 @@ class AdapterTests(unittest.TestCase):
             self.adapter().submit(self.feed, {}, URL)
         self.assertEqual(len(self.qb.added), 1)
 
+    def test_modern_qb_zero_additions_with_matching_task_is_reused(self):
+        self.qb.response = {'success_count': 0, 'pending_count': 0, 'failure_count': 0,
+                            'added_torrent_ids': []}
+        result = self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(result, ('qb-main', HASH))
+        self.assertIsInstance(result, self.module.ExistingTask)
+
     def test_modern_qb_mismatched_response_id_is_uncertain(self):
         self.qb.response = {'success_count': 1, 'pending_count': 0, 'added_torrent_ids': ['b' * 40]}
         with self.assertRaises(RuntimeError):
@@ -221,7 +230,9 @@ class AdapterTests(unittest.TestCase):
     def test_existing_matching_torrent_is_not_added_or_changed(self):
         self.qb.rows = [{'hash':HASH,'save_path':'/mapped/downloads/tv',
                          'category':'shows','tags':'rss,tv','auto_tmm':False}]
-        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('qb-main', HASH))
+        result = self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(result, ('qb-main', HASH))
+        self.assertIsInstance(result, self.module.ExistingTask)
         self.assertEqual(self.qb.added, [])
 
     def test_existing_torrent_with_other_path_is_not_modified(self):
@@ -413,7 +424,9 @@ class AdapterTests(unittest.TestCase):
         client = self.transmission()
         client.response['arguments'] = {'torrent-duplicate': {'hashString': HASH, 'name': 'title', 'id': 42}}
         client.ignore_labels_on_add = True
-        self.assertEqual(self.adapter().submit(self.feed, {}, URL), ('tr-main', HASH))
+        result = self.adapter().submit(self.feed, {}, URL)
+        self.assertEqual(result, ('tr-main', HASH))
+        self.assertIsInstance(result, self.module.ExistingTask)
         self.assertEqual(client.changed, [])
 
     def test_transmission_ambiguous_add_result_is_not_retried(self):

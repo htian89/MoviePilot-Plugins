@@ -31,7 +31,7 @@
     "name": "多源 RSS 自动下载",
     "description": "定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。",
     "labels": "RSS,订阅,下载",
-    "version": "1.4.1",
+    "version": "1.5.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -39,6 +39,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.5.0": "支持通过 MoviePilot 通知新下载和失败。通知总开关默认关闭，各 RSS 订阅可独立控制，默认打开。",
       "v1.4.1": "更新插件简介，说明按订阅筛选、选择下载器和跨订阅去重的行为。",
       "v1.4.0": "每条 RSS 的刷新周期支持分钟间隔或五段 Cron，默认每 5 分钟刷新一次。",
       "v1.3.2": "插件更名为「多源 RSS 自动下载」，沿用原有订阅和下载历史。",

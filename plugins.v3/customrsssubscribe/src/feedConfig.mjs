@@ -17,6 +17,12 @@ function words(value, field, separator) {
   return [...new Set(items.map(item => text(item, field)).filter(Boolean))]
 }
 
+function notificationFlag(value, fallback) {
+  if (value === undefined) return fallback
+  if (typeof value !== 'boolean') throw new Error('通知开关格式有误。')
+  return value
+}
+
 function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
@@ -29,7 +35,7 @@ function readFeed(raw, index, legacyId) {
   if (typeof interval_minutes !== 'number' && typeof interval_minutes !== 'string') throw new Error('刷新周期格式有误。')
   if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
-    id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy,
+    id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy, notify: notificationFlag(raw.notify, true),
     interval_minutes, retry_count, retry_interval_minutes,
     whitelist: words(whitelist, '白名单', '\n'), blacklist: words(blacklist, '黑名单', '\n'),
     downloader: text(downloader, '下载器'), save_path: text(save_path, '保存目录'),
@@ -55,7 +61,7 @@ export function readConfig(model) {
       throw new Error(`第 ${index + 1} 条订阅：${error.message}`)
     }
   })
-  return { enabled: model.enabled === true, feeds, ...historyConfig(model) }
+  return { enabled: model.enabled === true, notify: notificationFlag(model.notify, false), feeds, ...historyConfig(model) }
 }
 
 export function createFeed(downloader = '') {
@@ -145,5 +151,5 @@ export function saveConfig(draft) {
     return readFeed({ ...feed, interval_minutes: refreshPeriod(feed.interval_minutes),
       retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
   })
-  return { enabled: draft.enabled, feeds, ...historyConfig(draft) }
+  return { enabled: draft.enabled, notify: notificationFlag(draft.notify, false), feeds, ...historyConfig(draft) }
 }
