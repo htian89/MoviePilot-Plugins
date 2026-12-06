@@ -18,10 +18,10 @@ from .transfer_monitor import TransferMonitor
 
 
 class CustomRssSubscribe(_PluginBase):
-    plugin_name = '多RSS自定义订阅'
+    plugin_name = '多源 RSS 自动下载'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.3.1'
+    plugin_version = '1.3.2'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -50,7 +50,7 @@ class CustomRssSubscribe(_PluginBase):
         except Exception:
             self._error = '无法打开历史数据库，请检查插件数据目录和数据库；未启用下载任务。'
             self._enabled = False
-            logger.error('多RSS自定义订阅：无法打开历史数据库，未启用下载任务')
+            logger.error(f'{self.plugin_name}：无法打开历史数据库，未启用下载任务')
             return
         try:
             self._feeds = parse_feeds(config.get('feeds') or '[]')
@@ -78,7 +78,7 @@ class CustomRssSubscribe(_PluginBase):
         except Exception:
             self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
             self._enabled = False
-            logger.error('多RSS自定义订阅：重试计划初始化失败，未启用下载任务')
+            logger.error(f'{self.plugin_name}：重试计划初始化失败，未启用下载任务')
             return
 
         generation = self._generation
@@ -105,12 +105,12 @@ class CustomRssSubscribe(_PluginBase):
             return []
         generation = self._generation
         jobs = [{'id': 'CustomRssSubscribe_' + feed['id'],
-                 'name': '多RSS订阅：' + feed['name'],
+                 'name': f"{self.plugin_name}：{feed['name']}",
                  'trigger': 'interval', 'func': self.refresh_feed,
                  'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
                  'kwargs': {'minutes': feed['interval_minutes'], 'max_instances': 1, 'coalesce': True}}
                 for feed in self._feeds if feed['enabled']]
-        jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': '多RSS订阅：重试与下载任务检查',
+        jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': f'{self.plugin_name}：重试与下载任务检查',
                      'trigger': 'interval', 'func': self.retry_pending, 'func_kwargs': {'generation': generation},
                      'kwargs': {'minutes': 1, 'max_instances': 1, 'coalesce': True}})
         return jobs
@@ -154,7 +154,7 @@ class CustomRssSubscribe(_PluginBase):
                 try:
                     action(feed)
                 except Exception:
-                    logger.error('多RSS自定义订阅：%s失败，请检查历史数据库和下载器状态' % label)
+                    logger.error(f'{self.plugin_name}：{label}失败，请检查历史数据库和下载器状态')
 
     def _submit(self, feed, item, url, generation=None):
         def ensure_current():
@@ -184,12 +184,12 @@ class CustomRssSubscribe(_PluginBase):
             result = engine.refresh(feed)
             if not self._current(generation):
                 return {'skipped': True}
-            logger.info('多RSS自定义订阅：刷新完成，成功=%s，重复=%s，失败=%s，待确认=%s，RSS读取失败=%s' %
-                        (result.get('downloaded', 0), result.get('duplicate', 0),
-                         result.get('failed', 0), result.get('uncertain', 0), result.get('fetch_failed', 0)))
+            logger.info(f"{self.plugin_name}：刷新完成，成功={result.get('downloaded', 0)}，"
+                        f"重复={result.get('duplicate', 0)}，失败={result.get('failed', 0)}，"
+                        f"待确认={result.get('uncertain', 0)}，RSS读取失败={result.get('fetch_failed', 0)}")
             return result
         except Exception:
-            logger.error('多RSS自定义订阅：刷新未完成，请检查历史数据库与下载器状态')
+            logger.error(f'{self.plugin_name}：刷新未完成，请检查历史数据库与下载器状态')
             return {'failed': 1}
 
     def stop_service(self):

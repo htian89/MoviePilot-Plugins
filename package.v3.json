@@ -28,10 +28,10 @@
     }
   },
   "CustomRssSubscribe": {
-    "name": "多RSS自定义订阅",
+    "name": "多源 RSS 自动下载",
     "description": "本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。",
     "labels": "RSS,订阅,下载",
-    "version": "1.3.1",
+    "version": "1.3.2",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -39,6 +39,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.3.2": "插件更名为「多源 RSS 自动下载」，沿用原有订阅和下载历史。",
       "v1.3.1": "每条 RSS 默认额外重试 1 次，保留已配置的重试次数。",
       "v1.3.0": "支持在配置页直接预览 RSS 条目和过滤结果。删除下载历史时同步清除关联去重记录，下次订阅匹配后可重新下载。",
       "v1.2.0": "每条 RSS 可配置失败重试次数和间隔，记录 RSS 读取、种子提交及下载器本地任务错误。qB 默认标签为 MoviePilot,RSS，可删除或清空。",

@@ -1,4 +1,4 @@
-# 多RSS自定义订阅
+# 多源 RSS 自动下载
 
 **本插件仅供个人使用，不建议安装。**
 
@@ -6,7 +6,7 @@
 
 ## 安装与更新
 
-在 MoviePilot V3「插件 → 插件市场设置」中添加市场源 `https://github.com/htian89/MoviePilot-Plugins/`，保存并刷新市场。搜索 **多RSS自定义订阅**，选择 htian89 的版本并安装。首次安装默认关闭，需要先配置 RSS，再启用自动下载。
+在 MoviePilot V3「插件 → 插件市场设置」中添加市场源 `https://github.com/htian89/MoviePilot-Plugins/`，保存并刷新市场。搜索 **多源 RSS 自动下载**，选择 htian89 的版本并安装。首次安装默认关闭，需要先配置 RSS，再启用自动下载。
 
 从本地版 `1.0.0` 迁移时，在该插件的来源选择中指定上述市场。市场版沿用插件 ID `CustomRssSubscribe`，可直接读取原有配置和历史数据库。
 

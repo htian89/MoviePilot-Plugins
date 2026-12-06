@@ -2,7 +2,7 @@
 
 **Emby 影视防重播**支持为多个 Emby 用户分别限制电影和单集重播。可按播放进度或已看状态累计完成次数，达到设定次数后立即或延迟屏蔽，并可开启消息通知。[插件配置说明](plugins.v3/embywatchonce/README.md)
 
-**多RSS自定义订阅**　本插件仅供个人使用，不建议安装。支持按 RSS 分别设置刷新周期、过滤关键词、下载器和目录，自动下载匹配条目并记录去重历史。[插件配置说明](plugins.v3/customrsssubscribe/README.md)
+**多源 RSS 自动下载**　本插件仅供个人使用，不建议安装。支持按 RSS 分别设置刷新周期、过滤关键词、下载器和目录，自动下载匹配条目并记录去重历史。[插件配置说明](plugins.v3/customrsssubscribe/README.md)
 
 ## 在 MoviePilot V3 中安装
 
@@ -12,5 +12,5 @@
    https://github.com/htian89/MoviePilot-Plugins/
    ```
 
-2. 保存并刷新市场，搜索 **多RSS自定义订阅** 或 **Emby 影视防重播**，点击安装。
-3. 使用多RSS自定义订阅时，填写 RSS 配置并启用自动下载。使用 Emby 影视防重播时，依次选择 Emby 服务器和账号，设置完成条件、次数和延迟，并按说明配置各账号的屏蔽标签和 Emby Webhook。
+2. 保存并刷新市场，搜索 **多源 RSS 自动下载** 或 **Emby 影视防重播**，点击安装。
+3. 使用「多源 RSS 自动下载」时，填写 RSS 配置并启用自动下载。使用 Emby 影视防重播时，依次选择 Emby 服务器和账号，设置完成条件、次数和延迟，并按说明配置各账号的屏蔽标签和 Emby Webhook。
