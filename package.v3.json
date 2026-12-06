@@ -1,4 +1,19 @@
 {
+  "EmbyWatchOnce": {
+    "name": "Emby 单集限播",
+    "description": "指定用户看完一集后，自动为该集添加专属屏蔽标签。",
+    "labels": "Emby,媒体库",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
+    "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
+    "author": "htian89",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "通过播放停止通知核对用户已看状态，按单集追加用户专属标签。"
+    }
+  },
   "DownloadTorrent": {
     "name": "添加种子下载",
     "description": "选择下载器，添加种子任务。",

@@ -1,0 +1,244 @@
+"""用真实的 MoviePilot V3 事件模型测试单集限播，只替换 Emby HTTP 传输。"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from app.plugins import embywatchonce as plugin_module
+from app.plugins.embywatchonce import EmbyWatchOnce
+from app.schemas import WebhookEventInfo
+
+EPISODE = {
+    "Id": "27",
+    "ServerId": "nas1",
+    "Type": "Episode",
+    "UserData": {"Played": True},
+    "TagItems": [{"Name": "家庭"}],
+}
+
+
+def response(data=None, status=200):
+    result = Mock(status_code=status)
+    result.json.return_value = data
+    return result
+
+
+def event(*, user="abc", server="客厅", kind="Episode", action="playback.stop", channel="emby"):
+    raw = {
+        "Event": action,
+        "User": {"Id": user},
+        "Item": {
+            "Type": kind,
+            "Id": "27",
+            "SeriesId": "10",
+            "ServerId": "nas1",
+            "UserData": {"Played": True},
+        },
+    }
+    # 宿主的 item_id 是整剧 ID，episode_id 是集号，两者均不能用于写标签。
+    return SimpleNamespace(
+        event_data=WebhookEventInfo(
+            event=action, channel=channel, server_name=server, item_id="10", episode_id="4", json_object=raw
+        )
+    )
+
+
+@pytest.fixture
+def setup_plugin(monkeypatch):
+    cfg = SimpleNamespace(type="emby", name="客厅", config={"host": "nas:8096", "apikey": "test-key"})
+    helper = Mock()
+    helper.get_configs.return_value = {"客厅": cfg}
+    helper.get_config.side_effect = lambda name: helper.get_configs().get(name)
+    monkeypatch.setattr(plugin_module, "MediaServerHelper", lambda: helper)
+    http = Mock()
+    factory = Mock(return_value=http)
+    monkeypatch.setattr(plugin_module, "RequestUtils", factory)
+    http.get_res.return_value = response(deepcopy(EPISODE))
+    http.post_res.return_value = response(status=204)
+    monkeypatch.setattr(EmbyWatchOnce, "RETRY_DELAYS", (0, 0, 0))
+    p = EmbyWatchOnce()
+    p.init_plugin({"enabled": True, "target": "客厅|abc"})
+    return p, http, factory
+
+
+def test_locks_exact_episode_for_exact_user(setup_plugin):
+    p, http, factory = setup_plugin
+    p.on_playback_stop(event())
+    assert http.get_res.call_args.args[0] == "http://nas:8096/emby/Users/abc/Items/27"
+    http.post_res.assert_called_once_with(
+        "http://nas:8096/emby/Items/27/Tags/Add",
+        json={"Tags": [{"Name": "MP-WatchOnce-abc"}]},
+        allow_redirects=False,
+    )
+    assert factory.call_args.kwargs["headers"]["X-Emby-Token"] == "test-key"
+    assert http.get_res.return_value.close.called and http.post_res.return_value.close.called
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"user": "other"},
+        {"server": "别处"},
+        {"kind": "Movie"},
+        {"kind": "Series"},
+        {"server": None},
+        {"action": "playback.start"},
+        {"channel": "plex"},
+    ],
+)
+def test_ignores_unrelated_events(setup_plugin, kwargs):
+    p, http, _ = setup_plugin
+    p.on_playback_stop(event(**kwargs))
+    http.get_res.assert_not_called()
+    http.post_res.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"UserData": {"Played": False}},
+        {"UserData": {}},
+        {"UserData": {"Played": "true"}},
+        {"Id": "10"},
+        {"Type": "Season"},
+        {"ServerId": "another"},
+        {"TagItems": [{"Name": "MP-WatchOnce-abc"}]},
+        {"Tags": ["MP-WatchOnce-abc"]},
+    ],
+)
+def test_requires_matching_watched_episode_and_missing_tag(setup_plugin, changes):
+    p, http, _ = setup_plugin
+    http.get_res.return_value = response({**EPISODE, **changes})
+    p.on_playback_stop(event())
+    http.post_res.assert_not_called()
+
+
+def test_rechecks_when_history_lags(setup_plugin):
+    p, http, _ = setup_plugin
+    http.get_res.side_effect = [response({**EPISODE, "UserData": {"Played": False}}), response(EPISODE)]
+    p.on_playback_stop(event())
+    assert http.get_res.call_count == 2
+    assert http.post_res.call_count == 1
+
+
+def test_repeated_delivery_after_ambiguous_write(setup_plugin):
+    p, http, _ = setup_plugin
+    tagged = {**EPISODE, "Tags": ["MP-WatchOnce-abc"]}
+    http.get_res.side_effect = [response(EPISODE), response(tagged), response(status=404)]
+    http.post_res.return_value = None
+    p.on_playback_stop(event())
+    p.on_playback_stop(event())
+    assert http.get_res.call_count == 3
+    assert http.post_res.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        {"enabled": False, "target": "客厅|abc"},
+        {"enabled": True},
+        {"enabled": True, "target": "客厅|../abc"},
+    ],
+)
+def test_disabled_and_invalid_config_ignore_events(setup_plugin, config):
+    p, http, _ = setup_plugin
+    p.init_plugin(config)
+    assert not p.get_state()
+    p.on_playback_stop(event())
+    http.get_res.assert_not_called()
+
+
+def test_disabling_during_read_cancels_write(setup_plugin):
+    p, http, _ = setup_plugin
+
+    def stop_and_return(*args, **kwargs):
+        p.stop_service()
+        return response(EPISODE)
+
+    http.get_res.side_effect = stop_and_return
+    p.on_playback_stop(event())
+    http.post_res.assert_not_called()
+
+
+def test_form_lists_users_without_exposing_credentials(setup_plugin):
+    p, http, _ = setup_plugin
+    http.get_res.return_value = response(
+        [
+            {"Id": "abc", "Name": "小明", "Policy": {}},
+            {"Id": "adm", "Name": "admin", "Policy": {"IsAdministrator": True}},
+        ]
+    )
+    form, defaults = p.get_form()
+    assert "客厅|abc" in str(form) and "小明" in str(form)
+    assert "MP-WatchOnce-abc" in str(form)
+    assert "客厅|adm" not in str(form) and "test-key" not in str(form)
+    assert defaults == {"enabled": False, "target": ""}
+
+
+def test_real_emby_form_parser_keeps_raw_episode_id(setup_plugin):
+    """从真实宿主的 Emby 表单解析器进入插件，核对整剧 ID 与集 ID 的差异。"""
+    import json
+
+    from app.modules.emby.emby import Emby
+
+    p, http, _ = setup_plugin
+    # 不配置连接，解析器的可选图片/剧集身份查询将直接跳过。
+    parser = object.__new__(Emby)
+    raw = event().event_data.json_object
+    info = parser.get_webhook_message({"data": json.dumps(raw)}, {})
+    assert info.item_id == "10"
+    info.server_name = "客厅"  # EmbyModule.webhook_parser 从 URL 的 source 填写此字段。
+    p.on_playback_stop(SimpleNamespace(event_data=info))
+    assert http.post_res.call_args.args[0].endswith("/Items/27/Tags/Add")
+
+
+def test_permission_error_does_not_retry_write(setup_plugin):
+    p, http, _ = setup_plugin
+    http.post_res.return_value = response(status=403)
+    p.on_playback_stop(event())
+    assert http.get_res.call_count == http.post_res.call_count == 1
+
+
+def test_sdk_sends_expected_emby_http_requests(monkeypatch):
+    """运行宿主实际 HTTP 编码器，以内存响应验证最终 URL、令牌、JSON 和原有标签。"""
+    import json
+
+    from requests import Response, Session
+
+    cfg = SimpleNamespace(type="emby", config={"host": "https://nas.invalid/media", "apikey": "test-key"})
+    monkeypatch.setattr(
+        plugin_module, "MediaServerHelper", lambda: SimpleNamespace(get_config=lambda name: cfg)
+    )
+    requests_sent = []
+    tags = ["家庭"]
+
+    def exchange(self, request, **kwargs):
+        requests_sent.append((request.method, request.url))
+        assert request.headers["X-Emby-Token"] == "test-key"
+        reply = Response()
+        reply.status_code = 200
+        if request.method == "POST":
+            assert request.headers["Content-Type"] == "application/json"
+            assert json.loads(request.body) == {"Tags": [{"Name": "MP-WatchOnce-abc"}]}
+            tags.append("MP-WatchOnce-abc")
+            reply.status_code = 204
+            reply._content = b""
+        else:
+            reply._content = json.dumps({**EPISODE, "Tags": tags}).encode()
+        reply._content_consumed = True
+        return reply
+
+    monkeypatch.setattr(Session, "send", exchange)
+    p = EmbyWatchOnce()
+    p.init_plugin({"enabled": True, "target": "客厅|abc"})
+    p.on_playback_stop(event())
+    p.on_playback_stop(event())
+    prefix = "https://nas.invalid/media/emby/"
+    assert requests_sent == [
+        ("GET", prefix + "Users/abc/Items/27"),
+        ("POST", prefix + "Items/27/Tags/Add"),
+        ("GET", prefix + "Users/abc/Items/27"),
+    ]
+    assert tags == ["家庭", "MP-WatchOnce-abc"]
