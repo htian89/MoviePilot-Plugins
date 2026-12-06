@@ -135,6 +135,14 @@ class PluginTests(unittest.TestCase):
             {'id': self.plugin._feeds[0]['id'], 'name': 'A'}
         ])
 
+    def test_removed_subscription_remains_in_history_filter(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        feed = self.plugin._feeds[0]
+        self.plugin._store.prepare(feed, {'title': 'previous'}, 'https://example.test/old')
+        self.plugin.init_plugin({'feeds': self.feeds[1:]})
+        self.assertEqual(self.plugin.history_options()['feeds'],
+                         [{'id': 'second', 'name': 'B'}, {'id': 'first', 'name': 'A'}])
+
     def test_adapter_claims_infohash_in_same_store_as_feed_history(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         self.plugin._fetch = lambda feed: [{'title': 'one', 'enclosure': 'https://example.test/one'}]

@@ -66,3 +66,11 @@ test('validation identifies the exact editable fields and blocks invalid submiss
   feed.interval_minutes = 525600
   assert.deepEqual(feedErrors(feed), {})
 })
+
+test('requires a host immediately after the RSS URL scheme', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'existing' }] })
+  for (const invalid of ['https:///missing-host/rss', 'https://?feed=1', 'https://#fragment']) {
+    draft.feeds[0].url = invalid
+    assert.ok(feedErrors(draft.feeds[0]).url, invalid)
+  }
+})

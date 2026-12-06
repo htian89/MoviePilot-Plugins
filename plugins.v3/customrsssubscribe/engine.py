@@ -113,18 +113,24 @@ class HistoryStore:
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         new = not self.path.exists()
-        with self._connection() as connection:
-            # Concurrent first opens may return SQLITE_BUSY immediately when
-            # both try to upgrade their read lock to change the journal mode.
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    connection.execute('PRAGMA journal_mode=WAL')
-                    break
-                except sqlite3.OperationalError as error:
-                    if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
+        # Concurrent openers can encounter SQLITE_BUSY both while switching
+        # journal mode and when starting the schema transaction.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self._initialize_schema()
+                break
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        if new:
+            os.chmod(str(self.path), 0o600)
+
+    def _initialize_schema(self):
+        with self._connection() as connection, connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('BEGIN IMMEDIATE')
             connection.execute('''CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url_hash TEXT NOT NULL UNIQUE,
@@ -151,16 +157,14 @@ class HistoryStore:
             connection.execute('''CREATE TABLE IF NOT EXISTS duplicate_urls (
                 url_hash TEXT PRIMARY KEY, torrent_hash TEXT NOT NULL
             )''')
-        if new:
-            os.chmod(str(self.path), 0o600)
 
     @contextmanager
     def _connection(self):
         connection = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute('PRAGMA busy_timeout=10000')
-        connection.execute('PRAGMA synchronous=FULL')
         try:
+            connection.row_factory = sqlite3.Row
+            connection.execute('PRAGMA busy_timeout=10000')
+            connection.execute('PRAGMA synchronous=FULL')
             yield connection
         finally:
             connection.close()
@@ -287,6 +291,13 @@ class HistoryStore:
             rows = connection.execute('SELECT * FROM downloads' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?',
                                       parameters + [page_size, (page - 1) * page_size]).fetchall()
         return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
+
+    def historical_feeds(self):
+        with self._connection() as connection:
+            rows = connection.execute("""SELECT feed_id, feed_name FROM downloads
+                WHERE id IN (SELECT max(id) FROM downloads GROUP BY feed_id)
+                ORDER BY id DESC""")
+            return [(row['feed_id'], row['feed_name']) for row in rows]
 
     def counts(self):
         with self._connection() as connection:

@@ -168,6 +168,72 @@ class AdapterTests(unittest.TestCase):
             self.adapter().submit(self.feed, {}, URL)
         self.assertEqual(self.qb.added, [])
 
+    def _submit_enclosure(self, enclosure, *, feed_url, site_url, redirects=()):
+        requests = []
+        lookups = []
+        expected_cookie, expected_ua = 'session=fixture', 'fixture browser'
+        site = types.SimpleNamespace(url=site_url, cookie=expected_cookie, ua=expected_ua)
+        class Sites:
+            def get_by_domain(self, domain):
+                lookups.append(domain)
+                return site
+        class HttpClient:
+            def __init__(self, **options):
+                self.options = options
+            def get_res(self, url, *, allow_redirects=True, raise_exception=False):
+                requests.append((url, self.options, allow_redirects))
+                if len(requests) <= len(redirects):
+                    return types.SimpleNamespace(status_code=302, headers={'Location': redirects[len(requests)-1]},
+                                                 content=b'')
+                return types.SimpleNamespace(status_code=200, headers={}, content=b'torrent bytes')
+        dependencies = {
+            'app.db.oper.site': types.SimpleNamespace(SiteOper=Sites),
+            'app.sdk.config': types.SimpleNamespace(settings=types.SimpleNamespace(PROXY=None)),
+            'app.sdk.network': types.SimpleNamespace(RequestUtils=HttpClient),
+        }
+        self.feed['url'] = feed_url
+        with patch.dict(sys.modules, dependencies):
+            self.assertEqual(self.adapter(hash_content=lambda _:HASH).submit(self.feed, {}, enclosure),
+                             ('qb-main', HASH))
+        return requests, lookups
+
+    def test_trusted_private_enclosure_uses_site_cookie_ua_and_tls_per_same_origin_hop(self):
+        requests, lookups = self._submit_enclosure('https://rss.example:443/a', feed_url='https://rss.example/feed',
+            site_url='https://RSS.example/site', redirects=('/download',))
+        self.assertEqual(lookups, ['rss.example'])
+        self.assertEqual([url for url, _, _ in requests], ['https://rss.example:443/a', 'https://rss.example:443/download'])
+        for _, options, redirects_enabled in requests:
+            self.assertEqual(options.get('cookies'), 'session=fixture')
+            self.assertEqual(options.get('ua'), 'fixture browser')
+            self.assertIs(options.get('verify'), True)
+            self.assertFalse(redirects_enabled)
+
+    def test_download_redirect_to_other_host_scheme_or_port_strips_site_credentials(self):
+        for redirect in ('https://cdn.example/b', 'https://rss.example:8443/b', 'http://rss.example/b'):
+            with self.subTest(redirect=redirect):
+                requests, _ = self._submit_enclosure('https://rss.example/a', feed_url='https://rss.example/feed',
+                    site_url='https://rss.example/', redirects=(redirect,))
+                self.assertEqual(len(requests), 2)
+                self.assertFalse(requests[0][2])
+                self.assertEqual(requests[1][0], redirect)
+                self.assertFalse(requests[1][1].get('cookies'))
+                self.assertFalse(requests[1][1].get('ua'))
+
+    def test_enclosure_requires_all_three_https_origins_to_match_before_using_site_secret(self):
+        for enclosure, feed_url, site_url in (
+            ('https://other.example/file', 'https://rss.example/feed', 'https://rss.example'),
+            ('https://rss.example:8443/file', 'https://rss.example/feed', 'https://rss.example'),
+            ('https://rss.example/file', 'https://rss.example/feed', 'https://rss.example:8443'),
+            ('https://rss.example/file', 'https://rss.example/feed', 'http://rss.example'),
+            ('https://rss.example/file', 'http://rss.example/feed', 'https://rss.example'),
+            ('http://rss.example/file', 'http://rss.example/feed', 'http://rss.example'),
+            ('https://any@rss.example/file', 'https://rss.example/feed', 'https://rss.example'),
+        ):
+            with self.subTest(enclosure=enclosure, feed_url=feed_url, site_url=site_url):
+                requests, _ = self._submit_enclosure(enclosure, feed_url=feed_url, site_url=site_url)
+                self.assertFalse(requests[0][1].get('cookies'))
+                self.assertFalse(requests[0][1].get('ua'))
+
     def test_older_host_uses_existing_torrent_helper_for_http_enclosures(self):
         class TorrentHelper:
             @staticmethod

@@ -65,7 +65,7 @@ export function createFeed(downloader = '') {
 }
 
 export function feedHostname(value) {
-  if (!/^https?:\/\//i.test(String(value).trim())) return ''
+  if (!/^https?:\/\/[^/?#\\\s]/i.test(String(value).trim())) return ''
   try { return new URL(value).hostname } catch { return '' }
 }
 

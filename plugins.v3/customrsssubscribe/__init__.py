@@ -16,7 +16,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多RSS自定义订阅'
     plugin_desc = '本插件仅供个人使用，不建议安装。逐条配置 RSS 过滤条件、下载器、标签和分类，按种子哈希跨订阅去重。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.1.0'
+    plugin_version = '1.1.1'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -176,5 +176,9 @@ class CustomRssSubscribe(_PluginBase):
         return []
 
     def history_options(self, _user: Any = Depends(get_current_active_superuser)):
-        return {'feeds': [{'id': feed['id'], 'name': feed['name']} for feed in self._feeds],
+        names = {feed['id']: feed['name'] for feed in self._feeds}
+        if self._store is not None:
+            for feed_id, name in self._store.historical_feeds():
+                names.setdefault(feed_id, name)
+        return {'feeds': [{'id': key, 'name': name} for key, name in names.items()],
                 'query': self._history_query}

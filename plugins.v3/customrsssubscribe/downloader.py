@@ -5,7 +5,7 @@ from pathlib import Path
 import posixpath
 import re
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from .engine import SubmissionRejected
 
@@ -36,11 +36,44 @@ def _torrent_hash(content):
                  and (not v2_hash or value != v2_hash[:40])), v2_hash)
 
 
-def _fetch_content(url, proxy):
+def _https_origin(url):
+    if not isinstance(url, str) or re.search(r'[\\\x00-\x20]', url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != 'https' or not parts.hostname or parts.username is not None or '%' in parts.netloc:
+            return None
+        return parts.hostname, 443 if parts.port is None else parts.port
+    except ValueError:
+        return None
+
+
+def _fetch_content(url, proxy, feed_url=None):
     from app.sdk.config import settings
     from app.sdk.network import RequestUtils
-    response = RequestUtils(timeout=30, proxies=settings.PROXY if proxy else None).get_res(
-        url=url, raise_exception=True)
+
+    options = {'timeout': 30, 'proxies': settings.PROXY if proxy else None}
+    trusted = _https_origin(feed_url)
+    site_options = {}
+    if trusted and _https_origin(url) == trusted:
+        from app.db.oper.site import SiteOper
+        site = SiteOper().get_by_domain(trusted[0])
+        if site and _https_origin(site.url) == trusted and (site.cookie or site.ua):
+            site_options = {'cookies': site.cookie, 'ua': site.ua, 'verify': True}
+
+    # Requests cookies constructed from a string have no domain restriction.
+    # Inspect each authenticated redirect before sending another GET.
+    for _ in range(31):
+        request = RequestUtils(**options, **site_options)
+        response = request.get_res(url=url, allow_redirects=not site_options, raise_exception=True)
+        if (not site_options or response is None or response.status_code not in (301, 302, 303, 307, 308)
+                or not response.headers.get('Location')):
+            break
+        url = urljoin(url, response.headers['Location'])
+        if _https_origin(url) != trusted:
+            site_options = {}
+    else:
+        raise SubmissionRejected('种子链接重定向次数过多，未提交下载器')
     if response is None or response.status_code != 200 or not response.content:
         raise SubmissionRejected('未能取得有效种子内容，未提交下载器')
     if len(response.content) > 20 * 1024 * 1024:
@@ -59,7 +92,7 @@ def _same_path(actual, wanted):
 class DownloaderAdapter:
     def __init__(self, service_helper, fetch_content=None, hash_content=None):
         self.services = service_helper
-        self.fetch_content = fetch_content or _fetch_content
+        self.fetch_content = fetch_content
         self.hash_content = hash_content or _torrent_hash
 
     def submit(self, feed, item, url, *, claim_hash=None):
@@ -81,6 +114,8 @@ class DownloaderAdapter:
                 raise ValueError
             if urlsplit(url).scheme.lower() == 'magnet':
                 content = 'magnet:' + url.split(':', 1)[1]
+            elif self.fetch_content is None:
+                content = _fetch_content(url, feed.get('proxy', False), feed.get('url'))
             else:
                 content = self.fetch_content(url, feed.get('proxy', False))
             identity = self.hash_content(content)
