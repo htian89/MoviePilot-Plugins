@@ -64,6 +64,7 @@ def setup_plugin(monkeypatch):
     http.post_res.return_value = response(status=204)
     monkeypatch.setattr(EmbyWatchOnce, "RETRY_DELAYS", (0, 0, 0))
     p = EmbyWatchOnce()
+    p.save_data("unlocked_plays", {})
     p.init_plugin({"enabled": True, "target": "客厅|abc"})
     return p, http, factory
 
@@ -171,26 +172,46 @@ def test_disabling_during_read_cancels_write(setup_plugin):
     http.post_res.assert_not_called()
 
 
-def test_form_lists_enabled_users_including_admins_without_exposing_credentials(setup_plugin):
+def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
+    import json
+
     p, http, _ = setup_plugin
+    p.update_config({})
+    servers = plugin_module.MediaServerHelper().get_configs()
+    servers["Plex"] = SimpleNamespace(type="plex", config={"host": "plex", "apikey": "private"})
+    servers["Jellyfin"] = SimpleNamespace(type="jellyfin", config={"host": "jellyfin", "apikey": "private"})
     http.get_res.return_value = response(
         [
             {"Id": "abc", "Name": "小明", "Policy": {}},
             {"Id": "adm", "Name": "admin", "Policy": {"IsAdministrator": True}},
             {"Id": "off", "Name": "inactive", "Policy": {"IsDisabled": True}},
-            {"Id": "oldadm", "Name": "former admin", "Policy": {"IsAdministrator": True, "IsDisabled": True}},
         ]
     )
     form, defaults = p.get_form()
-    select = next(f["props"] for f in form[0]["content"] if f["props"].get("model") == "target")
-    assert {item["value"]: item["title"] for item in select["items"]} == {
-        "客厅|abc": "客厅 / 小明 · MP-WatchOnce-abc",
-        "客厅|adm": "客厅 / admin（管理员） · MP-WatchOnce-adm",
+    fields = form[0]["content"]
+    servers_field, users_field, rules_field = [f["props"] for f in fields if f["component"] == "VSelect"]
+    assert servers_field["items"] == ["客厅"]
+    assert servers_field["multiple"] and users_field["multiple"]
+    assert users_field["model"] == "target"
+    assert rules_field["model"] == "completion_mode"
+    assert {i["value"] for i in rules_field["items"]} == {"watched", "progress"}
+    options, _ = json.JSONDecoder().raw_decode(users_field["items"][2:].lstrip())
+    assert {item["value"]: item["title"] for item in options} == {
+        "客厅|abc": "客厅 / 小明",
+        "客厅|adm": "客厅 / admin",
     }
-    assert "test-key" not in str(form)
-    assert select["multiple"] is True
-    assert defaults == {"enabled": False, "target": [], "delay_minutes": 0}
-    assert any(f["props"].get("model") == "delay_minutes" for f in form[0]["content"])
+    assert "private" not in str(form) and "test-key" not in str(form)
+    assert http.get_res.call_count == 1
+    assert defaults == {
+        "enabled": False, "servers": [], "target": [], "delay_minutes": 0, "notify": False,
+        "completion_mode": "watched", "progress_percent": 90, "required_plays": 1,
+    }
+    by_model = {f["props"].get("model"): f["props"] for f in fields}
+    assert by_model["progress_percent"]["min"] == 1 and by_model["progress_percent"]["max"] == 100
+    assert by_model["required_plays"]["min"] == by_model["required_plays"]["step"] == 1
+    assert by_model["notify"]["label"] == "发送消息通知" and "恢复播放" in by_model["notify"]["hint"]
+    assert "delay_minutes" in by_model
+    assert "item.markplayed" in str(form) and "播放停止" in str(form)
 
 
 def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
@@ -217,13 +238,21 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
         assert field["model-value"] == "MP-WatchOnce-abc"
         value = json.dumps(f"{server}|abc", ensure_ascii=False)
         assert field["v-show"] == f"Array.isArray(target) && target.includes({value})"
+        assert field["class"] == "my-2"
 
 
 def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plugin):
+    import json
+
     p, http, _ = setup_plugin
     p.update_config({"target": ["客厅|abc"], "enabled": False})
     http.get_res.return_value = response(status=503)
-    fields = p.get_form()[0][0]["content"]
+    form, defaults = p.get_form()
+    fields = form[0]["content"]
+    assert defaults["servers"] == ["客厅"]
+    select = next(f["props"] for f in fields if f["props"].get("model") == "target")
+    options, _ = json.JSONDecoder().raw_decode(select["items"][2:].lstrip())
+    assert [(item["title"], item["value"]) for item in options] == [("客厅 / abc", "客厅|abc")]
     tag, = [f["props"] for f in fields if f["props"].get("readonly")]
     assert "客厅" in tag["label"] and "abc" in tag["label"]
     assert tag["model-value"] == "MP-WatchOnce-abc"
@@ -338,7 +367,7 @@ def test_old_config_migrates_even_if_disabled(setup_plugin):
     p, _, _ = setup_plugin
     old = {"enabled": False, "target": "客厅|abc", "other": 1}
     p.init_plugin(old)
-    assert p.get_config() == {**old, "target": ["客厅|abc"]}
+    assert p.get_config() == {**old, "target": ["客厅|abc"], "servers": ["客厅"]}
     assert not p.get_state()
 
 
@@ -787,3 +816,193 @@ def test_replay_handles_already_unlocked_record_without_resetting_progress(repla
     assert p.replay(p.get_data("history")[0]["record_id"])["success"]
     assert not writes
     assert len(p.get_data("history")) == 1
+
+
+def play(session, percent, **kwargs):
+    message = event(**kwargs)
+    raw = message.event_data.json_object
+    raw["PlaybackInfo"] = {"PlaySessionId": session, "PositionTicks": percent}
+    raw["Item"]["RunTimeTicks"] = 100
+    return message
+
+
+@pytest.fixture
+def counted(setup_plugin):
+    p, http, _ = setup_plugin
+    config = {"enabled": True, "servers": ["客厅"], "target": ["客厅|abc", "客厅|def"],
+              "completion_mode": "progress", "progress_percent": "80", "required_plays": "2"}
+    p.save_data("completions", {})
+    p.init_plugin(config)
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": False}})
+    yield p, http, config
+    p.init_plugin({"enabled": False})
+
+
+def test_counted_sessions_survive_restart_and_scope_per_account(counted):
+    p, http, config = counted
+    p.on_playback_stop(play("early", 79))
+    p.on_playback_stop(play("one", 80))
+    p.on_playback_stop(play("two", 90, user="def"))
+    p.stop_service()
+    p = EmbyWatchOnce()
+    p.init_plugin(config)
+    p.on_playback_stop(play("one", 81))
+    http.post_res.assert_not_called()
+    p.on_playback_stop(play("two", 80))
+    p.on_playback_stop(play("three", 82, user="def"))
+    assert [c.kwargs["json"]["Tags"][0]["Name"] for c in http.post_res.call_args_list] == [
+        "MP-WatchOnce-abc", "MP-WatchOnce-def"]
+
+
+@pytest.mark.parametrize("mode", ["watched", "progress"])
+def test_watched_is_full_progress_but_short_replay_does_not_increment(counted, mode):
+    p, http, config = counted
+    p.init_plugin({**config, "completion_mode": mode})
+    http.get_res.return_value = response(EPISODE)
+    p.on_playback_stop(play("one", 20))  # 已看计作 100%
+    p.on_playback_stop(play("two", 10))  # 已看状态仍在，短暂重播
+    http.post_res.assert_not_called()
+    last = play("three", 91)
+    last.event_data.json_object["PlaybackInfo"]["PlayedToCompletion"] = True
+    p.on_playback_stop(last)
+    http.post_res.assert_called_once()
+
+
+def test_manual_watched_notification_and_retry(counted):
+    p, http, config = counted
+    p.init_plugin({**config, "required_plays": 1})
+    p.on_playback_stop(play("manual", 0, action="item.markplayed"))
+    http.post_res.assert_not_called()
+    http.get_res.return_value = response(EPISODE)
+    p.on_playback_stop(play("manual", 0, action="item.markplayed"))
+    http.post_res.assert_called_once()
+
+
+def test_only_configured_server_can_process_events(counted):
+    p, http, config = counted
+    p.init_plugin({**config, "servers": [], "required_plays": 1})
+    p.on_playback_stop(play("other", 100))
+    assert not p.get_state()
+    http.get_res.assert_not_called()
+
+
+def test_progress_only_delay_starts_at_second_completion_and_survives_restart(delayed, monkeypatch):
+    p, http, config, clock, timers = delayed
+    config = {**config, "completion_mode": "progress", "progress_percent": 85, "required_plays": 2, "notify": True}
+    notify = Mock()
+    monkeypatch.setattr(EmbyWatchOnce, "post_message", notify)
+    p.init_plugin(config)
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": False}})
+    p.on_playback_stop(play("first", 85))
+    assert not timers
+    clock.return_value += 10
+    p.on_playback_stop(play("second", 86))
+    assert timers[-1].interval == 120
+    p.stop_service()
+    p = EmbyWatchOnce()
+    p.init_plugin(config)
+    p.on_playback_stop(play("second", 86))
+    notify.assert_not_called()
+    clock.return_value += 120
+    fire(timers[-1])
+    http.post_res.assert_called_once()
+    notify.assert_called_once()
+    assert p.get_data("pending") == []
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_configured_notification_for_successful_replay(replay_case, enabled, monkeypatch):
+    p, _, _, config = replay_case
+    p.init_plugin({**config, "notify": enabled})
+    notify = Mock(side_effect=RuntimeError("channel unavailable"))
+    monkeypatch.setattr(p, "post_message", notify)
+    rid = p.get_data("history")[0]["record_id"]
+    assert p.replay(rid)["success"]
+    assert p.replay(rid)["success"]
+    assert notify.call_count == int(enabled)
+
+
+@pytest.mark.parametrize("required", [1, 2])
+def test_old_stop_after_replay_cannot_count_in_new_cycle(replay_case, required):
+    p, state, writes, config = replay_case
+    config = {**config, "completion_mode": "progress", "progress_percent": 80, "required_plays": required}
+    p.init_plugin(config)
+    p.replay(p.get_data("history")[0]["record_id"])  # 从未看开始
+    for i in range(required):
+        p.on_playback_stop(play(f"old-{i}", 90))
+    assert writes[-1] == "Items/27/Tags/Add"
+    p.replay(p.get_data("history")[0]["record_id"])
+    n = len(writes)
+    p.stop_service()
+    p = EmbyWatchOnce()
+    p.init_plugin(config)
+    for i in range(required):
+        p.on_playback_stop(play(f"old-{i}", 90))
+    for i in range(required - 1):
+        p.on_playback_stop(play(f"new-{i}", 80))
+    assert len(writes) == n
+    assert state["played"] is False
+    p.on_playback_stop(play("new-final", 80))
+    assert writes[n:] == ["Items/27/Tags/Add"]
+
+
+@pytest.mark.parametrize("mode", ["progress", "watched"])
+def test_new_play_count_on_short_replay_is_not_another_completion(counted, mode):
+    p, http, config = counted
+    p.init_plugin({**config, "completion_mode": mode})
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": True, "PlayCount": 1}})
+    p.on_playback_stop(play("full", 100))
+    http.get_res.return_value = response({**EPISODE, "UserData": {"Played": True, "PlayCount": 2}})
+    p.on_playback_stop(play("early-exit", 5))
+    http.post_res.assert_not_called()
+    p.on_playback_stop(play("full-again", 100))
+    http.post_res.assert_called_once()
+
+
+def test_snapshot_progress_can_cross_threshold_again_after_a_short_session(counted):
+    p, http, _ = counted
+    for session, value in [("one", 85), ("still-high", 85), ("restarted", 20), ("two", 92)]:
+        message = event()
+        raw = message.event_data.json_object
+        raw["PlaybackInfo"] = {"PlaySessionId": session}
+        raw["Item"]["UserData"] = {"Played": False, "PlayedPercentage": value}
+        http.get_res.return_value = response({**EPISODE, "UserData": raw["Item"]["UserData"]})
+        p.on_playback_stop(message)
+        if session != "two":
+            http.post_res.assert_not_called()
+    http.post_res.assert_called_once()
+
+
+def test_unidentified_rewatch_can_use_new_authoritative_watched_state(replay_case):
+    p, state, writes, _ = replay_case
+    p.replay(p.get_data("history")[0]["record_id"])
+    state["played"] = True
+    p.on_playback_stop(event())
+    p.replay(p.get_data("history")[0]["record_id"])
+    n = len(writes)
+    p.on_playback_stop(event())
+    assert len(writes) == n
+    state["played"] = True
+    p.on_playback_stop(event())
+    assert writes[n:] == ["Items/27/Tags/Add"]
+
+
+def test_unknown_notification_cannot_increment_when_live_playcount_changes(counted):
+    p, http, _ = counted
+    notice = play("", 82)
+    for count in (1, 2):
+        http.get_res.return_value = response({**EPISODE, "UserData": {"Played": False, "PlayCount": count}})
+        p.on_playback_stop(notice)
+    http.post_res.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    {"required_plays": 0}, {"required_plays": 1.5}, {"progress_percent": 101},
+    {"progress_percent": "nan"}, {"completion_mode": "unknown"},
+])
+def test_invalid_completion_rule_does_not_block(counted, changes):
+    p, http, config = counted
+    p.init_plugin({**config, **changes})
+    p.on_playback_stop(play("test", 100))
+    assert not p.get_state()
+    http.get_res.assert_not_called()
