@@ -255,19 +255,25 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
     assert "保存" in str(guides[0]) and "item.markplayed" in str(guides[1])
     assert guides[0]["props"]["v-show"] == "Array.isArray(target) && target.length > 0"
     assert all(not guide["props"].get("open") for guide in guides)
-    rows = [n for n in emby["content"] if any(c.get("props", {}).get("readonly") for c in n.get("content", []))]
+    rows = [n for n in emby["content"] if any(c.get("props", {}).get("readonly") for c in form_nodes([n]))]
     assert len(rows) == 2
     for row, server, name, page, server_id in zip(
         rows, ["客厅", second], ["小明", "小华"],
         ["http://nas:8096/web/index.html", "https://media.example:8443/reverse/web/index.html"],
         ["server-A", "server-B"], strict=True,
     ):
-        field, caption = row["content"]
+        nodes = list(form_nodes([row]))
+        field, = [n for n in nodes if n.get("props", {}).get("readonly")]
+        copy, = [n for n in nodes if n.get("text") == "复制"]
+        assert copy["props"]["type"] == "button" and copy["props"]["onClick"]
         assert server in field["props"]["label"] and name in field["props"]["label"]
         assert field["props"]["model-value"] == "MP-WatchOnce-abc"
         value = json.dumps(f"{server}|abc", ensure_ascii=False)
         assert row["props"]["v-show"] == f"Array.isArray(target) && target.includes({value})"
-        link, = [node for node in form_nodes([caption]) if node["component"] == "a"]
+        dialog, = [n for n in nodes if n["component"] == "dialog"]
+        assert server in str(dialog) and name in str(dialog)
+        link, = [node for node in nodes if node["component"] == "a"]
+        assert link in list(form_nodes([dialog]))
         assert link["text"] == link["props"]["href"] == f"{page}#!/users/user?userId=abc&tab=parentalcontrol&serverId={server_id}"
         assert link["props"]["target"] == "_blank" and "noopener" in link["props"]["rel"].split()
     assert "private-pass" not in str(emby) and "private-key" not in str(emby)

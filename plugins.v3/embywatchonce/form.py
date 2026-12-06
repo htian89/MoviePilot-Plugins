@@ -31,36 +31,87 @@ def emby_web_app(config: dict) -> str:
     return ""
 
 
+# FormRender 将事件处理器作为 JavaScript 执行。复制状态只属于当前弹框。
+_COPY_TAG = """async event => {
+    const dialog = event.currentTarget.closest('[data-tag-row]').querySelector('dialog');
+    const tag = dialog.querySelector('code');
+    const status = document.createTextNode('正在复制屏蔽标签…');
+    dialog.querySelector('[role="status"]').replaceChildren(status);
+    dialog.showModal();
+    try {
+        await navigator.clipboard.writeText(tag.textContent);
+    } catch {
+        if (!dialog.open || !status.isConnected) return;
+        // 局域网 HTTP 页面通常没有 Clipboard API，可直接复制弹框中选中的标签。
+        const selection = window.getSelection();
+        selection.selectAllChildren(tag);
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch {}
+        if (!copied) {
+            status.data = '请手动复制下方屏蔽标签';
+            return;
+        }
+        selection.removeAllRanges();
+    }
+    status.data = '屏蔽标签已复制';
+}"""
+
+
 def _tag_row(account: dict, web_app: str, tag_for_user: Callable[[str], str]) -> dict:
     value = account["value"]
     uid = value.rpartition("|")[2]
-    children = [{
-        "component": "VTextField",
-        "props": {
-            "label": f"屏蔽标签 · {account['title']}", "model-value": tag_for_user(uid),
-            "readonly": True, "hide-details": True, "mobile-layout": False,
-        },
-    }]
-    caption = {"component": "p", "props": {"class": "mt-2 text-body-2 text-break"}}
+    title = account["title"]
+    tag = tag_for_user(uid)
     if web_app:
         params = {"userId": uid, "tab": "parentalcontrol"}
         if account.get("serverId"):
             params["serverId"] = account["serverId"]
         href = f"{web_app}#!/users/user?{urlencode(params)}"
-        caption["content"] = [
-            {"component": "span", "text": "Emby 家长控制："},
-            {"component": "a", "props": {
+        destination = {
+            "component": "a", "text": href, "props": {
                 "href": href, "target": "_blank", "rel": "noopener noreferrer",
-                "aria-label": f"打开 {account['title']} 的家长控制（新标签页）",
-            }, "text": href},
-        ]
+                "aria-label": f"打开 {title} 的家长控制（新标签页）",
+            },
+        }
     else:
-        caption["text"] = "此服务器没有可用地址，请从 Emby 控制台进入该账号的家长控制。"
-    children.append(caption)
+        destination = {"component": "p", "text": "此服务器没有可用地址，请从 Emby 控制台进入该账号的家长控制。"}
+    controls = {
+        "component": "div", "props": {"class": "d-flex align-center ga-2"},
+        "content": [
+            {"component": "VTextField", "props": {
+                "label": f"屏蔽标签 · {title}", "model-value": tag,
+                "readonly": True, "hide-details": True, "mobile-layout": False, "style": {"minWidth": "0"},
+            }},
+            {"component": "VBtn", "text": "复制", "props": {
+                "type": "button", "variant": "tonal", "color": "primary", "class": "flex-shrink-0",
+                "aria-label": f"复制 {title} 的屏蔽标签", "aria-haspopup": "dialog", "onClick": _COPY_TAG,
+            }},
+        ],
+    }
+    dialog = {
+        "component": "dialog", "props": {
+            "aria-label": f"{title} 的屏蔽标签", "class": "bg-surface rounded-lg elevation-12 pa-5",
+            "style": {"margin": "auto", "width": "min(28rem, calc(100% - 2rem))", "border": "0", "overflowWrap": "anywhere"},
+            "onKeydown": "event => { if (event.key === 'Escape') event.stopPropagation(); }",
+        },
+        "content": [
+            {"component": "h4", "props": {"role": "status", "class": "text-h6"}, "text": "正在复制屏蔽标签…"},
+            {"component": "p", "props": {"class": "mt-2"}, "text": f"请将屏蔽标签添加到「{title}」的 Emby 家长控制页面。"},
+            {"component": "code", "props": {"class": "d-block my-3", "style": {"userSelect": "all"}}, "text": tag},
+            destination,
+            {"component": "div", "props": {"class": "d-flex justify-end mt-4"}, "content": [
+                {"component": "VBtn", "text": "关闭", "props": {
+                    "type": "button", "variant": "text", "onClick": "event => event.currentTarget.closest('dialog').close()",
+                }},
+            ]},
+        ],
+    }
     return {
-        "component": "div",
-        "props": {"v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})"},
-        "content": children,
+        "component": "div", "props": {
+            "data-tag-row": "",
+            "v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})",
+        },
+        "content": [controls, dialog],
     }
 
 
@@ -232,8 +283,8 @@ def configuration_form(
     )
     tag_guide = _setup_guide(
         "设置账号屏蔽标签",
-        "用 Emby 管理员账号打开下方标签对应的家长控制链接，也可从「控制台 → 用户 → 对应账号 → 家长控制」进入。",
-        "在「标签限制模式」选择「屏蔽带有这些标签的项目」，复制下方该账号的完整标签，添加后保存。",
+        "点击对应账号屏蔽标签右侧的「复制」，用 Emby 管理员账号打开弹框中的家长控制链接。",
+        "在「标签限制模式」选择「屏蔽带有这些标签的项目」，粘贴该账号的屏蔽标签并保存。",
         "如果列表中找不到标签，可先在该账号已看完的电影或单集的「编辑元数据 → 标签」中添加。",
     )
     tag_guide["props"]["v-show"] = "Array.isArray(target) && target.length > 0"

@@ -3,7 +3,7 @@
     "name": "Emby 影视防重播",
     "description": "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。",
     "labels": "Emby,媒体库",
-    "version": "1.5.3",
+    "version": "1.5.4",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.5.4": "只读屏蔽标签支持一键复制，复制后弹框提示并提供对应账号的 Emby 家长控制链接。",
       "v1.5.3": "启用开关更名为「启用插件」，每个账号的屏蔽标签下方显示该账号在对应 Emby 服务器的家长控制链接。",
       "v1.5.2": "配置页按适用账号、播放规则、Emby 端设置分组。宽屏并排显示关联选项，小屏单列显示。账号标签直接展示，家长控制与 Webhook 步骤可展开查看。",
       "v1.5.1": "并排显示启用和通知开关，调整配置项间距。完成次数更名为「允许播放次数」，统一播放完成条件和屏蔽延迟等名称。",
