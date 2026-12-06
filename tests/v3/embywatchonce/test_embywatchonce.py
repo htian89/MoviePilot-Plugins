@@ -274,7 +274,10 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
         assert server in str(dialog) and name in str(dialog)
         link, = [node for node in nodes if node["component"] == "a"]
         assert link in list(form_nodes([dialog]))
-        assert link["text"] == link["props"]["href"] == f"{page}#!/users/user?userId=abc&tab=parentalcontrol&serverId={server_id}"
+        href = f"{page}#!/users/user?userId=abc&tab=parentalcontrol&serverId={server_id}"
+        assert link["props"]["href"] == href
+        visible_text = [n.get("text") for n in form_nodes([link])]
+        assert href in visible_text and any("打开家长控制页面" in (text or "") for text in visible_text)
         assert link["props"]["target"] == "_blank" and "noopener" in link["props"]["rel"].split()
     assert "private-pass" not in str(emby) and "private-key" not in str(emby)
 

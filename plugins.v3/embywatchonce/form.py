@@ -68,10 +68,19 @@ def _tag_row(account: dict, web_app: str, tag_for_user: Callable[[str], str]) ->
             params["serverId"] = account["serverId"]
         href = f"{web_app}#!/users/user?{urlencode(params)}"
         destination = {
-            "component": "a", "text": href, "props": {
+            "component": "a", "props": {
                 "href": href, "target": "_blank", "rel": "noopener noreferrer",
-                "aria-label": f"打开 {title} 的家长控制（新标签页）",
+                "aria-label": f"打开家长控制页面（{title}，新标签页）",
+                "class": "d-block rounded-lg px-3 py-2 text-primary text-decoration-none",
+                "style": {"border": "1px solid currentColor", "outlineOffset": "2px"},
             },
+            "content": [
+                {"component": "span", "props": {"class": "d-block font-weight-bold"}, "text": "打开家长控制页面 ↗"},
+                {"component": "span", "props": {
+                    "class": "d-block mt-1 text-body-2 text-decoration-underline",
+                    "style": {"textUnderlineOffset": "0.15em"},
+                }, "text": href},
+            ],
         }
     else:
         destination = {"component": "p", "text": "此服务器没有可用地址，请从 Emby 控制台进入该账号的家长控制。"}
@@ -283,7 +292,7 @@ def configuration_form(
     )
     tag_guide = _setup_guide(
         "设置账号屏蔽标签",
-        "点击对应账号屏蔽标签右侧的「复制」，用 Emby 管理员账号打开弹框中的家长控制链接。",
+        "点击对应账号屏蔽标签右侧的「复制」，再点击弹框中的「打开家长控制页面」，使用 Emby 管理员账号登录。",
         "在「标签限制模式」选择「屏蔽带有这些标签的项目」，粘贴该账号的屏蔽标签并保存。",
         "如果列表中找不到标签，可先在该账号已看完的电影或单集的「编辑元数据 → 标签」中添加。",
     )
