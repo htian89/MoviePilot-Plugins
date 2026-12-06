@@ -1,9 +1,9 @@
 {
   "EmbyWatchOnce": {
     "name": "Emby 影视防重播",
-    "description": "指定用户看完一集后，自动为该集添加专属屏蔽标签。",
+    "description": "限制指定用户重播已看完的电影和电视剧单集，中途退出可续播。",
     "labels": "Emby,媒体库",
-    "version": "1.0.1",
+    "version": "1.1.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.1.0": "新增电影防重播，与电视剧单集共用已配置的目标用户和专属标签。",
       "v1.0.1": "插件更名为 Emby 影视防重播。",
       "v1.0.0": "通过播放停止通知核对用户已看状态，按单集追加用户专属标签。"
     }

@@ -1,4 +1,4 @@
-"""用真实的 MoviePilot V3 事件模型测试单集限播，只替换 Emby HTTP 传输。"""
+"""用真实的 MoviePilot V3 事件模型测试电影与剧集防重播，只替换 Emby HTTP 传输。"""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -25,21 +25,27 @@ def response(data=None, status=200):
 
 
 def event(*, user="abc", server="客厅", kind="Episode", action="playback.stop", channel="emby"):
+    item_id = "51" if kind == "Movie" else "27"
     raw = {
         "Event": action,
         "User": {"Id": user},
         "Item": {
             "Type": kind,
-            "Id": "27",
-            "SeriesId": "10",
+            "Id": item_id,
             "ServerId": "nas1",
             "UserData": {"Played": True},
         },
     }
-    # 宿主的 item_id 是整剧 ID，episode_id 是集号，两者均不能用于写标签。
+    if kind == "Episode":
+        raw["Item"].update(SeriesId="10", IndexNumber=4)
+    # 剧集的通用 item_id 指向整剧，电影的通用 item_id 则指向电影本身。
     return SimpleNamespace(
         event_data=WebhookEventInfo(
-            event=action, channel=channel, server_name=server, item_id="10", episode_id="4", json_object=raw
+            event=action,
+            channel=channel,
+            server_name=server,
+            item_id=raw["Item"].get("SeriesId", item_id),
+            json_object=raw,
         )
     )
 
@@ -80,8 +86,10 @@ def test_locks_exact_episode_for_exact_user(setup_plugin):
     [
         {"user": "other"},
         {"server": "别处"},
-        {"kind": "Movie"},
+        {"kind": "Trailer"},
         {"kind": "Series"},
+        {"kind": "Season"},
+        {"kind": "Movie", "user": "other"},
         {"server": None},
         {"action": "playback.start"},
         {"channel": "plex"},
@@ -102,6 +110,7 @@ def test_ignores_unrelated_events(setup_plugin, kwargs):
         {"UserData": {"Played": "true"}},
         {"Id": "10"},
         {"Type": "Season"},
+        {"Type": "Movie"},
         {"ServerId": "another"},
         {"TagItems": [{"Name": "MP-WatchOnce-abc"}]},
         {"Tags": ["MP-WatchOnce-abc"]},
@@ -177,8 +186,9 @@ def test_form_lists_users_without_exposing_credentials(setup_plugin):
     assert defaults == {"enabled": False, "target": ""}
 
 
-def test_real_emby_form_parser_keeps_raw_episode_id(setup_plugin):
-    """从真实宿主的 Emby 表单解析器进入插件，核对整剧 ID 与集 ID 的差异。"""
+@pytest.mark.parametrize("kind,item_id,parsed_id", [("Episode", "27", "10"), ("Movie", "51", "51")])
+def test_real_emby_form_parser_locks_only_the_played_item(setup_plugin, kind, item_id, parsed_id):
+    """从宿主的 Emby 表单解析器进入插件，只锁定已看的电影或具体单集。"""
     import json
 
     from app.modules.emby.emby import Emby
@@ -186,12 +196,34 @@ def test_real_emby_form_parser_keeps_raw_episode_id(setup_plugin):
     p, http, _ = setup_plugin
     # 不配置连接，解析器的可选图片/剧集身份查询将直接跳过。
     parser = object.__new__(Emby)
-    raw = event().event_data.json_object
+    raw = event(kind=kind).event_data.json_object
+    http.get_res.return_value = response({**EPISODE, "Id": item_id, "Type": kind})
     info = parser.get_webhook_message({"data": json.dumps(raw)}, {})
-    assert info.item_id == "10"
+    assert info.item_id == parsed_id
     info.server_name = "客厅"  # EmbyModule.webhook_parser 从 URL 的 source 填写此字段。
     p.on_playback_stop(SimpleNamespace(event_data=info))
-    assert http.post_res.call_args.args[0].endswith("/Items/27/Tags/Add")
+    assert http.get_res.call_args.args[0].endswith(f"/Users/abc/Items/{item_id}")
+    http.post_res.assert_called_once_with(
+        f"http://nas:8096/emby/Items/{item_id}/Tags/Add",
+        json={"Tags": [{"Name": "MP-WatchOnce-abc"}]},
+        allow_redirects=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"UserData": {"Played": False, "PlaybackPositionTicks": 75000000}},
+        {"Type": "Episode"},
+        {"TagItems": [{"Name": "MP-WatchOnce-abc"}]},
+    ],
+)
+def test_movie_must_be_watched_match_type_and_lack_tag(setup_plugin, changes):
+    p, http, _ = setup_plugin
+    http.get_res.return_value = response({**EPISODE, "Id": "51", "Type": "Movie", **changes})
+    p.on_playback_stop(event(kind="Movie"))
+    assert http.get_res.called
+    http.post_res.assert_not_called()
 
 
 def test_permission_error_does_not_retry_write(setup_plugin):

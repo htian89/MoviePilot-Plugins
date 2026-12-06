@@ -1,4 +1,4 @@
-"""根据 Emby 用户的已看状态，为刚看完的单集追加该用户的专属标签。"""
+"""根据 Emby 用户的已看状态，为刚看完的电影或单集追加该用户的专属标签。"""
 
 import re
 from dataclasses import dataclass, field
@@ -78,9 +78,9 @@ class EmbyWatchOnce(_PluginBase):
     """监听播放停止事件，确认用户看完后由 Emby 家长控制限制重播。"""
 
     plugin_name = "Emby 影视防重播"
-    plugin_desc = "指定用户看完一集后，自动为该集添加专属屏蔽标签。"
+    plugin_desc = "限制指定用户重播已看完的电影和电视剧单集，中途退出可续播。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -116,7 +116,7 @@ class EmbyWatchOnce(_PluginBase):
 
     @eventmanager.register(EventType.WebhookMessage)
     def on_playback_stop(self, event: Event):
-        """仅接受目标服务器的目标用户发出的单集停止事件。"""
+        """仅处理目标用户在指定服务器停止播放电影或单集的事件。"""
         target = self._target
         info = getattr(event, "event_data", None)
         if not target or not info or info.channel != "emby" or info.server_name != target.server:
@@ -127,10 +127,10 @@ class EmbyWatchOnce(_PluginBase):
         user, item = raw.get("User"), raw.get("Item")
         if not isinstance(user, dict) or _identifier(user.get("Id")) != target.user:
             return
-        if not isinstance(item, dict) or item.get("Type") != "Episode":
+        if not isinstance(item, dict) or item.get("Type") not in ("Movie", "Episode"):
             return
-        episode = _identifier(item.get("Id"))
-        if not episode:
+        item_id = _identifier(item.get("Id"))
+        if not item_id:
             return
         client = _Emby.from_config(MediaServerHelper().get_config(target.server))
         if not client:
@@ -145,30 +145,32 @@ class EmbyWatchOnce(_PluginBase):
                 with self._lock:
                     if target.stopped.is_set():
                         return
-                    if self._check_episode(client, target, episode, item.get("ServerId")):
+                    if self._check_item(client, target, item_id, item["Type"], item.get("ServerId")):
                         return
             except _EmbyError as err:
                 transient = err.status in (0, 408, 429) or err.status >= 500
                 if not transient or attempt == len(self.RETRY_DELAYS) - 1:
-                    logger.warning(f"影视防重播处理失败（{target.server}，单集 {episode}）：{err}")
+                    logger.warning(f"影视防重播处理失败（{target.server}，条目 {item_id}）：{err}")
                     return
             except ValueError:
-                logger.warning(f"影视防重播收到无效的 Emby 响应（{target.server}，单集 {episode}）")
+                logger.warning(f"影视防重播收到无效的 Emby 响应（{target.server}，条目 {item_id}）")
                 return
 
     @staticmethod
-    def _check_episode(client: _Emby, target: _Target, episode: str, server_id: str | None) -> bool:
-        """按用户读取单集。返回 False 表示可能需要等待 Emby 写入播放进度。"""
+    def _check_item(
+        client: _Emby, target: _Target, item_id: str, item_type: str, server_id: str | None
+    ) -> bool:
+        """核对条目身份和用户已看状态。返回 False 时应稍后重查播放进度。"""
         try:
-            detail = client.request(f"Users/{target.user}/Items/{episode}")
+            detail = client.request(f"Users/{target.user}/Items/{item_id}")
         except _EmbyError as err:
             if err.status == 404:
                 return True  # 已屏蔽或已从媒体库移除。
             raise
         if (
             not isinstance(detail, dict)
-            or detail.get("Type") != "Episode"
-            or _identifier(detail.get("Id")) != episode
+            or detail.get("Type") != item_type
+            or _identifier(detail.get("Id")) != item_id
         ):
             return True
         if server_id and detail.get("ServerId") != server_id:
@@ -182,8 +184,8 @@ class EmbyWatchOnce(_PluginBase):
         ):
             return True
         if not target.stopped.is_set():
-            client.request(f"Items/{episode}/Tags/Add", {"Tags": [{"Name": tag}]})
-            logger.info(f"影视防重播已添加 {tag}（{target.server}，单集 {episode}）")
+            client.request(f"Items/{item_id}/Tags/Add", {"Tags": [{"Name": tag}]})
+            logger.info(f"影视防重播已添加 {tag}（{target.server}，{item_type} {item_id}）")
         return True
 
     def get_form(self) -> tuple[list[dict], dict]:
@@ -225,7 +227,7 @@ class EmbyWatchOnce(_PluginBase):
                     "type": "info",
                     "variant": "tonal",
                     "text": "在所选用户的 Emby 家长控制中屏蔽选项末尾的 MP-WatchOnce 标签。"
-                    "在 Emby 通知中启用播放停止 Webhook，使用含 data 字段的表单，"
+                    "在 Emby 通知中启用播放停止 Webhook，选中要限制的电影库和剧集库，使用含 data 字段的表单，"
                     "地址为 MoviePilot 后端 /api/v1/webhook/?token=API_TOKEN&source=媒体服务器名。",
                 },
             },
