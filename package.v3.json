@@ -1,4 +1,19 @@
 {
+  "LocalSeriesOrganizer": {
+    "name": "通用视频剧集整理",
+    "description": "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。",
+    "labels": "媒体库,整理,Emby",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
+    "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/localseriesorganizer/README.md",
+    "author": "htian89",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "支持目录分季、小课接续编号、人工确认、增量整理、批次撤销和本地或 AI 海报。"
+    }
+  },
   "EmbyAccessSchedule": {
     "name": "Emby 播放时段控制",
     "description": "为每个 Emby 用户按分钟设置每周播放时段，支持网格拖选，按北京时间自动启用或禁用账号。",
