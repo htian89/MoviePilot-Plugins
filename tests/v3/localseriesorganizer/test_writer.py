@@ -306,3 +306,29 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(snapshot[b["rel"]], {"Topic/poster.jpg", "Topic/fanart.jpg"})
         self.assertEqual(snapshot[a["rel"]], {"Topic/poster.jpg", "Topic/fanart.jpg",
                                               edited.relative_to(self.target).as_posix()})
+
+    def test_cross_show_reorder_recounts_old_show_including_last_episode(self):
+        a, b = self.row("A", 1), self.row("B", 2)
+        self.publish([a, b])
+        old_nfo = self.target / "Topic/tvshow.nfo"
+        new_nfo = self.target / "Other/tvshow.nfo"
+        def move(row):
+            return dict(row, show="Other", dest=row["dest"].replace("Topic/", "Other/"),
+                        previous_dest=row["dest"])
+        self.assertEqual(self.publish([move(a)], "moveA")["written"], 1)
+        self.assertEqual(ET.parse(old_nfo).findtext("episode"), "1")
+        self.assertEqual(ET.parse(new_nfo).findtext("episode"), "1")
+        self.assertEqual(self.publish([move(b)], "moveB")["written"], 1)
+        self.assertEqual(ET.parse(old_nfo).findtext("episode"), "0")
+        self.assertEqual(ET.parse(new_nfo).findtext("episode"), "2")
+        self.writer.rollback(self.db, self.task, "moveB")
+        self.assertEqual(ET.parse(old_nfo).findtext("episode"), "1")
+        self.assertEqual(ET.parse(new_nfo).findtext("episode"), "1")
+
+    def test_mutated_source_hardlink_is_reported_without_granting_ownership(self):
+        row = self.row("A", 1)
+        self.publish([row])
+        (self.source / row["rel"]).write_bytes(b"changed in place")
+        item, = self.writer.previous(self.db, self.task)
+        self.assertIsNone(item["target_identity"])
+        self.assertTrue(item["modified_hardlink"])

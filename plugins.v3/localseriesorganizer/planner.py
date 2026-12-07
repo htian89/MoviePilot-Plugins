@@ -372,7 +372,10 @@ def attach_history(items, previous):
                            old_dest=prior['dest'], old_rel=prior['rel'],
                            previous_identity={k: prior.get(k) for k in IDENTITY})
                 item.changed = identity(prior) != identity(row)
-                if item.changed:
+                if (item.changed and prior.get('modified_hardlink') and
+                        (row['dev'], row['ino']) == (prior['dev'], prior['ino'])):
+                    item.blockers.append('源与目标是同一硬链接，内容已被原地改写，请人工核对这两个路径')
+                elif item.changed:
                     state = '目标产物尚待核实'
                     target = prior.get('target_identity')
                     if target:

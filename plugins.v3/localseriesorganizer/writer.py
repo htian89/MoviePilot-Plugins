@@ -380,6 +380,8 @@ def previous(db: Path, task: dict) -> list[dict]:
                 except (OSError, ValueError):
                     live = None
                 sig = live if file and file["owner"] == uid and file["sig"] == live else None
+                modified_hardlink = bool(file and file["owner"] == uid and live and live != file["sig"]
+                                         and all(live[k] == file["sig"][k] == row[k] for k in ("dev", "ino")))
                 protected = []
                 for path in sorted(_art_names(dest, row["season"])):
                     if path not in image_states:
@@ -394,7 +396,8 @@ def previous(db: Path, task: dict) -> list[dict]:
                             image_states[path] = True
                     if image_states[path]:
                         protected.append(str(path))
-                rows.append(dict(row, status="existing", target_identity=sig, protected_art=protected))
+                rows.append(dict(row, status="existing", target_identity=sig, protected_art=protected,
+                                 modified_hardlink=modified_hardlink))
         return rows
 
 
@@ -667,7 +670,7 @@ def _prepare_episode(tx, root, row, uid, old, released, cancelled):
 
 
 def _shows(store, run, selected, result, keep_backups=True):
-    shows = {}
+    shows = {folder: [] for folder in selected}
     for (kind, uid), row in store.objects.items():
         if kind != "pin":
             continue
@@ -682,12 +685,15 @@ def _shows(store, run, selected, result, keep_backups=True):
             continue
         if not media or live != media["sig"]:
             continue
-        shows.setdefault(dest.parts[0], []).append(row)
+        shows[dest.parts[0]].append(row)
     for folder, rows in shows.items():
         try:
             with closing(_Transaction(store, run, keep_backups)) as tx:
+                nfo_path = Path(folder) / "tvshow.nfo"
+                if not rows and (not tx.current(nfo_path) or not _signature_at(store.root, nfo_path)):
+                    continue
                 ids = {(int(r["season"]), int(r["episode"])) for r in rows}
-                series = _xml("tvshow", [("title", rows[0]["show"]), ("episode", len(ids))])
+                series = _xml("tvshow", [("title", selected[folder]), ("episode", len(ids))])
                 seasons = {}
                 for row in rows:
                     seasons[int(row["season"])] = (row.get("season_name") or f"Season {row['season']}",
@@ -696,7 +702,7 @@ def _shows(store, run, selected, result, keep_backups=True):
                     ET.SubElement(series, "namedseason", number=str(number)).text = name
                     season = _xml("season", [("title", name), ("seasonnumber", number)])
                     _write_metadata(tx, season_dir / "season.nfo", "", _xml_bytes(season), "shared")
-                _write_metadata(tx, Path(folder) / "tvshow.nfo", "", _xml_bytes(series), "shared")
+                _write_metadata(tx, nfo_path, "", _xml_bytes(series), "shared")
                 tx.commit()
         except (ValueError, OSError, RuntimeError) as exc:
             result["errors"].append(f"{folder} · 剧季元数据：{exc}")
@@ -813,7 +819,12 @@ def _batch(store, root, rows, run_id, cancelled):
                 raise ValueError("来源在发布准备期间已改变")
         _check_cancel(cancelled)
         tx.commit()
-        return written
+        affected = {}
+        for row, uid, old in prepared:
+            if old:
+                affected[Path(old["dest"]).parts[0]] = old["show"]
+            affected[Path(row["dest"]).parts[0]] = row["show"]
+        return written, affected
 
 
 def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, cancelled, artwork=None) -> dict:
@@ -830,21 +841,21 @@ def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, ca
                 ordinary.append([row])
         groups = ([moves] if moves else []) + ordinary
         done = result["skipped"]
-        selected = set()
+        selected = {}
         for group in groups:
             if cancelled and cancelled():
                 result["skipped"] += total - done
                 break
             try:
-                count = _batch(store, source_root, group, run_id, cancelled)
+                count, affected = _batch(store, source_root, group, run_id, cancelled)
             except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as exc:
                 result["failed"] += len(group)
                 result["errors"].append(f"{group[0]['rel']} · {exc}")
             else:
                 result["written"] += count
                 result["existing"] += len(group) - count
+                selected.update(affected)
                 for row in group:
-                    selected.add(Path(row["dest"]).parts[0])
                     if artwork and not (cancelled and cancelled()):
                         try:
                             result["errors"].extend(_art_callback(store, task, row, run_id, artwork))
@@ -879,7 +890,7 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
         records = store.conn.execute(
             "SELECT id,work,journal FROM series_changes WHERE scope=? AND run=? AND state='done' ORDER BY id DESC",
             (store.scope, run_id)).fetchall()
-        touched = set()
+        touched = {}
         for change_id, work, raw in records:
             journal = json.loads(raw)
             ops = {op["path"]: op for op in journal["ops"]}
@@ -901,7 +912,9 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
                             continue
                         if kind == "pin":
                             tx.change(kind, key, before)
-                            touched.add(Path((after or before)["dest"]).parts[0])
+                            for pin in (after, before):
+                                if pin:
+                                    touched[Path(pin["dest"]).parts[0]] = pin["show"]
                             continue
                         path = Path(key)
                         op = ops.get(key)

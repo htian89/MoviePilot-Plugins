@@ -255,3 +255,17 @@ def test_different_raw_group_paths_keep_distinct_labels_after_cleaning(task):
     put(task, '手作/第一季/01 入门/EP1 平面.mp4', '手作/第一季/02 入门/EP1 立体.mp4')
     a, b = plan(task)['rows']
     assert a['group'] != b['group'] and all('入门' in row['title'] for row in [a, b])
+
+
+def test_in_place_edit_to_published_hardlink_requires_inspection_even_after_accept(task):
+    key = '演示/第一讲 原片.mp4'
+    put(task, key)
+    [published] = plan(task)['rows']
+    src = Path(task['source']) / key
+    dst = Path(task['target']) / published['dest']
+    dst.parent.mkdir(parents=True)
+    os.link(src, dst)
+    src.write_bytes(b'in-place changes are visible in both paths')
+    published.update(status='existing', target_identity=None, modified_hardlink=True)
+    [row] = plan(task, [published], overrides={key: {'accept': True}})['rows']
+    assert row['status'] == 'conflict' and '原地' in row['reason'] and '硬链接' in row['reason']
