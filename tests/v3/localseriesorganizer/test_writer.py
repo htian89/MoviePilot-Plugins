@@ -332,3 +332,42 @@ class WriterTests(unittest.TestCase):
         item, = self.writer.previous(self.db, self.task)
         self.assertIsNone(item["target_identity"])
         self.assertTrue(item["modified_hardlink"])
+
+    def test_remux_reconstructs_missing_pts_and_preserves_mpeg_ps_packets(self):
+        import json
+        import shutil
+        import subprocess
+
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("FFmpeg binaries unavailable")
+
+        def packets(path):
+            raw = subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_packets", "-show_streams", "-show_data_hash", "sha256",
+                "-show_entries", "stream=codec_name:packet=stream_index,pts,data_hash", "-of", "json", str(path)])
+            data = json.loads(raw)
+            streams = data["streams"]
+            hashes = {stream["codec_name"]: [] for stream in streams}
+            for packet in data["packets"]:
+                hashes[streams[packet["stream_index"]]["codec_name"]].append(packet["data_hash"])
+            return hashes, sum("pts" not in packet for packet in data["packets"])
+
+        for episode, codec, mux, suffix in [(1, "mpeg1video", "mpeg", ".DAT"), (2, "mpeg2video", "vob", ".VOB")]:
+            with self.subTest(codec=codec):
+                row = self.row(codec, episode)
+                source = (self.source / row["rel"]).with_suffix(suffix)
+                subprocess.run([
+                    "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=160x120:rate=25:duration=2.8", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=2.8", "-c:v", codec, "-bf", "2",
+                    "-c:a", "mp2", "-b:a", "128k", "-f", mux, str(source)], check=True)
+                original, missing_pts = packets(source)
+                self.assertGreater(missing_pts, 0)
+                st = source.stat()
+                row.update(rel=str(source.relative_to(self.source)), dest=str(Path(row["dest"]).with_suffix(".mkv")),
+                           dev=st.st_dev, ino=st.st_ino, size=st.st_size, mtime_ns=st.st_mtime_ns, action="remux")
+                result = self.publish([row], codec)
+                self.assertEqual(result["written"], 1, result)
+                copied, missing_pts = packets(self.target / row["dest"])
+                self.assertEqual(missing_pts, 0)
+                self.assertEqual(copied, original)

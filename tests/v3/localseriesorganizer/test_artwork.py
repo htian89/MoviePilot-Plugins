@@ -74,3 +74,23 @@ def test_provider_request_only_sends_approved_theme_and_no_redirect(monkeypatch)
         "paper folding" in captured["payload"]["prompt"]
         and ROW["rel"] not in captured["payload"]["prompt"]
     )
+
+
+def test_failed_frame_reuses_existing_season_image(tmp_path, monkeypatch):
+    source = tmp_path / "input" / ROW["rel"]
+    source.parent.mkdir(parents=True)
+    source.touch()
+    target = tmp_path / "library"
+    poster = target / artwork.locations(ROW)["season"]
+    poster.parent.mkdir(parents=True)
+    Image.new("RGB", (40, 60), "red").save(poster)
+    monkeypatch.setattr(artwork, "frame", lambda *args: None)
+    pic = artwork.local_image(
+        {"source": str(tmp_path / "input"), "target": str(target)},
+        ROW,
+        source,
+        source,
+        "episode",
+    )
+    red, green, blue = pic.getpixel((4, 4))
+    assert red > 200 and green < 20 and blue < 20

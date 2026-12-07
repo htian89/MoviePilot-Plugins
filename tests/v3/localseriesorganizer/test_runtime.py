@@ -171,3 +171,8 @@ def test_manual_poster_leaves_ai_quota_available_for_season(tmp_path, monkeypatc
     finish(engine, "preview")
     assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
     assert calls == ["season"] and external.read_bytes() == original
+
+
+def test_market_installer_supplies_empty_dict_for_new_plugin(tmp_path):
+    engine = runtime.Engine(tmp_path, {})
+    assert engine.form()["tasks"] == [] and engine.form()["form_error"] == ""

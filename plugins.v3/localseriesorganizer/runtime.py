@@ -196,7 +196,9 @@ class Engine:
         )
         self.error = ""
         try:
-            self.config = normalize(submitted if submitted is not None else last, last)
+            # A newly installed MoviePilot instance may send an empty object before its first save.
+            incoming = last if submitted is None or submitted == {} else submitted
+            self.config = normalize(incoming, last)
             if submitted is not None and self.config != last:
                 atomic_json(private, self.config)
         except (ValueError, TypeError, OSError) as exc:
@@ -562,13 +564,9 @@ class Engine:
                     continue
                 if task["art"] == "local":
                     source = Path(task["source"]) / row["rel"]
-                    im = art.source_art(task, row, source, kind)
-                    if im is None and kind == "episode":
-                        im = art.frame(
-                            Path(task["target"]) / row["dest"], row.get("duration")
-                        )
-                    if im is None:
-                        im = art.cover(kind, art.title_of(kind, row), row["show"])
+                    im = art.local_image(
+                        task, row, source, Path(task["target"]) / row["dest"], kind
+                    )
                     with tempfile.TemporaryDirectory(dir=self.directory) as temp:
                         file = art.save_jpeg(im, Path(temp))
                         out = writer.install_art(

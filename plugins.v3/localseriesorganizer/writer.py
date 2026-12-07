@@ -472,8 +472,11 @@ def _convert(src, tx, output, action, cancelled):
     streams = before["streams"]
     if not any(s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic") for s in streams):
         raise ValueError("源文件没有可播放的视频轨")
+    # MPEG program streams may carry only decoding timestamps on some packets. Matroska needs presentation
+    # timestamps as well; FFmpeg can derive missing ones from the input without changing encoded frames.
+    input_flags = ["-fflags", "+genpts"] if action == "remux" else []
     command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
-               "-i", str(path), "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
+               *input_flags, "-i", str(path), "-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
     if action == "transcode":
         command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-c:a", "aac", "-b:a", "192k"]
         for i, stream in enumerate(s for s in streams if s["codec_type"] == "video"):

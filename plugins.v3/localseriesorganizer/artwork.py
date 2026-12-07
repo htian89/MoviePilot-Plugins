@@ -320,17 +320,37 @@ def save_jpeg(im, temp):
     return path
 
 
+def local_image(task, row, source, media, kind):
+    im = source_art(task, row, source, kind)
+    if im is not None:
+        return im
+    background = None
+    if kind == "episode":
+        im = frame(media, row.get("duration"))
+        if im is not None:
+            return im
+        root = Path(task["target"])
+        season = root / locations(row)["season"]
+        if (
+            season.resolve() == season
+            and season.is_file()
+            and season.stat().st_size <= LIMIT
+        ):
+            try:
+                background = _load(season.read_bytes())
+            except (OSError, ValueError):
+                pass
+        if background is None:
+            background = source_art(task, row, source, "season")
+    return cover(kind, title_of(kind, row), row["show"], background)
+
+
 def local_art(task, row, source, media, temp):
     result = {}
     for kind, rel in locations(row).items():
         if (Path(task["target"]) / rel).exists():
             continue
-        im = source_art(task, row, source, kind)
-        if im is None and kind == "episode":
-            im = frame(media, row.get("duration"))
-        if im is None:
-            im = cover(kind, title_of(kind, row), row["show"])
-        result[rel] = save_jpeg(im, temp)
+        result[rel] = save_jpeg(local_image(task, row, source, media, kind), temp)
     return result
 
 

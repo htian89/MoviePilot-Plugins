@@ -3,14 +3,15 @@
     "name": "通用视频剧集整理",
     "description": "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。",
     "labels": "媒体库,整理,Emby",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/localseriesorganizer/README.md",
     "author": "htian89",
     "level": 1,
-    "release": true,
+    "release": false,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.1": "修复首次安装配置提示及 DAT、VOB 缺少时间戳的换封装问题，抽帧失败时可复用季图。",
       "v1.0.0": "支持目录分季、小课接续编号、人工确认、增量整理、批次撤销和本地或 AI 海报。"
     }
   },
