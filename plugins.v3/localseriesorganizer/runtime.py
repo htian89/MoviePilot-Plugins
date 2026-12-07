@@ -111,6 +111,8 @@ def atomic_json(path, obj):
     ) as fp:
         temp = Path(fp.name)
         try:
+            # NAS default ACLs may override the requested mode at creation.
+            os.fchmod(fp.fileno(), 0o600)
             json.dump(obj, fp, ensure_ascii=False)
             fp.flush()
             os.fsync(fp.fileno())
@@ -189,11 +191,15 @@ class Engine:
         self.pending = {}
         self.retry_timer = None
         private = self.directory / "settings.json"
-        last = (
-            json.loads(private.read_text())
-            if private.exists()
-            else normalize({"tasks": []}, {})
-        )
+        try:
+            fd = os.open(private, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            last = normalize({"tasks": []}, {})
+        else:
+            with os.fdopen(fd, encoding="utf8") as fp:
+                if os.fstat(fp.fileno()).st_mode & 0o077:
+                    os.fchmod(fp.fileno(), 0o600)
+                last = json.load(fp)
         self.error = ""
         try:
             # A newly installed MoviePilot instance may send an empty object before its first save.

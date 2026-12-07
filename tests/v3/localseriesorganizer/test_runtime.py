@@ -176,3 +176,28 @@ def test_manual_poster_leaves_ai_quota_available_for_season(tmp_path, monkeypatc
 def test_market_installer_supplies_empty_dict_for_new_plugin(tmp_path):
     engine = runtime.Engine(tmp_path, {})
     assert engine.form()["tasks"] == [] and engine.form()["form_error"] == ""
+
+
+def test_nas_inherited_file_mode_is_restricted_before_storing_a_key(
+    tmp_path, monkeypatch
+):
+    import os
+    import stat
+
+    original = runtime.tempfile.NamedTemporaryFile
+
+    def inherited(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        os.fchmod(handle.fileno(), 0o755)
+        return handle
+
+    monkeypatch.setattr(runtime.tempfile, "NamedTemporaryFile", inherited)
+    runtime.Engine(
+        tmp_path,
+        {"tasks": [], "ai_url": "https://images.example", "ai_key": "dummy-for-test"},
+    )
+    settings = tmp_path / "settings.json"
+    assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+    settings.chmod(0o755)
+    runtime.Engine(tmp_path)
+    assert stat.S_IMODE(settings.stat().st_mode) == 0o600
