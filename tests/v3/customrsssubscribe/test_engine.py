@@ -94,7 +94,54 @@ class EngineTests(unittest.TestCase):
         entries.clear()
         runner.refresh(config)
         runner.retry_due(config)
+        self.assertEqual(calls, [])
+        entries.append(original)
+        self.assertEqual(runner.refresh(config)['downloaded'], 1)
         self.assertEqual(calls, [original['link']])
+
+    def test_reenabling_protected_feed_does_not_replay_evicted_failure(self):
+        config = feed(max_new_per_refresh=5, retry_interval_minutes=3)
+        item = {'title': 'Previously returned', 'link': 'https://rss.invalid/old'}
+        self.store.configure_retries(config)
+        record = self.store.prepare(config, item, item['link'])
+        self.store.fail(record, 'Unable to retrieve torrent')
+        self.store.cancel_inactive([])
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        restarted = self.engine.HistoryStore(self.db)
+        restarted.configure_retries(config)
+        calls = []
+        def submit(feed, item, url):
+            calls.append(url)
+            return 'qB', 'a' * 40
+        runner = self.engine.RssEngine(restarted, lambda _: [], submit)
+        runner.retry_due(config)
+        for result in (False, self.engine.SKIPPED_READ, []):
+            runner.refresh(config, fetch=lambda _, value=result: value)
+            runner.retry_due(config)
+        self.assertEqual(calls, [])
+        row, = restarted.query()['items']
+        self.assertEqual((row['status'], row['attempts']), ('failed', 1))
+        self.assertEqual(runner.refresh(config, fetch=lambda _: [item])['downloaded'], 1)
+        self.assertEqual(calls, [item['link']])
+
+    def test_bookmark_response_above_requested_rows_holds_even_one_new_item(self):
+        config = feed(url='https://rss.invalid/feed?rows=10&inclbookmarked=1', max_new_per_refresh=5)
+        items = [{'title': str(n), 'link': f'https://rss.invalid/file/{n}'} for n in range(20)]
+        for n, item in enumerate(items[:-1]):
+            record = self.store.prepare(config, item, item['link'])
+            self.store.finish(record, 'qB', f'{n:040x}')
+        calls, notices = [], []
+        def submit(feed, item, url):
+            calls.append(url)
+            return 'qB', 'c' * 40
+        runner = self.engine.RssEngine(self.store, lambda _: items, submit, on_event=lambda *a, **kw: notices.append(a))
+        for _ in range(2):
+            self.assertEqual(runner.refresh(config).get('held'), 20)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(notices), 1)
+        self.assertIn('10', notices[0][3])
+        self.assertIn('20', notices[0][3])
+        self.assertEqual(runner.refresh(config, fetch=lambda _: items[-1:])['downloaded'], 1)
 
     def test_batch_limit_config_bounds_and_legacy_default(self):
         self.assertEqual(self.engine.parse_feeds([feed()])[0]['max_new_per_refresh'], 0)

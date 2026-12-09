@@ -199,6 +199,14 @@ def _detail_key(feed_url, item, enclosure):
     return None
 
 
+def _bookmark_row_limit(url):
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    rows = query.get('rows', [])
+    if query.get('inclbookmarked') == ['1'] and len(rows) == 1:
+        return _rss_number(rows[0], minimum=1)
+    return None
+
+
 def _policy_key(feed):
     values = [feed.get('url'), feed.get('enabled', True), feed.get('whitelist', []),
               feed.get('blacklist', []), feed.get('retry_count', DEFAULT_RETRY_COUNT), feed.get('retry_interval_minutes', 10)]
@@ -418,7 +426,7 @@ class HistoryStore:
                 return success
         return prior
 
-    def batch_plan(self, feed, batch):
+    def batch_plan(self, feed, batch, received):
         """Test reservations on a single snapshot, rolling back every speculative write."""
         limit = feed['max_new_per_refresh']
         key = (feed['id'], _digest(feed['url']), limit)
@@ -426,9 +434,15 @@ class HistoryStore:
             db.execute('BEGIN IMMEDIATE')
             managed = db.execute('SELECT policy FROM download_policies WHERE feed_id=?', (key[0],)).fetchone()
             if managed and managed['policy'] != _policy_key(feed):
-                return set(), 0, False
+                return set(), 0, ''
             permitted = None
-            if len(batch) > limit:
+            held = 0
+            notice = ''
+            requested = _bookmark_row_limit(feed['url'])
+            if requested and received > requested:
+                held = received
+                notice = f'收藏 RSS 请求最多 {requested} 条，实际返回 {received} 条。已暂缓整批，等待下一次读取。'
+            elif len(batch) > limit:
                 db.execute('SAVEPOINT batch_check')
                 permitted = set()
                 for idx, (item, url) in enumerate(batch):
@@ -437,12 +451,15 @@ class HistoryStore:
                 db.execute('ROLLBACK TO batch_check')
                 db.execute('RELEASE batch_check')
                 if len(permitted) > limit:
-                    changed = db.execute("""INSERT INTO rss_batch_holds(feed_id,source,batch_limit) VALUES(?,?,?)
-                        ON CONFLICT(feed_id) DO UPDATE SET source=excluded.source,batch_limit=excluded.batch_limit
-                        WHERE source!=excluded.source OR batch_limit!=excluded.batch_limit""", key).rowcount
-                    return permitted, len(permitted), bool(changed)
+                    held = len(permitted)
+                    notice = f'本次有 {held} 条待提交，超过单次上限 {limit} 条。下次读取时重新判断。'
+            if held:
+                changed = db.execute("""INSERT INTO rss_batch_holds(feed_id,source,batch_limit) VALUES(?,?,?)
+                    ON CONFLICT(feed_id) DO UPDATE SET source=excluded.source,batch_limit=excluded.batch_limit
+                    WHERE source!=excluded.source OR batch_limit!=excluded.batch_limit""", key).rowcount
+                return permitted, held, notice if changed else ''
             db.execute('DELETE FROM rss_batch_holds WHERE feed_id=?', (key[0],))
-            return permitted, 0, False
+            return permitted, 0, ''
 
     def prepare(self, feed, item, url, *, rediscovered=True, may_submit=True):
         """Claim a new or due URL atomically before contacting the downloader."""
@@ -803,6 +820,10 @@ class RssEngine:
 
     def retry_due(self, feed):
         counters = self._counters()
+        # Protected feeds can retry only from a live RSS batch that passed its limits.
+        # A stored URL can outlive a bookmark, including across disable/re-enable.
+        if feed.get('max_new_per_refresh'):
+            return counters
         if not self.current() or not self.store.configure_retries(feed, from_worker=True):
             return counters
         if feed.get('enabled', True):
@@ -842,14 +863,12 @@ class RssEngine:
             batch.append((item, url))
 
         permitted = None
-        limit = feed.get('max_new_per_refresh', 0)
-        if limit and self.current():
-            permitted, held, first_notice = self.store.batch_plan(feed, batch)
+        if feed.get('max_new_per_refresh') and self.current():
+            permitted, held, notice = self.store.batch_plan(feed, batch, len(items))
             if held:
                 counters['held'] = held
-                if first_notice and self.on_event and self.current():
-                    self.on_event(feed, '整批暂缓', '',
-                                  f'本次有 {held} 条待提交，超过单次上限 {limit} 条。下次读取时重新判断。', '')
+                if notice and self.on_event and self.current():
+                    self.on_event(feed, '整批暂缓', '', notice, '')
                 return counters
         for idx, (item, url) in enumerate(batch):
             if not self.current():
