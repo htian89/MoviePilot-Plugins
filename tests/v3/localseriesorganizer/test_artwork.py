@@ -3,7 +3,7 @@ import io
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageColor
 
 from app.plugins.localseriesorganizer import artwork
 
@@ -94,3 +94,217 @@ def test_failed_frame_reuses_existing_season_image(tmp_path, monkeypatch):
     )
     red, green, blue = pic.getpixel((4, 4))
     assert red > 200 and green < 20 and blue < 20
+
+
+def test_generated_covers_have_stable_show_colors_across_shapes():
+    """同剧所有本地模板沿用固定配色；多部剧分散到不同色系。"""
+
+    def top_left(kind, show):
+        return artwork.cover(kind, "卷一", show).getpixel((0, 0))
+
+    assert len({top_left(kind, "图解数学") for kind in artwork.SIZES}) == 1
+    assert top_left("poster", "图解数学") == top_left("poster", "图解数学")
+    assert len({top_left("episode", f"课程 {n}") for n in range(32)}) >= 9
+
+
+def capture_titles(monkeypatch):
+    """记录最终绘制的文字及其真实字形边界。"""
+    calls = []
+    original = artwork.ImageDraw.ImageDraw.text
+
+    def record(draw, xy, text, *args, **kwargs):
+        bbox = draw.textbbox(xy, text, font=kwargs["font"], anchor=kwargs.get("anchor"))
+        calls.append((text, bbox, kwargs["fill"]))
+        return original(draw, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(artwork.ImageDraw.ImageDraw, "text", record)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "kind,min_height", [("poster", 75), ("season", 75), ("episode", 47), ("fanart", 61)]
+)
+def test_short_cjk_title_uses_large_visible_glyphs(kind, min_height, monkeypatch):
+    """短标题在竖版和横版图上均具有足够大的实绘字高。"""
+    calls = capture_titles(monkeypatch)
+    artwork.cover(kind, "力学", "物理")
+    assert "".join(text for text, _, _ in calls) == "力学"
+    _, top, _, bottom = calls[0][1]
+    assert bottom - top >= min_height
+
+
+@pytest.mark.parametrize("kind", artwork.SIZES)
+def test_long_titles_wrap_inside_safe_margins(kind, monkeypatch):
+    """中等长度的混合标题完整换行，超长无空格标题也保留安全边距。"""
+    calls = capture_titles(monkeypatch)
+    for title in [
+        "深入理解数学概念：从图形到Python编程实践",
+        "基础数学" * 90 + "A" * 50,
+    ]:
+        calls.clear()
+        image = artwork.cover(kind, title, "数学")
+        assert len(calls) > 1
+        result = "".join(text for text, _, _ in calls)
+        if title.startswith("深入"):
+            assert result == title
+        else:
+            assert result.endswith("…")
+        for _, (left, top, right, bottom), _ in calls:
+            assert image.width * 0.04 <= left < right <= image.width * 0.96
+            assert image.height * 0.04 <= top < bottom <= image.height * 0.96
+
+
+def luminance(rgb):
+    """
+    计算 sRGB 颜色的相对亮度以核对封面字色与衬底。
+    """
+    linear = [
+        v / 3294.6 if v <= 10 else ((v / 255 + 0.055) / 1.055) ** 2.4 for v in rgb
+    ]
+    return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def test_ai_background_protects_picture_and_keeps_every_title_line_legible(monkeypatch):
+    """明亮背景的上部画面保持原色，所有标题行的衬底提供足够对比度。"""
+    background = Image.new("RGB", (640, 360), (250, 255, 245))
+    title = "线性代数与几何直观：从坐标到空间变换的完整推导"
+    calls = capture_titles(monkeypatch)
+    im = artwork.cover("episode", title, "数学", background)
+    assert im.getpixel((3, 3)) == background.getpixel((3, 3))
+    assert background.getpixel((3, 300)) == (250, 255, 245)
+    for _, (_, top, _, _), ink in calls:
+        ink = ImageColor.getrgb(ink) if isinstance(ink, str) else ink
+        backdrop = im.getpixel((3, top))
+        assert (luminance(ink) + 0.05) / (luminance(backdrop) + 0.05) >= 4.5
+
+
+def test_source_thumbnail_and_video_frame_remain_image_only(tmp_path, monkeypatch):
+    """自带分集缩略图优先于视频截帧，二者均原样返回。"""
+    source = tmp_path / "input" / ROW["rel"]
+    source.parent.mkdir(parents=True)
+    source.touch()
+    task = {"source": str(tmp_path / "input"), "target": str(tmp_path / "output")}
+    actual_frame = Image.new("RGB", (72, 40), "green")
+    monkeypatch.setattr(artwork, "frame", lambda *_: actual_frame)
+    assert artwork.local_image(task, ROW, source, source, "episode") is actual_frame
+    thumb = source.with_name(source.stem + "-thumb.png")
+    original = Image.new("RGB", (35, 17), "blue")
+    original.save(thumb)
+    pic = artwork.local_image(task, ROW, source, source, "episode")
+    assert pic.size == original.size and pic.tobytes() == original.tobytes()
+
+
+def test_episode_fallback_crops_season_art_above_its_existing_caption(
+    tmp_path, monkeypatch
+):
+    """竖版季海报回退为横图时使用上半部画面，避开已排过字的下半部。"""
+    source = tmp_path / "input" / ROW["rel"]
+    source.parent.mkdir(parents=True)
+    source.touch()
+    task = {"source": str(tmp_path / "input"), "target": str(tmp_path / "output")}
+    poster = Path(task["target"]) / artwork.locations(ROW)["season"]
+    poster.parent.mkdir(parents=True)
+    tagged = Image.new("RGB", (600, 900), (45, 86, 103))
+    artwork.ImageDraw.Draw(tagged).rectangle((0, 350, 599, 899), fill=(235, 214, 72))
+    tagged.save(poster)
+    monkeypatch.setattr(artwork, "frame", lambda *_: None)
+    pic = artwork.local_image(task, ROW, source, source, "episode")
+    red, green, blue = pic.getpixel((4, 150))
+    assert blue > green > red
+
+
+def test_graphic_accent_remains_darker_than_overlapping_long_title(monkeypatch):
+    """跨到装饰色带上的标题仍有足够对比度。"""
+    observed = []
+
+    def inspect(draw, xy, text, font, fill, anchor):
+        bounds = draw.textbbox(xy, text, font=font, anchor=anchor)
+        observed.append((ImageColor.getrgb(fill), bounds))
+
+    monkeypatch.setattr(artwork.ImageDraw.ImageDraw, "text", inspect)
+    picture = artwork.cover("episode", "国" * 40, "小学奥数")
+    assert observed
+    for ink, bounds in observed:
+        background = tuple(high for _, high in picture.crop(bounds).getextrema())
+        assert (luminance(ink) + 0.05) / (luminance(background) + 0.05) >= 4.5
+
+
+@pytest.mark.parametrize("kind", ["poster", "season"])
+def test_only_generated_cover_matches_exact_published_jpeg(tmp_path, kind):
+    """验证完整模板编码，保留重编码、手工修改、非目标路径与缺失文件。"""
+    task = {"target": str(tmp_path)}
+    dest = tmp_path / artwork.locations(ROW)[kind]
+    dest.parent.mkdir(parents=True)
+    cover = artwork.cover(kind, artwork.title_of(kind, ROW), ROW["show"])
+    artwork.save_jpeg(cover, tmp_path).rename(dest)
+    assert artwork.is_generated_cover(task, ROW, kind, dest)
+    wrong = dest.with_name("other.jpg")
+    wrong.write_bytes(dest.read_bytes())
+    assert not artwork.is_generated_cover(task, ROW, kind, wrong)
+    with dest.open("ab") as file:
+        file.write(b"hand edited metadata")
+    assert not artwork.is_generated_cover(task, ROW, kind, dest)
+    cover.save(dest, "JPEG", quality=80)
+    assert not artwork.is_generated_cover(task, ROW, kind, dest)
+    artwork.ImageDraw.Draw(cover).rectangle((80, 50, 150, 100), fill="red")
+    artwork.save_jpeg(cover, tmp_path).replace(dest)
+    assert not artwork.is_generated_cover(task, ROW, kind, dest)
+    dest.unlink()
+    assert not artwork.is_generated_cover(task, ROW, kind, dest)
+    dest.symlink_to(wrong)
+    assert not artwork.is_generated_cover(task, ROW, kind, dest)
+
+
+def test_currently_missing_source_art_cannot_be_adopted_as_generated(tmp_path):
+    """源图搬离后，已有海报仍须保留。"""
+    task = {"source": str(tmp_path / "input"), "target": str(tmp_path / "library")}
+    source = Path(task["source"]) / ROW["rel"]
+    poster = Path(task["source"]) / ROW["show"] / "poster.jpg"
+    poster.parent.mkdir(parents=True)
+    Image.new("RGB", artwork.SIZES["poster"], "#376686").save(poster)
+    copied = artwork.local_image(task, ROW, source, source, "poster")
+    dest = Path(task["target"]) / artwork.locations(ROW)["poster"]
+    dest.parent.mkdir(parents=True)
+    artwork.save_jpeg(copied, tmp_path).rename(dest)
+    poster.rename(tmp_path / "original.jpg")
+    assert not artwork.is_generated_cover(task, ROW, "poster", dest)
+
+
+def test_110_reference_uses_old_palette_layout_and_unifont_before_wqy(
+    tmp_path, monkeypatch
+):
+    """用 1.1.0 单行海报的固定坐标、配色和字体顺序独立构造旧版样本。"""
+    from PIL import ImageDraw, ImageFont, ImageOps
+
+    # 固定两套可区分的替代字形，使测试不依赖运行机器安装的中文字体。
+    old_font, other_font = (
+        ImageFont.load_default(size=39),
+        ImageFont.load_default(size=20),
+    )
+    truetype = ImageFont.truetype
+
+    def load_font(path, size, *args, **kwargs):
+        if isinstance(path, str):
+            if "NotoSansCJK" in path:
+                raise OSError("No Noto")
+            if "unifont.otf" in path:
+                return old_font
+            if "wqy-zenhei" in path:
+                return other_font
+        return truetype(path, size, *args, **kwargs)
+
+    monkeypatch.setattr(artwork, "_font", artwork._font.__wrapped__)
+    monkeypatch.setattr(ImageFont, "truetype", load_font)
+    gradient = Image.linear_gradient("L").resize((600, 900))
+    im = ImageOps.colorize(gradient, (55, 66, 118), (15, 18, 33))
+    draw = ImageDraw.Draw(im)
+    for i in range(5):
+        x = 288 + i * 48
+        draw.arc((x - 300, -495, x + 390, 585), 25, 165, fill=(100, 111, 163), width=3)
+    draw.line((42, 793, 92, 793), fill=(221, 211, 157), width=3)
+    draw.text((42, 805), "专题", font=old_font, fill="white")
+    task = {"target": str(tmp_path)}
+    dest = tmp_path / artwork.locations(ROW)["poster"]
+    dest.parent.mkdir(parents=True)
+    im.save(dest, "JPEG", quality=88, optimize=True)
+    assert artwork.is_generated_cover(task, ROW, "poster", dest)

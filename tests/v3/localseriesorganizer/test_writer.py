@@ -1,19 +1,14 @@
-import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-
-MODULE = Path(__file__).resolve().parents[3] / "plugins.v3/localseriesorganizer/writer.py"
+from app.plugins.localseriesorganizer import writer
 
 
 class WriterTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(MODULE.is_file(), "Managed series writer is missing")
-        spec = importlib.util.spec_from_file_location("series_writer", MODULE)
-        self.writer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.writer)
+        self.writer = writer
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -145,7 +140,7 @@ class WriterTests(unittest.TestCase):
             self.assertEqual(os.waitstatus_to_exitcode(status), 73)
             self.assertEqual(self.writer.previous(self.db, self.task), [])
             self.assertFalse((self.target / row["dest"]).exists())
-            self.assertEqual(list(self.target.glob(".localseries-*")), [])
+            self.assertEqual(list(self.target.glob(".localseries/*")), [])
         self.assertEqual(self.publish([row])["written"], 1)
 
     def test_rollback_releases_private_copies(self):

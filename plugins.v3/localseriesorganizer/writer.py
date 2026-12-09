@@ -13,14 +13,20 @@ import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+
+from . import duplicates, planner, workspaces
+from .naming import attachment_destination, attachment_prefix_conflicts
 
 
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 _SIG = ("dev", "ino", "size", "mtime_ns")
+_NEW_LINK_BATCH = 12
 _SUBTITLES = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi"}
 _ROW_KEYS = ("rel", "dest", "show", "season", "episode", "title", "season_name", "group", "original",
              "action", "size", "mtime_ns", "dev", "ino", "decision", "duration", "streams")
@@ -121,6 +127,22 @@ def _move(src, name, dst, dest):
     os.unlink(name, dir_fd=src)
 
 
+def _move_workspace(src, name, dst, dest):
+    # renameat2 refuses a colliding directory. Older NAS kernels can reserve the empty name with mkdir.
+    if _RENAME is not None:
+        if _RENAME(src, os.fsencode(name), dst, os.fsencode(dest), 1) == 0:
+            return
+        error = ctypes.get_errno()
+        if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise OSError(error, os.strerror(error), dest)
+    os.mkdir(dest, 0o700, dir_fd=dst)
+    try:
+        os.rename(name, dest, src_dir_fd=src, dst_dir_fd=dst)
+    except OSError:
+        os.rmdir(dest, dir_fd=dst)
+        raise
+
+
 @contextmanager
 def _locks(db, task, target):
     base = Path(db).parent / ".series-locks"
@@ -143,11 +165,18 @@ def _scope(task, target):
 
 
 class _Store:
-    def __init__(self, conn, scope, root, target):
+    def __init__(self, conn, scope, root, target, source=None, duplicate_scope="season"):
         self.conn, self.scope, self.root, self.target = conn, scope, root, target
+        self.source = str(source) if source is not None else ""
+        self.duplicate_scope = duplicate_scope
         self.objects = {(kind, name): json.loads(data) for kind, name, data in conn.execute(
             "SELECT kind,name,data FROM series_objects WHERE scope=?", (scope,))}
         self.pins = {data["rel"]: name for (kind, name), data in self.objects.items() if kind == "pin"}
+
+        self.attachments = defaultdict(set)
+        for (kind, name), data in self.objects.items():
+            if kind == "file" and data["kind"] == "attachment":
+                self.attachments[data["owner"]].add(name)
 
     def persist(self, changes):
         for kind, name, before, after in changes:
@@ -160,6 +189,11 @@ class _Store:
 
     def remember(self, changes):
         for kind, name, before, after in changes:
+            if kind == "file":
+                if before and before["kind"] == "attachment":
+                    self.attachments[before["owner"]].discard(name)
+                if after and after["kind"] == "attachment":
+                    self.attachments[after["owner"]].add(name)
             if kind == "pin" and before:
                 self.pins.pop(before["rel"], None)
             if after is None:
@@ -190,11 +224,9 @@ def _discard_work(store, work):
     if not record:
         return
     try:
-        st = os.stat(work, dir_fd=store.root, follow_symlinks=False)
-        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != record:
-            raise ValueError("暂存目录在运行后已改变")
-        shutil.rmtree(work, dir_fd=store.root)
-        os.fsync(store.root)
+        with workspaces.location(store.root, work, record) as (parent, name):
+            shutil.rmtree(name, dir_fd=parent)
+            os.fsync(parent)
     except FileNotFoundError:
         pass
     with store.conn:
@@ -203,10 +235,10 @@ def _discard_work(store, work):
 
 @contextmanager
 def _owned_work(store, work):
-    with _directory(Path(work), start=store.root) as fd:
+    owned = store.conn.execute("SELECT dev,ino FROM series_work WHERE scope=? AND name=?",
+                               (store.scope, work)).fetchone()
+    with workspaces.location(store.root, work, owned) as (parent, name), _directory(Path(name), start=parent) as fd:
         info = os.fstat(fd)
-        owned = store.conn.execute("SELECT dev,ino FROM series_work WHERE scope=? AND name=?",
-                                   (store.scope, work)).fetchone()
         if owned != (info.st_dev, info.st_ino):
             raise ValueError("暂存目录在运行后已改变")
         yield fd
@@ -244,36 +276,47 @@ def _session(db, task):
     with _locks(db, task, target), _directory(target, create=True) as root:
         with closing(sqlite3.connect(db, timeout=10)) as conn:
             conn.executescript(_SCHEMA)
-            store = _Store(conn, _scope(task, target), root, target)
+            store = _Store(conn, _scope(task, target), root, target, source, task.get("duplicate_scope", "season"))
             _recover(store)
             yield store
 
 
 class _Transaction:
     """One durable change set. Before-images of replaced managed files support explicit rollback."""
-    def __init__(self, store, run, keep_backups=True):
+    def __init__(self, store, run, keep_backups=True, independent=False):
         self.store, self.run, self.keep_backups = store, run, keep_backups
         self.fd = None
         self.changes, self.ops = {}, {}
         self.retained = False
+        self.independent = independent
+        self.boundaries = []
+        self.destinations = set()
+        self.subtitle_sources = {}
+        self.retry_only = False
+        self.written_media = set()
+        self.season_moves = []
+        self.season_assets = {}
 
     def _ensure_workspace(self):
         if self.fd is not None:
             return
         store = self.store
-        self.work = ".localseries-" + uuid.uuid4().hex
-        os.mkdir(self.work, 0o700, dir_fd=store.root)
-        self.fd = os.open(self.work, _DIRECTORY, dir_fd=store.root)
-        info = os.fstat(self.fd)
-        try:
-            with store.conn:
-                store.conn.execute("INSERT INTO series_work VALUES (?,?,?,?,1)",
-                                   (store.scope, self.work, info.st_dev, info.st_ino))
-        except BaseException:
-            os.close(self.fd)
-            self.fd = None
-            os.rmdir(self.work, dir_fd=store.root)
-            raise
+        name = uuid.uuid4().hex
+        self.work = workspaces.PREFIX + name
+        with workspaces.home(store.root, create=True) as folder:
+            os.mkdir(name, 0o700, dir_fd=folder)
+            self.fd = os.open(name, _DIRECTORY, dir_fd=folder)
+            info = os.fstat(self.fd)
+            try:
+                os.fsync(folder)
+                with store.conn:
+                    store.conn.execute("INSERT INTO series_work VALUES (?,?,?,?,1)",
+                                       (store.scope, self.work, info.st_dev, info.st_ino))
+            except BaseException:
+                os.close(self.fd)
+                self.fd = None
+                os.rmdir(name, dir_fd=folder)
+                raise
         self.path = Path("/proc/self/fd") / str(self.fd)
 
     def close(self):
@@ -300,6 +343,11 @@ class _Transaction:
     def file(self, path, staged, after, old_sig):
         """old_sig is the live, previously checked identity, including None for a missing asset."""
         name = str(_relative(path))
+        if self.independent:
+            normalized = planner.normal(name)
+            if old_sig or self.current(name) or normalized in self.destinations:
+                raise FileExistsError(f"小批量中出现已有或重复的文件目标：{name}")
+            self.destinations.add(normalized)
         stage = staged.name if staged else ""
         op = dict(path=name, stage=stage, backup="old-" + uuid.uuid4().hex, old=old_sig,
                   new=_sig_at(self.fd, stage) if staged else None)
@@ -308,19 +356,23 @@ class _Transaction:
         self.ops[name] = op
         self.change("file", name, after)
 
-    def commit(self):
+    def commit(self, verify_install=None):
         if not self.ops and not self.changes:
             return
         self._ensure_workspace()
         store = self.store
         journal = dict(ops=list(self.ops.values()), changes=list(self.changes.values()))
+        if self.season_moves:
+            journal["season_moves"] = self.season_moves
+            journal["season_assets"] = {name: self.ops[name]["new"] if name in self.ops else sig
+                                        for name, sig in self.season_assets.items()}
         os.fsync(self.fd)
         os.fsync(store.root)
+        self.retained = True
         with store.conn:
             cursor = store.conn.execute(
                 "INSERT INTO series_changes(scope,run,state,work,journal) VALUES (?,?,'pending',?,?)",
                 (store.scope, self.run, self.work, _dump(journal)))
-        self.retained = True
         needs_backup = self.keep_backups and any(op["old"] for op in journal["ops"])
         try:
             for op in journal["ops"]:
@@ -337,12 +389,24 @@ class _Transaction:
                         _move(self.fd, op["stage"], parent, dest.name)
                     os.fsync(parent)
                     os.fsync(self.fd)
+            if verify_install:
+                verify_install()
             with store.conn:
                 store.persist(journal["changes"])
                 if needs_backup:
                     store.conn.execute("UPDATE series_work SET transient=0 WHERE scope=? AND name=?",
                                        (store.scope, self.work))
-                store.conn.execute("UPDATE series_changes SET state='done' WHERE id=?", (cursor.lastrowid,))
+                if self.independent:
+                    # 用整批日志恢复中断的安装，完成后为每一集保存独立的撤销记录。
+                    store.conn.execute("DELETE FROM series_changes WHERE id=?", (cursor.lastrowid,))
+                    op_start = change_start = 0
+                    for op_end, change_end in self.boundaries:
+                        episode = dict(ops=journal["ops"][op_start:op_end], changes=journal["changes"][change_start:change_end])
+                        store.conn.execute("INSERT INTO series_changes(scope,run,state,work,journal) VALUES (?,?,'done',?,?)",
+                                           (store.scope, self.run, self.work, _dump(episode)))
+                        op_start, change_start = op_end, change_end
+                else:
+                    store.conn.execute("UPDATE series_changes SET state='done' WHERE id=?", (cursor.lastrowid,))
         except BaseException:
             _recover(store)
             raise
@@ -373,6 +437,14 @@ def previous(db: Path, task: dict) -> list[dict]:
                 root = None
             for uid in store.pins.values():
                 row = store.objects["pin", uid]
+                attachments = []
+                for name in sorted(store.attachments.get(uid, ())):
+                    meta = store.objects["file", name]
+                    attachments.append(dict(rel=meta["rel"], dest=name, target_identity=meta["sig"], **meta["source_sig"]))
+                if not planner.in_source_dir(row["rel"], task.get("_source_dir")):
+                    # 编号和目标归属仍需预留，单目录预览无需逐一核对其他目录的目标产物。
+                    rows.append(dict(row, status="existing", canonical_uid=uid, attachments=attachments))
+                    continue
                 dest = Path(row["dest"])
                 file = store.objects.get(("file", row["dest"]))
                 try:
@@ -396,9 +468,40 @@ def previous(db: Path, task: dict) -> list[dict]:
                             image_states[path] = True
                     if image_states[path]:
                         protected.append(str(path))
-                rows.append(dict(row, status="existing", target_identity=sig, protected_art=protected,
-                                 modified_hardlink=modified_hardlink))
+                rows.append(dict(row, status="existing", canonical_uid=uid, target_identity=sig, protected_art=protected,
+                                 modified_hardlink=modified_hardlink,
+                                 attachments=attachments))
         return rows
+
+
+def previous_standalone(db: Path, task: dict) -> list[dict]:
+    """读取本任务已提交的独立资料清单；恢复未完成事务由 previous 负责。"""
+    if not Path(db).is_file():
+        return []
+    with closing(sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='series_objects'").fetchone():
+            return []
+        records = conn.execute("SELECT name,data FROM series_objects WHERE scope=? AND kind='file' "
+                               "AND json_extract(data,'$.kind')='standalone' ORDER BY name",
+                               (_scope(task, _absolute(task["target"])),))
+        rows = []
+        for name, raw in records:
+            meta = json.loads(raw)
+            rows.append(dict(rel=meta["rel"], dest=name, show=meta["show"], season=meta["season"],
+                             source_root=meta.get("source_root", ""), target_identity=meta["sig"], **meta["source_sig"]))
+        return rows
+
+
+def previous_duplicates(db: Path, task: dict) -> list[dict]:
+    """只读返回本任务已提交的副本登记；当前主片由 canonical_uid 与分集映射关联。"""
+    if not Path(db).is_file():
+        return []
+    scope = _scope(task, _absolute(task["target"]))
+    with closing(sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='series_objects'").fetchone():
+            return []
+        return [json.loads(raw) for raw, in conn.execute(
+            "SELECT data FROM series_objects WHERE scope=? AND kind='duplicate' ORDER BY name", (scope,))]
 
 
 def _xml(tag, values):
@@ -590,7 +693,7 @@ def _carry_sidecars(tx, uid, old_dest, dest, released, cancelled):
             raise FileExistsError(f"重排目标已被占用：{new}")
         stage = tx.temp()
         _stage_owned(tx, old, file, stage, cancelled)
-        _managed_file(tx, new, uid, stage, file["kind"], live)
+        tx.file(new, stage, dict(file, run=tx.run), live)
 
 
 def _prepare_episode(tx, root, row, uid, old, released, cancelled):
@@ -598,6 +701,13 @@ def _prepare_episode(tx, root, row, uid, old, released, cancelled):
     if len(dest.parts) != 3 or dest.parts[0].startswith("."):
         raise ValueError("目标不是有效的剧／季／集路径")
     expected = {key: row[key] for key in _SIG}
+    prior_duplicate = tx.store.objects.get(("duplicate", str(rel)))
+    if prior_duplicate and _active_duplicate(tx.store, root, row, expected, prior_duplicate, cancelled):
+        raise ValueError("该来源仍是已登记的重复副本，请重新扫描核对关联的分集")
+    approved = row.get("retry_assets") if tx.retry_only else None
+    if tx.retry_only and (not isinstance(approved, dict) or
+                          (old and any(row.get(k) != old.get(k) for k in ("dest", "show", "season", "episode")))):
+        raise ValueError("重试预览资产或原映射已改变，请重新扫描")
     action = row["action"]
     if action not in {"link", "copy", "link_copy", "remux", "transcode"}:
         raise ValueError("未知的写入策略")
@@ -620,6 +730,8 @@ def _prepare_episode(tx, root, row, uid, old, released, cancelled):
         if old and "conversion" in old:
             pin["conversion"] = old["conversion"]
         if need_media:
+            if approved is not None and not (approved.get("media") or (replaced and row.get("replace_confirmed"))):
+                raise ValueError("视频目标在重试预览后已改变，请重新扫描")
             stage = tx.temp(dest.suffix)
             old_media = tx.current(old["dest"]) if old and not replaced and old["dest"] != str(dest) else None
             if old_media and _signature_at(tx.store.root, old["dest"]) == old_media["sig"]:
@@ -637,18 +749,30 @@ def _prepare_episode(tx, root, row, uid, old, released, cancelled):
         if runtime:
             ET.SubElement(nfo, "runtime").text = str(max(1, round(runtime / 60)))
         ET.SubElement(nfo, "uniqueid", type="localseriesorganizer").text = uid
-        _write_metadata(tx, dest.with_suffix(".nfo"), uid, _xml_bytes(nfo), "nfo", released)
+        if approved is None or str(dest.with_suffix(".nfo")) in approved.get("nfo", ()):
+            _write_metadata(tx, dest.with_suffix(".nfo"), uid, _xml_bytes(nfo), "nfo", released)
+        reviewed_subs = ({sub["dest"]: sub for sub in approved.get("subtitles", ())}
+                         if approved is not None else None)
         matches = []
-        for name in sorted(os.listdir(parent)):
+        names = os.listdir(parent) if reviewed_subs is None or reviewed_subs else ()
+        for name in sorted(names):
             if not name.startswith(rel.stem + ".") or Path(name).suffix.lower() not in _SUBTITLES:
                 continue
             # If another video has a longer matching basename, the subtitle belongs to that video.
             matches.append(name)
-        siblings = {Path(n).stem for n in os.listdir(parent) if Path(n).suffix.lower() == rel.suffix.lower()}
+        siblings = {Path(n).stem for n in names if Path(n).suffix.lower() == rel.suffix.lower()}
         for name in matches:
             if any(len(stem) > len(rel.stem) and name.startswith(stem + ".") for stem in siblings):
                 continue
             target = dest.parent / (dest.stem + name[len(rel.stem):])
+            reviewed = None
+            if reviewed_subs is not None:
+                reviewed = reviewed_subs.pop(str(target), None)
+                if reviewed is None:
+                    continue
+                if (reviewed["rel"] != str(rel.parent / name)
+                        or _sig_at(parent, name) != {key: reviewed[key] for key in _SIG}):
+                    raise ValueError(f"字幕来源在重试预览后已改变：{name}")
             subtitle = tx.current(target)
             target_sig = _signature_at(tx.store.root, target)
             if target_sig:
@@ -660,19 +784,33 @@ def _prepare_episode(tx, root, row, uid, old, released, cancelled):
                 stage = tx.temp()
                 identity = _signature(os.fstat(sub.fileno()))
                 _copy(sub.fileno(), stage, cancelled)
-                if _sig_at(parent, name) != identity:
+                if _sig_at(parent, name) != identity or (reviewed and identity != {key: reviewed[key] for key in _SIG}):
                     raise ValueError("字幕在复制时发生变化")
-                _managed_file(tx, target, uid, stage, "subtitle", target_sig)
+                if tx.independent or reviewed:
+                    tx.subtitle_sources[rel.parent / name] = identity
+                tx.file(target, stage, dict(owner=uid, kind="subtitle", run=tx.run,
+                                           rel=str(rel.parent / name), source_sig=identity,
+                                           source_root=tx.store.source), target_sig)
+        if reviewed_subs:
+            raise ValueError("已确认字幕的来源缺失或归属发生变化，请重新扫描")
         if old and old["dest"] != str(dest) and not replaced:
             _carry_sidecars(tx, uid, Path(old["dest"]), dest, released, cancelled)
         if _sig_at(parent, rel.name) != expected:
             raise ValueError("发布期间源文件已改变")
-    if not old or any(pin.get(k) != old.get(k) for k in pin) or need_media:
-        tx.change("pin", uid, dict(pin, run=tx.run))
+    if prior_duplicate:
+        tx.change("duplicate", str(rel), None)
+    if (not old or any(pin.get(k) != old.get(k) for k in pin) or need_media
+            or (old.get("source_root") and old["source_root"] != tx.store.source)):
+        # 记录本次核实的源目录。未变化的旧映射不为了补字段而重复写入。
+        tx.change("pin", uid, dict(pin, run=tx.run, source_root=tx.store.source))
     return need_media
 
 
-def _shows(store, run, selected, result, keep_backups=True):
+def _shows(store, run, selected, result, keep_backups=True, *, allowed=None):
+    if allowed is not None:
+        selected = {name: title for name, title in selected.items() if name in {p.parts[0] for p in allowed}}
+        if not selected:
+            return
     shows = {folder: [] for folder in selected}
     for (kind, uid), row in store.objects.items():
         if kind != "pin":
@@ -704,8 +842,10 @@ def _shows(store, run, selected, result, keep_backups=True):
                 for number, (name, season_dir) in sorted(seasons.items()):
                     ET.SubElement(series, "namedseason", number=str(number)).text = name
                     season = _xml("season", [("title", name), ("seasonnumber", number)])
-                    _write_metadata(tx, season_dir / "season.nfo", "", _xml_bytes(season), "shared")
-                _write_metadata(tx, nfo_path, "", _xml_bytes(series), "shared")
+                    if allowed is None or season_dir / "season.nfo" in allowed:
+                        _write_metadata(tx, season_dir / "season.nfo", "", _xml_bytes(season), "shared")
+                if allowed is None or nfo_path in allowed:
+                    _write_metadata(tx, nfo_path, "", _xml_bytes(series), "shared")
                 tx.commit()
         except (ValueError, OSError, RuntimeError) as exc:
             result["errors"].append(f"{folder} · 剧季元数据：{exc}")
@@ -776,11 +916,131 @@ def _art_callback(store, task, row, run_id, artwork):
         return _images(store, row, run_id, files, False)["errors"]
 
 
-def _batch(store, root, rows, run_id, cancelled):
+def _season_key(row):
+    return Path(row["dest"]).parts[0], int(row["season"])
+
+
+def _complete_season_moves(store, prepared):
+    """在完整台账上找出同剧中没有拆分、合并或遗留分集的一对一季迁移。"""
+    replacements = {uid: row for row, uid, old in prepared if old}
+    if not any(old and _season_key(old) != _season_key(row) for row, _, old in prepared):
+        return []
+    outgoing, incoming = defaultdict(set), defaultdict(set)
+    old_dirs, new_dirs = defaultdict(set), defaultdict(set)
+    titles, changed_show = {}, set()
+    for uid in store.pins.values():
+        old = store.objects["pin", uid]
+        new = replacements.get(uid, old)
+        src, dst = _season_key(old), _season_key(new)
+        outgoing[src].add(dst)
+        incoming[dst].add(src)
+        old_dirs[src].add(Path(old["dest"]).parent)
+        new_dirs[dst].add(Path(new["dest"]).parent)
+        titles[dst] = new.get("season_name") or f"Season {dst[1]}"
+        if old["show"] != new["show"] or src[0] != dst[0]:
+            changed_show.update((src, dst))
+    moves, visited = [], set()
+    for src, targets in list(outgoing.items()):
+        if src in visited or targets == {src}:
+            continue
+        component, pending = set(), [src]
+        while pending:
+            key = pending.pop()
+            if key not in component:
+                component.add(key)
+                pending.extend(outgoing.get(key, ()))
+                pending.extend(incoming.get(key, ()))
+        visited.update(component)
+        if (component & changed_show or any(len(outgoing[k]) > 1 or len(incoming[k]) > 1
+                                             or len(old_dirs[k]) > 1 or len(new_dirs[k]) > 1 for k in component)):
+            continue
+        for key in sorted(component):
+            if outgoing[key]:
+                dst, = outgoing[key]
+                moves.append((key, dst, next(iter(old_dirs[key])), next(iter(new_dirs[dst])), titles[dst]))
+    return moves
+
+
+def _season_poster(key):
+    folder, number = key
+    return Path(folder) / f"season{number:02}-poster.jpg"
+
+
+def _season_signature(root, path):
+    """同时核对实际季资源与媒体库视为等价的文件名。"""
+    try:
+        with _directory(path.parent, start=root) as fd:
+            aliases = [name for name in os.listdir(fd) if name != path.name and planner.normal(name) == planner.normal(path.name)]
+            if aliases:
+                raise FileExistsError(f"季资源存在等价名称：{path.parent / aliases[0]}")
+            return _sig_at(fd, path.name)
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"无法核对季资源 {path}：{exc}") from exc
+
+
+def _verify_season_assets(root, expected):
+    for name, signature in expected.items():
+        if _season_signature(root, Path(name)) != signature:
+            raise ValueError(f"季资源在操作后已改变，请核对：{name}")
+
+
+def _season_asset(tx, path, kind, source):
+    """确认季资源为本任务托管；尚无旧季的目标位置必须为空。"""
+    record = tx.current(path)
+    live = _season_signature(tx.store.root, path)
+    if record is None and live is None:
+        return None
+    if not source or not record or record["kind"] != kind or record["owner"] or live != record["sig"]:
+        raise FileExistsError(f"季资源未登记、已被修改或目标被占用：{path}")
+    return live
+
+
+def _guard_standalone_seasons(store, affected, ignore_run=None):
+    """保留依赖当前季编号的独立资料，并告知可撤销的登记批次。"""
+    if affected:
+        for (kind, name), meta in store.objects.items():
+            if (kind == "file" and meta["kind"] == "standalone" and meta["run"] != ignore_run
+                    and (Path(name).parts[0], meta["season"]) in affected):
+                raise ValueError(f"季映射仍有独立资料 {name}，请先核对或撤销资料批次 {meta['run']}")
+
+
+def _stage_season_moves(tx, moves, cancelled):
+    """先保留各原季封面，再与媒体在同一事务交换或迁至空季，按新季号生成 NFO。"""
+    if not moves:
+        return
+    sources = {p for src, _, directory, _, _ in moves for p in (_season_poster(src), directory / "season.nfo")}
+    targets = {p for _, dst, _, directory, _ in moves for p in (_season_poster(dst), directory / "season.nfo")}
+    if len(sources) != 2 * len(moves) or len(targets) != 2 * len(moves):
+        raise ValueError("多个季共用同一元数据目录，请核对季映射")
+    live = {p: _season_asset(tx, p, "art" if p.suffix == ".jpg" else "shared", p in sources)
+            for p in sorted(sources | targets)}
+    tx.season_assets = {str(path): sig for path, sig in live.items()}
+    for path in sorted(sources - targets):
+        if live[path]:
+            tx.file(path, None, None, live[path])
+    for src, dst, _, directory, title in moves:
+        _check_cancel(cancelled)
+        old, new = _season_poster(src), _season_poster(dst)
+        if live[old]:
+            stage = tx.temp()
+            _stage_owned(tx, old, tx.current(old), stage, cancelled)
+            _managed_file(tx, new, "", stage, "art", live[new])
+        elif live[new]:
+            tx.file(new, None, None, live[new])
+        nfo = _xml("season", [("title", title), ("seasonnumber", dst[1])])
+        _write_metadata(tx, directory / "season.nfo", "", _xml_bytes(nfo), "shared")
+        tx.season_moves.append([src[0], src[1], dst[1]])
+
+
+def _batch(store, root, rows, run_id, cancelled, transaction=None):
     prepared = []
     moved = set()
     for row in rows:
         uid, old = _pin_for(store, row)
+        if transaction and transaction.independent and (old or any(entry[0]["rel"] == row["rel"] for entry in prepared)):
+            raise ValueError("批次中的来源已有映射或重复")
         prepared.append((row, uid, old))
         if old and old["dest"] != row["dest"]:
             moved.add(uid)
@@ -800,10 +1060,13 @@ def _batch(store, root, rows, run_id, cancelled):
         if (pin["dest"].casefold() in destinations or
                 (pin["show"].casefold(), int(pin["season"]), int(pin["episode"])) in numbers):
             raise ValueError("目标或季集编号已被其他条目占用")
-    with closing(_Transaction(store, run_id)) as tx:
+    with closing(transaction or _Transaction(store, run_id)) as tx:
         if moved:
+            seasons = _complete_season_moves(store, prepared)
+            _guard_standalone_seasons(store, {key for src, dst, *_ in seasons for key in (src, dst)})
+            _stage_season_moves(tx, seasons, cancelled)
             for (kind, name), meta in store.objects.items():
-                if kind != "file" or meta["owner"] not in moved:
+                if kind != "file" or meta["owner"] not in moved or meta["kind"] == "attachment":
                     continue
                 live = _signature_at(store.root, name)
                 if live and meta["sig"] != live:
@@ -815,12 +1078,23 @@ def _batch(store, root, rows, run_id, cancelled):
         written = 0
         for row, uid, old in prepared:
             _check_cancel(cancelled)
-            written += _prepare_episode(tx, root, row, uid, old, moved, cancelled)
+            if _prepare_episode(tx, root, row, uid, old, moved, cancelled):
+                written += 1
+                if tx.retry_only:
+                    tx.written_media.add(row["rel"])
+            if tx.independent:
+                tx.boundaries.append((len(tx.ops), len(tx.changes)))
         # Recheck all sources after the last file has been staged, particularly for a multi-episode reorder.
         for row in rows:
             if _signature_at(root, row["rel"]) != {k: row[k] for k in _SIG}:
                 raise ValueError("来源在发布准备期间已改变")
+        for path, signature in tx.subtitle_sources.items():
+            if _signature_at(root, path) != signature:
+                raise ValueError(f"字幕在批次准备期间已改变：{path}")
         _check_cancel(cancelled)
+        _verify_season_assets(tx.store.root, tx.season_assets)
+        _check_cancel(cancelled)
+        tx.prepared_count = written
         tx.commit()
         affected = {}
         for row, uid, old in prepared:
@@ -830,35 +1104,680 @@ def _batch(store, root, rows, run_id, cancelled):
         return written, affected
 
 
-def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, cancelled, artwork=None) -> dict:
+def _attachment_owner(store, root, row):
+    """Verify the published video and its source against the reviewed episode."""
+    uid = store.pins.get(row["rel"])
+    pin = store.objects.get(("pin", uid))
+    media = store.objects.get(("file", row["dest"]))
+    expected = {key: row[key] for key in _SIG}
+    if (not pin or pin["dest"] != row["dest"] or any(pin[key] != expected[key] for key in _SIG)
+            or not media or media["kind"] != "media" or media["owner"] != uid
+            or _signature_at(store.root, row["dest"]) != media["sig"]
+            or _signature_at(root, row["rel"]) != expected):
+        raise ValueError("附件所属集的来源或发布目标已改变")
+    return uid
+
+
+def _publish_attachment(tx, root, row, item, old_name, transfer, cancelled):
+    """Install or rebind one source document and journal its old and new names together."""
+    episode, media = _relative(row["rel"]), _relative(row["dest"])
+    source, dest = _relative(item["rel"]), _relative(item["dest"])
+    name, reason = attachment_destination(media, source)
+    if reason:
+        raise ValueError(reason)
+    if source.parent != episode.parent or source == episode or str(dest) != name:
+        raise ValueError("附件来源或目标与所属集不匹配")
+    if transfer not in ("link", "link_copy", "copy"):
+        raise ValueError("未知的附件传输方式")
+    expected = {key: item[key] for key in _SIG}
+    uid = _attachment_owner(tx.store, root, row)
+    with _directory(source.parent, start=root) as parent, _open_file(parent, source.name) as stream:
+        if _signature(os.fstat(stream.fileno())) != expected or _sig_at(parent, source.name) != expected:
+            raise ValueError("附件来源在预览后已改变")
+        old = tx.current(old_name) if old_name else None
+        old_sig = _signature_at(tx.store.root, old_name) if old else None
+        if old_sig and old_sig != old["sig"]:
+            raise FileExistsError(f"已发布附件已被修改：{old_name}")
+        live = old_sig if str(dest) == old_name else _signature_at(tx.store.root, dest)
+        if str(dest) != old_name and (live or tx.current(dest)):
+            raise FileExistsError(f"附件目标已被占用：{dest}")
+        with _directory(dest.parent, start=tx.store.root) as folder:
+            normalized = unicodedata.normalize("NFKC", dest.name).casefold()
+            if any(name != dest.name and unicodedata.normalize("NFKC", name).casefold() == normalized
+                   for name in os.listdir(folder)):
+                raise FileExistsError(f"存在等价名称的附件目标：{dest}")
+        if item.get("previous_rel"):
+            previous = _relative(item["previous_rel"])
+            old_episode = _relative(row.get("previous_rel") or row["rel"])
+            if (not live or old["owner"] != uid or old["rel"] != str(previous) or old["source_sig"] != expected
+                    or previous.name != source.name or previous.parent != old_episode.parent
+                    or old_episode.parent == episode.parent or row.get("previous_dest") != row["dest"]
+                    or row.get("previous_identity") != {key: row[key] for key in _SIG}
+                    or _signature_at(root, previous) is not None or _signature_at(root, old_episode) is not None):
+                raise ValueError("附件更名前的来源、身份或所属集无法唯一核实")
+            _check_cancel(cancelled)
+            _attachment_owner(tx.store, root, row)
+            if _sig_at(parent, source.name) != expected or _signature_at(tx.store.root, dest) != old["sig"]:
+                raise ValueError("更名期间附件来源或目标已改变")
+            tx.change("file", str(dest), dict(old, run=tx.run, rel=str(source), source_root=tx.store.source))
+            tx.commit()
+            return True
+        if live and old["owner"] == uid and old["source_sig"] == expected:
+            return False
+        stage = tx.temp()
+        _link_or_copy(stream.fileno(), parent, source.name, tx, stage, transfer, cancelled)
+        if _sig_at(parent, source.name) != expected or _sig_at(tx.fd, stage.name)["size"] != expected["size"]:
+            raise ValueError("附件来源在发布期间已改变")
+        if old and old_name != str(dest):
+            if old_sig:
+                tx.file(old_name, None, None, old_sig)
+            else:
+                tx.change("file", old_name, None)
+        tx.file(dest, stage, dict(owner=uid, kind="attachment", run=tx.run, rel=str(source),
+                                  source_sig=expected, source_root=tx.store.source), live)
+        _check_cancel(cancelled)
+        _attachment_owner(tx.store, root, row)
+        tx.commit()
+        return True
+
+
+def _unique_move_identities(store, root, rows, task, cancelled):
+    """Recount reviewed move candidates once, inside the pinned source root, without probing media."""
+    wanted = set()
+    for row in rows:
+        for item in row["attachments"]:
+            if item.get("previous_rel"):
+                wanted.update((("video", planner.identity(row)), ("material", planner.identity(item))))
+    if not wanted:
+        return set()
+    registered = Counter()
+    for (kind, _), item in store.objects.items():
+        if kind == "pin":
+            registered["video", planner.identity(item)] += 1
+        elif kind == "file" and item["kind"] == "attachment":
+            registered["material", planner.identity(item["source_sig"])] += 1
+    signatures = {sig for _, sig in wanted}
+    present = Counter()
+    extensions = planner.video_extensions(task)
+
+    def scan_error(exc):
+        raise exc
+
+    for _, dirs, files, fd in os.fwalk(".", dir_fd=root, onerror=scan_error, follow_symlinks=False):
+        _check_cancel(cancelled)
+        dirs[:] = [name for name in dirs if planner.source_directory_kind(name) == "directory"]
+        for name in files:
+            _check_cancel(cancelled)
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            sig = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+            if sig in signatures and stat.S_ISREG(st.st_mode):
+                present[planner.source_file_kind(Path(name), extensions), sig] += 1
+    return {key for key in wanted if present[key] == registered[key] == 1}
+
+
+def _attachments(store, root, rows, task, run, cancelled, result):
+    if not rows:
+        return
+    paths = {meta["rel"]: name for (kind, name), meta in store.objects.items()
+             if kind == "file" and meta["kind"] == "attachment"}
+    standalone, standalone_identities = _registered_materials(store, ("standalone",))
+    try:
+        unique = _unique_move_identities(store, root, rows, task, cancelled)
+        scan_error = ""
+    except (OSError, ValueError) as exc:
+        unique, scan_error = set(), str(exc)
+    for row in rows:
+        for item in row.get("attachments", []):
+            if cancelled and cancelled():
+                return
+            try:
+                with closing(_Transaction(store, run)) as tx:
+                    old_rel = item.get("previous_rel") or item["rel"]
+                    registered = standalone.get(item["rel"]) or standalone.get(old_rel)
+                    if registered:
+                        raise ValueError(f"原资料已独立登记于 {'、'.join(sorted(registered))}，请先核对或撤销")
+                    _verify_material_aliases(store, root, item, standalone_identities[planner.identity(item)])
+                    if old_rel != item["rel"]:
+                        if item["rel"] in paths:
+                            raise ValueError("附件新来源已被其他清单条目使用")
+                        if scan_error:
+                            raise ValueError(f"无法核对更名前后的唯一来源：{scan_error}")
+                        if ("video", planner.identity(row)) not in unique or ("material", planner.identity(item)) not in unique:
+                            raise ValueError("更名前后的附件或所属集身份不唯一")
+                    written = _publish_attachment(tx, root, row, item, paths.get(old_rel),
+                                                  task.get("transfer", "link"), cancelled)
+            except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
+                result["attachments_failed"] += 1
+                result["errors"].append(f"{item.get('rel', row['rel'])} · 附件：{exc}")
+            else:
+                paths.pop(old_rel, None)
+                paths[item["rel"]] = item["dest"]
+                result["attachments_written" if written else "attachments_existing"] += 1
+
+
+def _material_signature(root, path):
+    """逐层核对目录和文件的等价名称，以目录描述符拒绝符号链接。"""
+    with ExitStack() as stack:
+        parent = root
+        for index, part in enumerate(path.parts):
+            folded = planner.normal(part)
+            if any(name != part and planner.normal(name) == folded for name in os.listdir(parent)):
+                raise FileExistsError(f"资料路径含等价名称：{path}")
+            if index == len(path.parts) - 1:
+                return _sig_at(parent, part)
+            try:
+                parent = stack.enter_context(_directory(Path(part), start=parent))
+            except FileNotFoundError:
+                return None
+
+
+def _standalone_paths(item, media_dirs, extensions):
+    """核对资料类型、剧季前缀及从源路径原样保留的非空后缀。"""
+    source, dest = _relative(item["rel"]), _relative(item["dest"])
+    show, season = item["show"], item["season"]
+    if not isinstance(show, str) or not show.strip() or (season is not None and (type(season) is not int or season < 0)):
+        raise ValueError("独立资料所属剧名或季号无效")
+    if (planner.source_file_kind(source, extensions) != "material"
+            or any(planner.source_directory_kind(part) != "directory" for part in source.parts[:-1])):
+        raise ValueError("该来源不属于可整理的普通资料")
+    prefix = Path(planner.safe_component(show, 100))
+    if planner.source_directory_kind(prefix.name) != "directory":
+        raise ValueError(f"独立资料目标剧目录为系统或保留目录：{prefix}")
+    if season is not None:
+        prefix /= f"Season {season:02d}"
+        if planner.normal(str(prefix)) not in media_dirs:
+            raise ValueError(f"目标季尚无已登记分集，无法确认独立资料归属：{prefix}")
+    elif any(planner.normal(str(parent)) in media_dirs for parent in dest.parents):
+        raise ValueError(f"未归季的独立资料与媒体季目录重叠：{dest}")
+    if prefix not in dest.parents:
+        raise ValueError(f"独立资料目标不属于所选剧季：{dest}")
+    suffix = dest.relative_to(prefix).parts
+    if source.parts[-len(suffix):] != suffix:
+        raise ValueError(f"独立资料目标未保留原始路径和文件名：{dest}")
+    return source, dest
+
+
+def _verify_standalone_season(store, item, media_dirs):
+    """仅核查被请求季的媒体，复用该季的首个有效成员并跳过已失效的记录。"""
+    season = item["season"]
+    if season is None:
+        return
+    folder = Path(planner.safe_component(item["show"], 100)) / f"Season {season:02d}"
+    candidates = media_dirs[planner.normal(str(folder))]
+    while candidates:
+        uid = candidates[0]
+        pin = store.objects["pin", uid]
+        media = store.objects.get(("file", pin["dest"]))
+        if (pin["show"] == item["show"] and pin["season"] == season and media
+                and media["kind"] == "media" and media["owner"] == uid):
+            try:
+                if _signature_at(store.root, pin["dest"]) == media["sig"]:
+                    return
+            except (OSError, ValueError):
+                pass
+        candidates.popleft()
+    raise ValueError(f"目标季无身份相符的已发布视频，无法确认独立资料归属：{folder}")
+
+
+def _publish_standalone(tx, root, item, source, dest, registered, transfer, cancelled, media_dirs):
+    """独立资料仅首次发布；再次执行时复核同源、同目标和两端文件身份。"""
+    expected = {key: item[key] for key in _SIG}
+    _verify_standalone_season(tx.store, item, media_dirs)
+    if _material_signature(root, source) != expected:
+        raise ValueError("资料来源在预览后已改变")
+    prior = tx.current(dest)
+    live = _material_signature(tx.store.root, dest)
+    if registered:
+        if registered != {str(dest)}:
+            raise ValueError(f"原资料已登记于 {'、'.join(sorted(registered))}，请核对新目标 {dest}")
+        if (not prior or prior["kind"] != "standalone" or prior["source_root"] != tx.store.source
+                or prior["source_sig"] != expected or prior["rel"] != str(source)
+                or prior["season"] != item["season"] or prior["show"] != item["show"]
+                or not live or prior["sig"] != live):
+            raise ValueError(f"原资料登记、所属剧季或文件身份已改变，请核对 {dest}")
+        return False
+    if live or prior or item.get("status") == "existing":
+        raise FileExistsError(f"资料目标已被占用或原登记已改变：{dest}")
+    if transfer not in ("link", "copy", "link_copy"):
+        raise ValueError("未知的资料传输方式")
+    with _directory(source.parent, start=root) as parent, _open_file(parent, source.name) as stream:
+        if _signature(os.fstat(stream.fileno())) != expected:
+            raise ValueError("资料来源在打开时已改变")
+        stage = tx.temp()
+        _link_or_copy(stream.fileno(), parent, source.name, tx, stage, transfer, cancelled)
+        staged = _sig_at(tx.fd, stage.name)
+        if staged["size"] != expected["size"] or _material_signature(root, source) != expected:
+            raise ValueError("资料来源在发布期间已改变")
+        if _material_signature(tx.store.root, dest) is not None:
+            raise FileExistsError(f"资料目标在发布期间已改变：{dest}")
+        meta = dict(kind="standalone", owner="standalone-" + uuid.uuid4().hex, rel=str(source),
+                    source_sig=expected, source_root=tx.store.source, show=item["show"], season=item["season"],
+                    run=tx.run, action=transfer)
+        tx.file(dest, stage, meta, None)
+        _check_cancel(cancelled)
+
+        def verify_install():
+            _verify_standalone_season(tx.store, item, media_dirs)
+            if _material_signature(root, source) != expected or _material_signature(tx.store.root, dest) != staged:
+                raise ValueError(f"独立资料在安装时已改变：{dest}")
+
+        tx.commit(verify_install=verify_install)
+    return True
+
+
+def _registered_materials(store, kinds):
+    """按源路径和源文件身份索引已托管的资料，用于检测重复登记及疑似更名。"""
+    registered, identities = defaultdict(set), defaultdict(set)
+    for (kind, name), meta in store.objects.items():
+        if kind == "file" and meta["kind"] in kinds:
+            registered[meta["rel"]].add(name)
+            identities[planner.identity(meta["source_sig"])].add((meta.get("source_root") or store.source, meta["rel"]))
+    return registered, identities
+
+
+def _verify_material_aliases(store, root, item, candidates):
+    """具有同一身份的旧来源须仍是可区分的实际路径，以防更名后重复登记。"""
+    for source_root, old_rel in candidates:
+        if old_rel == item["rel"] and source_root == store.source:
+            continue
+        expected = {key: item[key] for key in _SIG}
+        try:
+            if source_root == store.source:
+                live = _material_signature(root, _relative(old_rel))
+            else:
+                with _directory(_absolute(source_root)) as fd:
+                    live = _material_signature(fd, _relative(old_rel))
+        except FileNotFoundError:
+            live = None
+        if live != expected:
+            raise ValueError(f"同一文件身份的已登记来源 {old_rel} 已改变或消失，请核对资料归属")
+
+
+def _asset_interrupted(store, tx, result, item, success, failure, label):
+    """依提交日志区分已提交与未提交的条目；需要恢复时停止后续发布。"""
+    work = getattr(tx, "work", None)
+    if not work:
+        return False
+    scope = store.scope
+    durable = store.conn.execute("SELECT 1 FROM series_changes WHERE scope=? AND work=? AND state='done'",
+                                 (scope, work)).fetchone()
+    pending = store.conn.execute("SELECT 1 FROM series_changes WHERE scope=? AND state='pending' LIMIT 1",
+                                 (scope,)).fetchone()
+    transient = store.conn.execute("SELECT 1 FROM series_work WHERE scope=? AND transient=1 LIMIT 1",
+                                   (scope,)).fetchone()
+    if durable or pending or transient:
+        result[success if durable else failure] += 1
+        result["recovery_failed"] = True
+        result["errors"].append(f"{item['rel']} · {label}事务{'已提交' if durable else '未提交'}，恢复未完成，停止发布")
+        return True
+    return False
+
+
+def _standalone_files(store, root, items, task, run, cancelled, result, blocked, on_progress, offset):
+    """逐份提交独立资料，普通冲突仅影响相应资料。"""
+    if not items:
+        return
+    registered, identities = _registered_materials(store, ("attachment", "standalone"))
+    shows = defaultdict(set)
+    for (kind, name), meta in store.objects.items():
+        if kind == "pin" or (kind == "file" and meta["kind"] == "standalone"):
+            path = Path(meta["dest"] if kind == "pin" else name)
+            shows[planner.normal(path.parts[0])].add(meta["show"])
+    for item in items:
+        if isinstance(item.get("show"), str) and item.get("status") in ("ready", "existing"):
+            folder = planner.safe_component(item["show"], 100)
+            shows[planner.normal(folder)].add(item["show"])
+    media_dirs = defaultdict(deque)
+    for uid in store.pins.values():
+        parent = Path(store.objects["pin", uid]["dest"]).parent
+        media_dirs[planner.normal(str(parent))].append(uid)
+    extensions = planner.video_extensions(task)
+    for index, item in enumerate(items, 1):
+        if cancelled and cancelled():
+            return
+        tx = None
+        try:
+            if item.get("status") not in ("ready", "existing"):
+                raise ValueError(item.get("reason") or "资料未通过预览")
+            source, dest = _standalone_paths(item, media_dirs, extensions)
+            if len(shows[planner.normal(dest.parts[0])]) != 1:
+                raise ValueError(f"多个剧名共用同一目标目录，请核对独立资料归属：{dest.parts[0]}")
+            if dest.parts[0] in blocked:
+                raise ValueError("所属剧的季重排受阻，请重新核对资料映射")
+            identity = planner.identity(item)
+            _verify_material_aliases(store, root, item, identities[identity])
+            with closing(_Transaction(store, run)) as tx:
+                written = _publish_standalone(tx, root, item, source, dest, registered[str(source)],
+                                             task.get("transfer", "link"), cancelled, media_dirs)
+            registered[str(source)].add(str(dest))
+            identities[identity].add((store.source, str(source)))
+            result["standalone_written" if written else "standalone_existing"] += 1
+        except InterruptedError:
+            return
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
+            result["errors"].append(f"{item.get('rel', '')} · 独立资料：{exc}")
+            if _asset_interrupted(store, tx, result, item, "standalone_written", "standalone_failed", "资料"):
+                return
+            result["standalone_failed"] += 1
+        if on_progress:
+            on_progress(offset + index, offset + len(items), "独立资料 · " + item.get("rel", ""))
+
+
+def _duplicate_media(store, uid, expected):
+    """核实本任务持有的主片来源、当前媒体映射和实际目标身份。"""
+    pin = store.objects.get(("pin", uid))
+    if (not pin or pin.get("source_root") not in (None, "", store.source)
+            or {key: pin[key] for key in _SIG} != expected):
+        return None
+    media = store.objects.get(("file", pin["dest"]))
+    if (not media or media["kind"] != "media" or media["owner"] != uid
+            or not media.get("sig") or _signature_at(store.root, pin["dest"]) != media["sig"]):
+        return None
+    return media["sig"]
+
+
+def _active_duplicate(store, root, row, expected, prior, cancelled):
+    """普通发布须保留仍相同的副本，主片更换季号不解除关联。"""
+    if prior["source_root"] != store.source or prior["source_sig"] != expected:
+        return False
+    uid = prior["canonical_uid"]
+    pin = store.objects.get(("pin", uid))
+    if not pin:
+        return False
+    decision = row.get("decision") or {}
+    if (store.duplicate_scope != "task" and any(decision.get(key) is not None
+            and row[key] != prior[key] and row[key] != pin[key] for key in ("show", "season"))):
+        return False
+    canonical_sig = prior["canonical_sig"]
+    if _duplicate_media(store, uid, canonical_sig) != prior.get("canonical_target_sig") or not prior.get("canonical_target_sig"):
+        return False
+    if _signature_at(root, pin["rel"]) not in (None, canonical_sig):
+        return False
+    source_time = duplicates.source_ctime_ns(root, row["rel"], expected)
+    try:
+        canonical_time = duplicates.source_ctime_ns(root, pin["rel"], canonical_sig)
+    except FileNotFoundError:
+        canonical_time = None
+    if (source_time == prior.get("source_ctime_ns") and prior.get("canonical_ctime_ns") is not None
+            and canonical_time in (None, prior["canonical_ctime_ns"])):
+        return True
+    digest = duplicates.sha256_source(root, row["rel"], dict(expected, ctime_ns=source_time), cancelled)
+    if canonical_time is None:
+        return digest == prior["sha256"]
+    return digest == duplicates.sha256_source(root, pin["rel"], dict(canonical_sig, ctime_ns=canonical_time), cancelled)
+
+
+def _register_duplicate(tx, root, row, cancelled):
+    """重复来源只登记和主片之间的字节关系，不发布文件或预留集号。"""
+    store = tx.store
+    rel = str(_relative(row["rel"]))
+    canonical = str(_relative(row["duplicate_of"]))
+    if rel == canonical or rel in store.pins:
+        raise ValueError("副本来源不能与主片相同，也不能注销已发布的视频")
+    uid = store.pins.get(canonical)
+    expected = {key: row[key] for key in _SIG}
+    main_sig = {key: row["duplicate_identity"][key] for key in _SIG}
+    media_sig = _duplicate_media(store, uid, main_sig)
+    if media_sig is None:
+        raise ValueError(f"主片尚未发布或来源、目标身份已改变：{canonical}")
+    pin = store.objects["pin", uid]
+    if any(row.get(key) != pin[key] for key in ("show", "season", "episode", "dest")):
+        raise ValueError(f"副本引用的主片剧季集号或目标在预览后已改变：{canonical}")
+    digest = row["sha256"]
+    if (not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest)
+            or expected["size"] != main_sig["size"]):
+        raise ValueError("副本大小或 SHA-256 登记不匹配")
+
+    binding = dict(kind="duplicate", rel=rel, source_root=store.source, source_sig=expected, sha256=digest,
+                   canonical_uid=uid, canonical_sig=main_sig, canonical_target_sig=media_sig)
+    prior = store.objects.get(("duplicate", rel))
+    source_time = duplicates.source_ctime_ns(root, rel, expected)
+    try:
+        canonical_time = duplicates.source_ctime_ns(root, canonical, main_sig)
+    except FileNotFoundError:
+        canonical_time = None
+    binding.update(source_ctime_ns=source_time,
+                   canonical_ctime_ns=canonical_time if canonical_time is not None else (prior or {}).get("canonical_ctime_ns"))
+    unchanged = (prior is not None and binding["canonical_ctime_ns"] is not None
+                 and all(prior.get(key) == value for key, value in binding.items()))
+    if canonical_time is None and not unchanged:
+        raise ValueError(f"主片来源缺失，无法重新核对 SHA-256：{canonical}")
+
+    def verify():
+        _check_cancel(cancelled)
+        try:
+            live_main = duplicates.source_ctime_ns(root, canonical, main_sig)
+        except FileNotFoundError:
+            live_main = None
+        if (live_main != canonical_time or duplicates.source_ctime_ns(root, rel, expected) != source_time
+                or _duplicate_media(store, uid, main_sig) != media_sig):
+            raise ValueError("副本来源、主片来源或目标身份在核对期间改变")
+
+    verify()
+    if unchanged:
+        return False
+    for name, signature, changed_at in ((canonical, main_sig, canonical_time), (rel, expected, source_time)):
+        if duplicates.sha256_source(root, name, dict(signature, ctime_ns=changed_at), cancelled) != digest:
+            raise ValueError(f"来源内容与预览的 SHA-256 不符：{name}")
+    tx.change("duplicate", rel, dict(binding, canonical_rel=canonical, canonical_dest=pin["dest"],
+                                    show=pin["show"], season=pin["season"], episode=pin["episode"], run=tx.run))
+    tx.commit(verify_install=verify)
+    return True
+
+
+def _duplicates(store, root, rows, run, cancelled, result, on_progress, offset, total):
+    """在主片发布后逐条核实副本，独立统计登记结果。"""
+    for index, row in enumerate(rows, 1):
+        if cancelled and cancelled():
+            return
+        tx = _Transaction(store, run)
+        try:
+            with closing(tx):
+                written = _register_duplicate(tx, root, row, cancelled)
+            result["duplicates_recorded" if written else "duplicates_existing"] += 1
+        except InterruptedError:
+            return
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            result["errors"].append(f"{row['rel']} · 重复副本：{exc}")
+            if _asset_interrupted(store, tx, result, row, "duplicates_recorded", "duplicates_failed", "副本登记"):
+                return
+            result["duplicates_failed"] += 1
+        if on_progress:
+            on_progress(offset + index, total, "重复副本 · " + row["rel"])
+
+
+def _failed_episodes(result, group, reason):
+    result["failed"] += len(group)
+    result["errors"].append(f"{group[0]['rel']} · {reason}")
+    for row in group:
+        for item in row.get("attachments", []):
+            result["attachments_failed"] += 1
+            result["errors"].append(f"{item['rel']} · 附件所属集未能发布：{row['rel']}")
+
+
+def _standalone_season_conflicts(store, rows):
+    """使用锁定后的台账再核对季映射和剧级资料目录，避免新媒体接管原资料目录。"""
+    docs = [dict(dest=name, show=meta["show"], season=meta["season"]) for (kind, name), meta in store.objects.items()
+            if kind == "file" and meta["kind"] == "standalone"]
+    if not docs:
+        return {}, set()
+    candidates = [dict(row) for row in rows if row.get("status") in ("ready", "existing")]
+    previous_rows = [store.objects["pin", uid] for uid in store.pins.values()]
+    blocked = planner.protect_standalone_seasons(candidates, previous_rows, docs)
+    return ({row["rel"]: row["reason"] for row in candidates if row["status"] == "conflict"},
+            {planner.safe_component(show, 100) for show in blocked})
+
+
+def _material_conflicts(store, rows):
+    """Rebuild attachment ownership from the locked ledger before changing any media prefixes."""
+    if not store.attachments:
+        return {}
+    previous = []
+    for uid in store.pins.values():
+        pin = store.objects["pin", uid]
+        attachments = [dict(rel=store.objects["file", name]["rel"], dest=name)
+                       for name in store.attachments.get(uid, ())]
+        previous.append(dict(rel=pin["rel"], dest=pin["dest"], attachments=attachments))
+    return attachment_prefix_conflicts([r for r in rows if r.get("status") in ("ready", "existing")], previous)
+
+
+def _new_link_groups(store, task, rows):
+    """同季连续且首次以原格式硬链接发布的分集可共用一次物理提交。"""
+    group = []
+    season = None
+    for row in rows:
+        eligible = (task.get("transfer", "link") == "link" and row.get("status") == "ready" and row.get("action") == "link"
+                    and not any(row.get(key) for key in ("previous_rel", "previous_dest", "previous_identity", "replace_confirmed"))
+                    and row["rel"] not in store.pins
+                    and Path(row["dest"]).suffix.casefold() == Path(row["rel"]).suffix.casefold())
+        current = (row["show"], row["season"], Path(row["dest"]).parent) if eligible else None
+        if group and (season != current or len(group) == _NEW_LINK_BATCH):
+            yield group, True
+            group = []
+        if eligible:
+            group.append(row)
+            season = current
+        else:
+            yield [row], False
+    if group:
+        yield group, True
+
+
+def _planned_season_change(row):
+    """识别预览要求同剧跨季搬迁的条目，受阻时隔离依赖旧季腾空的新分集。"""
+    old, new = row.get("previous_dest"), row.get("dest")
+    if old and new:
+        old, new = Path(old), Path(new)
+        if len(old.parts) == len(new.parts) == 3 and old.parts[0] == new.parts[0] and old.parent != new.parent:
+            return new.parts[0]
+    return None
+
+
+def _verify_committed_group(store, work):
+    """提交后遇到异常，先核对落盘台账及目标身份，再继续依赖该映射的发布。"""
+    for (raw,) in store.conn.execute("SELECT journal FROM series_changes WHERE scope=? AND work=? AND state='done'",
+                                     (store.scope, work)):
+        journal = json.loads(raw)
+        _verify_season_assets(store.root, journal.get("season_assets", {}))
+        for kind, key, _, after in journal["changes"]:
+            if store.objects.get((kind, key)) != after:
+                raise ValueError(f"已提交的映射无法复核：{key}")
+        for op in journal["ops"]:
+            if _signature_at(store.root, op["path"]) != op["new"]:
+                raise ValueError(f"已提交的目标身份无法复核：{op['path']}")
+
+
+def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, cancelled, artwork=None,
+            *, standalone_files=(), retry_only=False) -> dict:
     result = _summary()
+    result.update(attachments_written=0, attachments_existing=0, attachments_failed=0,
+                  standalone_written=0, standalone_existing=0, standalone_failed=0,
+                  duplicates_recorded=0, duplicates_existing=0, duplicates_failed=0)
+    duplicate_rows = [row for row in rows if row.get("status") == "duplicate" and not row.get("duplicate_blocked")
+                      and row.get("duplicate_canonical_status", "existing") in ("ready", "existing")]
+    rows = [row for row in rows if row.get("status") != "duplicate"]
     total = len(rows)
+    standalone_files = tuple(standalone_files)
+    progress_total = total + len(duplicate_rows) + len(standalone_files)
     with _session(db, task) as store, _directory(_absolute(task["source"])) as source_root:
         moves, ordinary = [], []
+        conflicts = _material_conflicts(store, rows)
+        changes = {row["rel"]: show for row in rows if (show := _planned_season_change(row))}
+        blocked = {show for row in rows if (show := changes.get(row["rel"]))
+                   and (row["rel"] in conflicts or row.get("status") not in ("ready", "existing"))}
+        standalone_conflicts, protected_shows = _standalone_season_conflicts(store, rows)
+        conflicts.update(standalone_conflicts)
+        blocked.update(protected_shows)
+        for show in sorted(blocked):
+            result["errors"].append(f"{show} · 季重排受阻，已跳过依赖新季映射的条目")
         for row in rows:
-            if row.get("status") not in ("ready", "existing"):
+            if row["rel"] in conflicts:
+                _failed_episodes(result, [row], conflicts[row["rel"]])
+            elif row["rel"] in changes and row.get("status") == "conflict":
+                _failed_episodes(result, [row], row.get("reason") or "季重排存在冲突")
+            elif (row.get("status") not in ("ready", "existing")
+                  or (row.get("dest") and Path(row["dest"]).parts[0] in blocked)):
                 result["skipped"] += 1
             elif row.get("previous_dest") and row["previous_dest"] != row["dest"]:
                 moves.append(row)
             else:
-                ordinary.append([row])
-        groups = ([moves] if moves else []) + ordinary
-        done = result["skipped"]
+                ordinary.append(row)
+        groups = deque([(moves, False)] if moves else [])
+        groups.extend(_new_link_groups(store, task, ordinary))
+        done = result["skipped"] + result["failed"]
         selected = {}
-        for group in groups:
+        attachment_rows = []
+        shared_nfo = set() if retry_only else None
+        while groups:
+            group, fresh = groups.popleft()
             if cancelled and cancelled():
                 result["skipped"] += total - done
                 break
+            if fresh and len(group) == 1 and group[0]["rel"] in store.pins:
+                fresh = False
+            season_reorder = group is moves and any(row["rel"] in changes for row in group)
+            tx = None
+            if fresh or season_reorder or retry_only:
+                tx = _Transaction(store, run_id, independent=fresh and len(group) > 1)
+                tx.retry_only = retry_only
+            complete = False
             try:
-                count, affected = _batch(store, source_root, group, run_id, cancelled)
+                count, affected = _batch(store, source_root, group, run_id, cancelled, tx)
+                complete = True
             except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as exc:
-                result["failed"] += len(group)
-                result["errors"].append(f"{group[0]['rel']} · {exc}")
-            else:
+                if tx is not None:
+                    # 关闭暂存目录或更新内存映射也可能抛错，以已落盘的清单判定本次提交结果。
+                    durable, = store.conn.execute(
+                        "SELECT COUNT(*) FROM series_changes WHERE scope=? AND run=? AND work=? AND state='done'",
+                        (store.scope, run_id, getattr(tx, "work", ""))).fetchone()
+                    if durable not in (0, len(group) if tx.independent else 1):
+                        raise RuntimeError("批次提交记录不完整，已停止发布，请检查清单") from exc
+                    installed = tx.prepared_count if durable else 0
+                    try:
+                        _recover(store)
+                        store = _Store(store.conn, store.scope, store.root, store.target, store.source, store.duplicate_scope)
+                        if durable and season_reorder:
+                            _verify_committed_group(store, tx.work)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as recovery:
+                        result["recovery_failed"] = True
+                        result["written"] += installed
+                        result["existing"] += len(group) - installed if durable else 0
+                        result["skipped"] += total - done - (len(group) if durable else 0)
+                        result["errors"].append(f"{group[0]['rel']} · 本批已写入 {installed} 集，恢复未完成，停止发布：{recovery}")
+                        return result
+                    if durable:
+                        complete = True
+                        count = installed
+                        affected = {Path(row["dest"]).parts[0]: row["show"] for row in group}
+                        result["errors"].append(f"{group[0]['rel']} · 本批已提交，已重新载入清单：{exc}")
+                    elif fresh and len(group) > 1 and not isinstance(exc, InterruptedError) and not (cancelled and cancelled()):
+                        groups.extendleft(([row], True) for row in reversed(group))
+                        continue
+                if not complete:
+                    if isinstance(exc, InterruptedError) or (cancelled and cancelled()):
+                        result["skipped"] += total - done
+                        break
+                    _failed_episodes(result, group, exc)
+                    if season_reorder:
+                        result["skipped"] += total - done - len(group)
+                        result["errors"].append("季重排未提交，已停止后续发布以保留原季映射")
+                        return result
+            if complete:
                 result["written"] += count
                 result["existing"] += len(group) - count
                 selected.update(affected)
+                attachment_rows.extend(row for row in group if row.get("attachments"))
                 for row in group:
+                    if retry_only:
+                        directory = Path(row["dest"]).parent
+                        allowed = {directory / "season.nfo", directory.parent / "tvshow.nfo"}
+                        if row["rel"] in tx.written_media:
+                            shared_nfo.update(allowed)
+                        else:
+                            shared_nfo.update(p for p in allowed if str(p) in row["retry_assets"].get("nfo", ()))
                     if artwork and not (cancelled and cancelled()):
                         try:
                             result["errors"].extend(_art_callback(store, task, row, run_id, artwork))
@@ -866,8 +1785,16 @@ def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, ca
                             result["errors"].append(f"{row['rel']} · 图片：{exc}")
             done += len(group)
             if on_progress:
-                on_progress(done, total, group[-1]["rel"])
-        _shows(store, run_id, selected, result)
+                on_progress(done, progress_total, group[-1]["rel"])
+        _attachments(store, source_root, attachment_rows, task, run_id, cancelled, result)
+        _duplicates(store, source_root, duplicate_rows, run_id, cancelled, result, on_progress, total, progress_total)
+        if result.get("recovery_failed"):
+            return result
+        _standalone_files(store, source_root, standalone_files, task, run_id, cancelled, result, blocked, on_progress,
+                          total + len(duplicate_rows))
+        if result.get("recovery_failed"):
+            return result
+        _shows(store, run_id, selected, result, allowed=shared_nfo)
     return result
 
 
@@ -884,15 +1811,96 @@ def _stage_backup(tx, oldwork, backup):
     return stage
 
 
+def _guard_attachment_owners(store, changes, ignore_run=None):
+    """Keep registered documents anchored when undoing an episode creation, move or rename."""
+    for kind, uid, before, after in changes:
+        if kind != "pin" or not after:
+            continue
+        for name in store.attachments.get(uid, ()):
+            meta = store.objects["file", name]
+            if meta["run"] == ignore_run:
+                continue
+            if before and Path(before["rel"]).parent == Path(meta["rel"]).parent:
+                restored_name, _ = attachment_destination(before["dest"], meta["rel"])
+                if restored_name == name:
+                    continue
+            raise ValueError(f"原映射仍有关联附件：{meta['rel']}；请先核对或回滚附件批次 {meta['run']}")
+
+
+def _guard_later_attachment_changes(store, run, records):
+    """Later undo journals may restore an earlier attachment or restore its former episode owner."""
+    if not records:
+        return
+    owners = set()
+    for _, _, raw in records:
+        for kind, uid, before, after in json.loads(raw)["changes"]:
+            if kind == "pin" and after and not before:
+                owners.add(uid)
+    # Undo transactions use the reserved undo- prefix and have no user-visible undo of their own.
+    later = store.conn.execute(
+        "SELECT run,journal FROM series_changes WHERE scope=? AND state='done' AND id>? AND run!=? "
+        "AND run NOT LIKE 'undo-%' AND instr(journal,?)>0 ORDER BY id DESC",
+        (store.scope, records[-1][0], run, '"kind":"attachment"'))
+    for later_run, raw in later:
+        for kind, _, before, _ in json.loads(raw)["changes"]:
+            if kind == "file" and before and before["kind"] == "attachment":
+                if before["run"] == run or before["owner"] in owners:
+                    raise ValueError(f"后续批次仍依赖附件原记录：{before['rel']}；请先回滚附件批次 {later_run}")
+
+
+def _match_restored_attachments(store, changes, ops):
+    """A backup restored by copy has a new target inode but retains its recorded source and batch."""
+    for change in changes:
+        kind, key, _, after = change
+        if kind != "file" or not after or after["kind"] != "attachment":
+            continue
+        current = store.objects.get((kind, key))
+        if current and current != after and dict(current, sig=after["sig"]) == after:
+            change[3] = current
+            if key in ops:
+                ops[key]["new"] = current["sig"]
+
+
+def _guard_season_members(store, journal, later_same_run=None):
+    """撤销季迁移前确认当季成员仍与发布清单一致，保留后续批次依赖的资源。"""
+    affected = {(folder, n) for folder, src, dst in journal.get("season_moves", ()) for n in (src, dst)}
+    if not affected:
+        return set()
+    _guard_standalone_seasons(store, affected, ignore_run=later_same_run)
+    expected = {uid for kind, uid, _, after in journal["changes"]
+                if kind == "pin" and after and _season_key(after) in affected}
+    remaining = {uid for uid in store.pins.values() if _season_key(store.objects["pin", uid]) in affected
+                 and (uid in expected or store.objects["pin", uid].get("run") != later_same_run)}
+    if remaining != expected:
+        raise ValueError("季迁移后的成员已改变，请先核对并撤销后续分集批次")
+    return {str(_season_poster(key)) for key in affected}
+
+
 def rollback(db: Path, task: dict, run_id: str) -> dict:
     result = dict(_summary(), removed=0, restored=0)
     if not Path(db).exists():
         return result
     undo = "undo-" + uuid.uuid4().hex
     with _session(db, task) as store:
+        if store.conn.execute("SELECT 1 FROM series_changes WHERE scope=? AND run=? AND state='expired' LIMIT 1",
+                              (store.scope, run_id)).fetchone():
+            raise ValueError("本批次的撤销备份已到期清理")
         records = store.conn.execute(
             "SELECT id,work,journal FROM series_changes WHERE scope=? AND run=? AND state='done' ORDER BY id DESC",
             (store.scope, run_id)).fetchall()
+        season_posters = set()
+        try:
+            for _, _, raw in records:
+                if '"season_moves":' in raw:
+                    season_posters.update(_guard_season_members(store, json.loads(raw), later_same_run=run_id))
+            _guard_later_attachment_changes(store, run_id, records)
+            if store.attachments:
+                for _, _, raw in records:
+                    _guard_attachment_owners(store, json.loads(raw)["changes"], ignore_run=run_id)
+        except ValueError as exc:
+            result["failed"] += 1
+            result["errors"].append(str(exc))
+            return result
         touched = {}
         for change_id, work, raw in records:
             journal = json.loads(raw)
@@ -901,7 +1909,21 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
             try:
                 # A reorder/replacement must restore every member of the old mapping together.
                 # Inspect the whole set before preparing any file changes.
-                if any(kind == "pin" and before and after for kind, key, before, after in journal["changes"]):
+                changes = journal["changes"]
+                for kind, _, before, after in changes:
+                    if kind == "pin":
+                        for pin in (after, before):
+                            if pin:
+                                touched[Path(pin["dest"]).parts[0]] = pin["show"]
+                _guard_season_members(store, journal)
+                _verify_season_assets(store.root, journal.get("season_assets", {}))
+                _match_restored_attachments(store, changes, ops)
+                _guard_attachment_owners(store, changes)
+                moved_attachment = any(kind == "file" and before and before.get("kind") == "attachment"
+                                       and after is None for kind, key, before, after in changes)
+                promoted_source = any(kind == "duplicate" and before and after is None for kind, _, before, after in changes)
+                moved_pin = any(kind == "pin" and before and after for kind, _, before, after in changes)
+                if moved_attachment or promoted_source or moved_pin:
                     for kind, key, before, after in journal["changes"]:
                         if store.objects.get((kind, key)) != after:
                             raise ValueError(f"映射在发布后已改变，保留整批：{key}")
@@ -911,24 +1933,32 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
                     for kind, key, before, after in journal["changes"]:
                         current = store.objects.get((kind, key))
                         if current != after:
+                            if kind == "duplicate":
+                                raise ValueError(f"副本登记受后续批次影响，请先核对或回滚后续变更：{key}")
                             skipped += 1
                             continue
-                        if kind == "pin":
+                        if kind in ("pin", "duplicate"):
                             tx.change(kind, key, before)
-                            for pin in (after, before):
-                                if pin:
-                                    touched[Path(pin["dest"]).parts[0]] = pin["show"]
                             continue
                         path = Path(key)
                         op = ops.get(key)
                         if not op:
+                            if after and after["kind"] == "attachment":
+                                if _signature_at(store.root, key) != after["sig"]:
+                                    raise ValueError(f"更名后的附件目标身份已改变：{key}")
+                                if before:
+                                    before = dict(before, sig=after["sig"])
                             tx.change(kind, key, before)
                             continue
                         live = _signature_at(store.root, key)
                         if live != op["new"]:
+                            if before is None and after and after["kind"] in ("attachment", "standalone"):
+                                # The original creation is already gone. Release its record and keep the user's file.
+                                tx.change(kind, key, None)
                             skipped += 1
                             continue
-                        if not before and after and not after["owner"]:
+                        if (not before and after and not after["owner"] and not journal.get("season_moves")
+                                and key not in season_posters):
                             # Common posters and show metadata may now be used by another run's episodes.
                             if any(rec["run"] != run_id and path.parent in Path(rec["dest"]).parents
                                    for (k, _), rec in store.objects.items() if k == "pin"):

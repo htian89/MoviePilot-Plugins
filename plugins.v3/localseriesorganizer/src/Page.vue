@@ -1,8 +1,12 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { apiData, displayValue, runKinds, runStates } from './organizer.mjs'
+import { aiReviewBlockers, apiData, displayValue, previewRequest, resultSummary, runKinds, runStates } from './organizer.mjs'
 import PreviewList from './PreviewList.vue'
+import SourceDirectories from './SourceDirectories.vue'
+import AttachmentList from './AttachmentList.vue'
 import PosterDialog from './PosterDialog.vue'
+import MappingList from './MappingList.vue'
+import ArtworkPanel from './ArtworkPanel.vue'
 
 defineOptions({inheritAttrs:false})
 const props = defineProps({api:{type:Object,required:true},pluginId:{type:String,required:true}})
@@ -18,8 +22,8 @@ const sending = ref(false)
 const confirming = ref(null)
 const dialog = ref(null)
 const poster = ref(null)
-const artShow = ref('')
-const artSeason = ref('')
+const posterReadOnly = ref(false)
+const artworkPanel = ref(null)
 const historyPage = ref(1)
 const historySize = 10
 let timer
@@ -35,13 +39,9 @@ const preview = computed(() => data.value?.preview?.task_id === selected.value ?
 const history = computed(() => (data.value?.history || []).filter(r => r.task_id === selected.value))
 const historyPages = computed(() => Math.max(1,Math.ceil(history.value.length / historySize)))
 const historyRows = computed(() => history.value.slice((historyPage.value-1)*historySize,historyPage.value*historySize))
-const resultLabels = { written:'已写入', existing:'已存在', skipped:'跳过', failed:'失败', generated:'已生成', removed:'已撤销', restored:'已恢复', kept:'保留', processed:'已处理' }
 const runName = r => runKinds[r.kind] || r.kind
 const stateName = r => runStates[r.status] || r.status
 const taskName = id => tasks.value.find(t => t.id === id)?.name || id
-function summary(result) {
-  return Object.entries(result || {}).filter(([key,n]) => resultLabels[key] && Number.isFinite(n)).map(([key,n]) => resultLabels[key] + ' ' + n).join(' · ')
-}
 function problems(result) {
   return [result?.errors, result?.art_errors, result?.artwork?.errors].flatMap(items => Array.isArray(items) ? items : items ? [items] : [])
 }
@@ -56,13 +56,13 @@ function timeLabel(value) {
 }
 function setTimer() {
   clearTimeout(timer)
-  if (!disposed) timer = setTimeout(load, running.value ? 1200 : 15000)
+  if (!disposed && running.value && !readError.value) timer = setTimeout(() => load(true),1200)
 }
-async function load() {
+async function load(background = false) {
   if (disposed) return
   clearTimeout(timer)
   const id = ++ticket
-  loading.value = true
+  loading.value = background !== true
   try {
     const body = apiData(await props.api.get('plugin/'+props.pluginId+'/status',{feedback:'silent'}))
     if (id !== ticket || disposed) return
@@ -74,8 +74,9 @@ async function load() {
   } catch (e) { if (id === ticket && !disposed) readError.value = e?.message || '读取插件状态失败。' }
   finally { if (id === ticket && !disposed) { loading.value = false; setTimer() } }
 }
-watch(() => props.pluginId, () => { lifetime++; data.value = null; error.value = ''; notice.value = ''; load() }, {immediate:true})
-watch(selected, () => { error.value=''; notice.value=''; confirming.value=null; poster.value=null; historyPage.value=1; artShow.value=''; artSeason.value='' })
+function refreshPage() { load(); artworkPanel.value?.refresh() }
+watch(() => props.pluginId, () => { lifetime++; data.value = null; error.value = ''; notice.value = ''; confirming.value=null; poster.value=null; load() }, {immediate:true})
+watch(selected, () => { error.value=''; notice.value=''; confirming.value=null; poster.value=null; historyPage.value=1 })
 onBeforeUnmount(() => { disposed=true; lifetime++; ticket++; clearTimeout(timer) })
 async function post(name, body) {
   if (sending.value) return
@@ -96,17 +97,27 @@ async function post(name, body) {
     }
   }
 }
-function scan(options={overrides:{},reorder:false}) {
-  if (!busy.value && task.value) post('preview', {task_id:task.value.id,...options})
+function scan(options={}, retryOnly=false) {
+  if (busy.value || !task.value) return
+  tab.value = 'preview'
+  const {route,payload} = previewRequest(task.value.id,options,retryOnly)
+  post(route,payload)
 }
 function ask(name, body, title, text, button) {
   if (busy.value || !task.value) return
   confirming.value = {name,body:{task_id:task.value.id,...body},title,text,button}
   nextTick(() => dialog.value?.showModal())
 }
-function execute({scope,count,existing,token,reorder}) {
-  const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : ' · 整剧') : task.value.name + ' · 整个任务'
-  ask('execute',{...scope,token},'执行整理？','将在「' + label + '」写入 ' + count + ' 个待整理项目，并核对 ' + existing + ' 个已有项目。此范围包含被筛选隐藏的项目。' + (reorder ? '这次重排可能改变已有集号和文件名。' : ''),'确认执行')
+function execute({scope,count,existing,standaloneCount=0,standaloneExisting=0,duplicatePending=0,duplicateRegistered=0,duplicateBlocked=0,token,reorder,retryOnly=false}) {
+  const blockers = aiReviewBlockers(preview.value,scope)
+  if (blockers.length) {
+    error.value = '该执行范围仍有 ' + blockers.length + ' 项需人工核对，请先处理并重新预览。'
+    return
+  }
+  const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : ' · 整剧') : preview.value?.source_dir || task.value.name + ' · 整个任务'
+  const scopeNote = retryOnly ? '仅执行本次重试预览中可整理的候选（包含被筛选隐藏的候选）；未纳入重试的已成功映射保持不变，待确认或系统过滤的文件不会强行复制。' : '此范围包含被筛选隐藏的项目。'
+  const duplicateNote = duplicatePending || duplicateRegistered ? '重复忽略：待登记 ' + duplicatePending + ' 项、已登记 ' + duplicateRegistered + ' 项（保持不变）。仅登记重复关系，不新增视频或删除源文件。' : ''
+  ask('execute',{...scope,token},retryOnly ? '执行重试整理？' : '执行整理？','将在「' + label + '」写入 ' + count + ' 个待整理项目，并核对 ' + existing + ' 个已有项目。' + (standaloneCount || standaloneExisting ? '其中独立资料：待写入 ' + standaloneCount + ' 项、已存在 ' + standaloneExisting + ' 项。' : '') + duplicateNote + (duplicateBlocked ? '另有 ' + duplicateBlocked + ' 项重复待核对，本次不登记。' : '') + scopeNote + (preview.value?.ai_review_required ? '所选范围无 AI 复核遗留阻断项。' : '') + (reorder && !retryOnly ? '这次重排可能改变已有集号和文件名。' : ''),'确认执行')
 }
 function undoName(run) {
   return ['art_replace','artwork'].includes(run.kind) ? '撤销本次图片操作' : '撤销本次整理'
@@ -115,9 +126,15 @@ function rollback(run) {
   ask('rollback',{run_id:run.result?.run_id || run.id},undoName(run) + '？','将核对本次运行的文件记录，移除新增产物或恢复已替换的文件。已被其他程序修改的产物会跳过。','确认撤销')
 }
 function refreshArt(scope = {}) {
+  if (scope.image_kind === 'fanart') return
   poster.value = null
   const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : '') : task.value.name
   ask('artwork',{...scope,refresh:true},'重新生成图片？','将更新「' + label + '」范围内由插件管理且未锁定的图片。启用 AI 时会使用已配置的出图额度。','确认生成')
+}
+function refreshCovers(scope) {
+  if (!scope || task.value?.art !== 'local' || task.value.art_locked || busy.value) return
+  const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : ' · 整剧') : task.value.name + ' · 整个任务'
+  ask('artwork',{...scope,refresh:true,covers_only:true},'重做剧季封面？','仅重做「' + label + '」范围内自动生成的剧、季封面，保留源素材、分集缩略图和手工图片。','确认重做')
 }
 function testImage() {
   ask('test_image',{},'测试图像服务？','将使用本任务已保存的主题词向图像服务请求一次出图，服务方可能计费。','开始测试')
@@ -130,24 +147,30 @@ function confirmAction() {
     error.value='预览已更新，请核对最新清单后再次执行。'
     return
   }
+  if (choice.name === 'execute' && aiReviewBlockers(preview.value,choice.body).length) {
+    confirming.value=null
+    error.value='该执行范围仍有需人工核对的项目，请先处理并重新预览。'
+    return
+  }
   confirming.value=null
   post(choice.name,choice.body)
 }
-function openPoster() {
-  const show = artShow.value.trim()
-  const season = Number(artSeason.value)
-  if (!show || (artSeason.value !== '' && (!Number.isInteger(season) || season < 0))) return
-  poster.value = artSeason.value !== '' ? {show,season} : {show}
+function openPoster(scope, contextReadOnly = false) {
+  if (!scope?.show || !task.value) return
+  const fanart = scope.image_kind === 'fanart'
+  posterReadOnly.value = contextReadOnly || fanart
+  poster.value = fanart ? {show:scope.show,image_kind:'fanart'} : scope
 }
 </script>
 <template>
   <section class="lso" aria-label="剧集整理工作台">
     <header class="lso-head"><span class="lso-icon"><VIcon icon="mdi-folder-play-outline"/></span>
       <div><h2>通用视频剧集整理</h2><p>将本地课程、讲座和专题整理为 Emby 剧集。</p></div>
-      <button type="button" class="lso-btn lso-push" :disabled="loading || sending" @click="load"><VIcon icon="mdi-refresh" size="16"/>刷新</button>
+      <button type="button" class="lso-btn lso-push" :disabled="loading || sending" @click="refreshPage"><VIcon icon="mdi-refresh" size="16"/>刷新</button>
     </header>
     <div class="lso-body">
       <p v-if="readError" class="lso-alert error" role="alert">{{ readError }} <button class="lso-text" type="button" @click="load">重试</button></p>
+      <p v-else-if="data?.history_delayed" class="lso-hint" role="status">正在写入运行记录，历史列表将在下次刷新时更新。</p>
       <p v-if="!data && loading" role="status" class="lso-hint">正在读取整理任务…</p>
       <div v-if="data && !tasks.length" class="lso-empty"><VIcon icon="mdi-folder-plus-outline" size="30"/><strong>先配置一条整理任务</strong><p>打开本插件的配置，添加源目录和目标目录。保存后回到这里扫描预览。</p></div>
       <template v-if="task">
@@ -155,44 +178,46 @@ function openPoster() {
           <div class="lso-section-title"><label class="lso-task-picker">整理任务<select v-model="selected"><option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.name }}</option></select></label>
             <span class="lso-tag"><VIcon icon="mdi-clock-outline" size="14"/>{{ task.interval ? '每 ' + task.interval + ' 分钟' : '手动整理' }}</span></div>
           <dl class="lso-paths"><dt>源目录</dt><dd>{{ task.source }}</dd><dt>目标目录</dt><dd>{{ task.target }}</dd></dl>
+          <div class="lso-buttons"><button type="button" class="lso-btn" :disabled="busy" @click="scan({source_dir:preview?.source_dir},true)">{{preview?.source_dir ? '重试此目录的忽略与失败项' : '重试忽略与失败项'}}</button></div>
         </section>
         <div v-if="running" class="lso-job" role="status"><div class="lso-section-title"><strong>{{runName(job)}}进行中 · {{taskName(job.task_id)}}</strong><button type="button" class="lso-btn" :disabled="sending" @click="post('cancel',{})">取消运行</button></div>
           <progress :value="job.total ? job.done : undefined" :max="job.total || 1"></progress><p>{{ job.message }} <span v-if="job.total">{{ job.done }} / {{ job.total }}</span></p></div>
         <div v-else-if="job && job.task_id === selected" :class="['lso-alert',job.status === 'error' ? 'error' : '']" role="status">
-          <strong>{{runName(job)}} · {{stateName(job)}}</strong> <span v-if="job.message !== stateName(job)">{{job.message}}</span> <span>{{summary(job.result)}}</span><span v-if="job.result?.artwork"> · 图片：{{summary(job.result.artwork)}}</span>
+          <strong>{{runName(job)}} · {{stateName(job)}}</strong> <span v-if="job.message !== stateName(job)">{{job.message}}</span> <span>{{resultSummary(job.result)}}</span><span v-if="job.result?.artwork"> · 图片：{{resultSummary(job.result.artwork)}}</span>
+          <AttachmentList :items="job.result?.unassigned_attachments" unassigned/>
           <details v-if="testImageData(job)"><summary>查看测试图片</summary><img class="lso-test-image" :src="testImageData(job)" alt="图像服务测试结果"/></details>
           <details v-if="problems(job.result).length"><summary>查看问题（{{problems(job.result).length}}）</summary><p v-for="(item,i) in problems(job.result)" :key="i">{{displayValue(item)}}</p></details>
         </div>
         <p v-if="error" class="lso-alert error" role="alert">{{error}}</p><p v-else-if="notice" class="lso-hint" role="status">{{notice}}</p>
-        <nav class="lso-tabs" aria-label="任务视图"><button type="button" :aria-pressed="tab==='preview'" @click="tab='preview'">扫描预览</button><button type="button" :aria-pressed="tab==='history'" @click="tab='history'">运行记录 <span>{{history.length}}</span></button><button type="button" :aria-pressed="tab==='art'" @click="tab='art'">图片管理</button></nav>
+        <nav class="lso-tabs" aria-label="任务视图"><button type="button" :aria-pressed="tab==='preview'" @click="tab='preview'">扫描预览</button><button type="button" :aria-pressed="tab==='mappings'" @click="tab='mappings'">文件映射</button><button type="button" :aria-pressed="tab==='history'" @click="tab='history'">运行记录 <span>{{history.length}}</span></button><button type="button" :aria-pressed="tab==='art'" @click="tab='art'">图片管理</button></nav>
         <div v-show="tab==='preview'">
-          <PreviewList v-if="preview" :key="selected" :preview="preview" :busy="busy" @scan="scan" @execute="execute" @poster="poster=$event"/>
-          <div v-else class="lso-empty"><VIcon icon="mdi-folder-search-outline" size="32"/><strong>尚无此任务的预览</strong><p>先扫描目录，核对季集、文件名及冲突后再执行。</p>
-            <button type="button" class="lso-btn primary" :disabled="busy" @click="scan()"><VIcon icon="mdi-magnify" size="17"/>开始扫描预览</button></div>
+          <SourceDirectories :api="api" :plugin-id="pluginId" :task="task" :active="tab==='preview'" :busy="busy" :current="preview?.source_dir"
+            :last-update="history.find(r=>r.finished_at)?.id" @scan="scan($event)"/>
+          <p v-if="preview" class="lso-preview-scope">当前预览范围 · <strong>{{preview.source_dir || '整个源目录'}}</strong></p>
+          <PreviewList v-if="preview" :key="selected" :preview="preview" :busy="busy" :ordering="task.ordering" @scan="scan($event,Boolean(preview.retry_only))" @execute="execute" @poster="openPoster"/>
         </div>
+        <MappingList v-if="tab==='mappings'" :key="pluginId + ':' + selected" :api="api" :plugin-id="pluginId" :task-id="selected" :busy="busy" @changed="load()"/>
         <section v-if="tab==='history'" class="lso-history"><div class="lso-section-title"><h3>运行记录</h3></div>
           <div v-if="!history.length" class="lso-empty"><strong>暂无运行记录</strong><p>完成操作后可在这里查看结果。</p></div>
           <article v-for="run in historyRows" :key="run.id" class="lso-run"><div class="lso-section-title"><strong>{{runName(run)}}</strong><span class="lso-badge" :class="run.status==='error' ? 'review' : ''">{{stateName(run)}}</span></div>
-            <small>{{timeLabel(run.finished_at || run.started_at)}}</small><p>{{run.message}}</p><p v-if="summary(run.result)">{{summary(run.result)}}</p><p v-if="run.result?.artwork">图片：{{summary(run.result.artwork)}}</p>
+            <small>{{timeLabel(run.finished_at || run.started_at)}}</small><p>{{run.message}}</p><p v-if="resultSummary(run.result)">{{resultSummary(run.result)}}</p><p v-if="run.result?.artwork">图片：{{resultSummary(run.result.artwork)}}</p>
+            <AttachmentList :items="run.result?.unassigned_attachments" unassigned/>
             <details v-if="testImageData(run)"><summary>查看测试图片</summary><img class="lso-test-image" :src="testImageData(run)" alt="图像服务测试结果"/></details>
             <details v-if="problems(run.result).length"><summary>查看问题（{{problems(run.result).length}}）</summary><p v-for="(item,i) in problems(run.result)" :key="i">{{displayValue(item)}}</p></details>
+            <small v-if="run.result?.backup_expired">撤销备份已到期清理</small>
             <button v-if="['execute','scheduled','artwork','art_replace'].includes(run.kind) && run.result?.rollback_available !== false && run.status !== 'running'" type="button" class="lso-text" :disabled="busy" @click="rollback(run)">{{undoName(run)}}</button>
           </article>
           <div v-if="historyPages > 1" class="lso-pagination"><button type="button" class="lso-btn" :disabled="historyPage===1" @click="historyPage--">上一页</button><span>第 {{historyPage}} / {{historyPages}} 页</span><button type="button" class="lso-btn" :disabled="historyPage===historyPages" @click="historyPage++">下一页</button></div>
         </section>
-        <section v-if="tab==='art'" class="lso-panel lso-editor"><div class="lso-section-title"><h3>已入库海报</h3><span v-if="task.art_locked" class="lso-tag">图片已锁定</span></div>
-          <form class="lso-fold" @submit.prevent="openPoster"><div class="lso-fields"><label class="lso-field">剧名<input v-model="artShow" required placeholder="已整理的剧名"/></label><label class="lso-field">季号（可选）<input type="number" min="0" step="1" v-model="artSeason" placeholder="留空查看剧海报"/></label></div>
-            <div class="lso-buttons"><button type="submit" class="lso-btn" :disabled="!artShow.trim()">查看海报</button></div></form>
-          <div class="lso-line"></div><p v-if="task.art !== 'ai'" class="lso-hint">启用任务的 AI 封面来源后，可测试服务或重新生成图片。</p><div class="lso-buttons"><button type="button" class="lso-btn" :disabled="busy || task.art_locked || task.art !== 'ai'" @click="refreshArt()">重新生成任务图片</button>
-            <button type="button" class="lso-btn" :disabled="busy || task.art !== 'ai'" @click="testImage">测试图像服务</button></div>
-        </section>
+        <ArtworkPanel v-show="tab==='art'" ref="artworkPanel" :key="pluginId + ':' + selected" :api="api" :plugin-id="pluginId" :task="task" :busy="busy" :active="tab==='art'"
+          @poster="openPoster" @refresh-covers="refreshCovers" @refresh-art="refreshArt" @test-image="testImage"/>
       </template>
     </div>
     <footer class="lso-footer"><button type="button" class="lso-btn" @click="emit('close')">关闭</button></footer>
     <dialog v-if="confirming" ref="dialog" class="lso-dialog" aria-label="确认操作" @close="confirming=null">
       <h3>{{confirming.title}}</h3><p>{{confirming.text}}</p><div class="lso-buttons"><button autofocus type="button" class="lso-btn" @click="confirming=null">返回</button><button type="button" class="lso-btn primary" :disabled="busy" @click="confirmAction">{{confirming.button}}</button></div>
     </dialog>
-    <PosterDialog v-if="poster && task" :api="api" :plugin-id="pluginId" :target="poster" :task="task" :busy="busy" @close="poster=null" @updated="load" @refresh="refreshArt"/>
+    <PosterDialog v-if="poster && task" :api="api" :plugin-id="pluginId" :target="poster" :task="task" :busy="busy" :context-read-only="posterReadOnly" @close="poster=null" @updated="load" @refresh="refreshArt"/>
   </section>
 </template>
 <style src="./organizer.css"></style>

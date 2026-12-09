@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
-import { MASK, configIssue, configPayload, newTask, readConfig } from './organizer.mjs'
+import { MASK, configIssue, configPayload, newTask, readConfig, usesAI, usesOrderAI } from './organizer.mjs'
 
 defineOptions({inheritAttrs:false})
 const props = defineProps({initialConfig:{type:Object, default:() => ({})}, api:Object, pluginId:String})
@@ -8,13 +8,14 @@ const emit = defineEmits(['save','close'])
 const draft = ref(null)
 const original = ref('')
 const selected = ref('')
-const previousUrl = ref('')
+const saved = ref(null)
 const loadError = ref('')
 const problem = ref(null)
 const confirmDelete = ref(false)
-const providerPanel = ref(null)
 const form = ref(null)
 const current = computed(() => draft.value?.tasks.find(t => t.id === selected.value))
+const needsAI = computed(() => usesAI(draft.value))
+const needsOrderAI = computed(() => usesOrderAI(draft.value))
 const dirty = computed(() => draft.value && JSON.stringify(draft.value) !== original.value)
 watch([() => props.initialConfig, () => props.pluginId], ([model]) => {
   try {
@@ -22,7 +23,7 @@ watch([() => props.initialConfig, () => props.pluginId], ([model]) => {
     selected.value = normalized.tasks.some(t => t.id === selected.value) ? selected.value : normalized.tasks[0]?.id || ''
     draft.value = normalized
     original.value = JSON.stringify(normalized)
-    previousUrl.value = normalized.ai_url
+    saved.value = JSON.parse(original.value)
     loadError.value = ''
   } catch (e) { draft.value = null; loadError.value = e.message }
   problem.value = null
@@ -46,10 +47,9 @@ function remove() {
   pick(tasks[Math.min(i, tasks.length-1)]?.id || '')
 }
 function save() {
-  problem.value = configIssue(draft.value, previousUrl.value)
+  problem.value = configIssue(draft.value, saved.value.ai_url, saved.value.order_ai_url)
   if (problem.value) {
     if (problem.value.id) pick(problem.value.id)
-    else if (providerPanel.value) providerPanel.value.open = true
     nextTick(() => {
       const el = form.value?.querySelector('[name="' + problem.value?.field + '"]')
       if (el?.closest('details')) el.closest('details').open = true
@@ -57,7 +57,7 @@ function save() {
     })
     return
   }
-  emit('save', configPayload(draft.value))
+  emit('save', configPayload(draft.value, saved.value))
 }
 </script>
 <template>
@@ -93,32 +93,49 @@ function save() {
             <label class="lso-field">文件整理方式<select v-model="current.transfer"><option value="link">硬链接</option><option value="link_copy">硬链接失败时复制</option><option value="copy">复制文件</option></select></label>
             <label class="lso-field">旧格式处理<select v-model="current.compat"><option value="original">保留原文件</option><option value="remux">优先换封装</option><option value="transcode">兼容转码（H.264 / AAC）</option></select></label>
           </div>
+          <label class="lso-field">季集排序方式<select name="ordering" v-model="current.ordering"><option value="rules">规则排序</option><option value="ai">AI 辅助排序</option></select></label>
+          <p v-if="current.ordering === 'ai'" class="lso-hint">明确编号和人工选择优先；AI 仅建议隐式季与模糊集序，先预览核对后执行。</p>
           <details class="lso-detail"><summary>识别与定时</summary>
             <div class="lso-fold">
               <label class="lso-field">根目录散集归属<input name="root_show" v-model="current.root_show" placeholder="留空时在预览中确认" /></label>
               <label class="lso-field">视频扩展名<input name="extensions" v-model="current.extensions" placeholder="留空使用内置列表" /><small>多个扩展名以逗号分隔，例如 .mp4, .mkv, .dat。</small></label>
               <label class="lso-field">自动整理间隔（分钟）<input name="interval" type="number" min="0" step="1" v-model.number="current.interval" /><small>0 表示仅手动整理。正整数将按该间隔自动扫描并执行可整理项目。</small></label>
+              <label class="lso-field">撤销备份保留天数<input name="backup_days" type="number" min="0" step="1" v-model.number="current.backup_days" /><small>备份位于目标库的 .localseries/ 中，默认 30 天，每小时检查一次。0 表示长期保留。到期清理后，对应批次无法撤销。</small></label>
             </div>
           </details>
-          <details class="lso-detail"><summary>封面与缩略图</summary><div class="lso-fold">
-            <label class="lso-field">封面来源<select v-model="current.art"><option value="local">现有图片与本地模板</option><option value="ai">现有图片、AI 生成与本地回退</option></select></label>
+          <div class="lso-line"></div>
+          <h4>封面与缩略图</h4>
+          <div class="lso-fold">
+            <label class="lso-field">生图方式<select name="art" v-model="current.art"><option value="local">本地生图（现有图片与本地模板）</option><option value="ai">AI 生图（现有图片、AI 生成与本地回退）</option></select></label>
             <template v-if="current.art === 'ai'">
-              <label class="lso-field">发给模型的主题词<input name="ai_theme" v-model="current.ai_theme" placeholder="例如：暖色纸艺，简洁几何构图" /><small>请仅填写允许发送给图像服务的内容。</small></label>
+              <label class="lso-field">发给模型的主题词（必填）<input name="ai_theme" required v-model="current.ai_theme" placeholder="例如：暖色纸艺，简洁几何构图" /><small>请仅填写允许发送给图像服务的内容。</small></label>
               <label class="lso-field">每次 AI 出图上限<input name="ai_limit" type="number" min="0" step="1" v-model.number="current.ai_limit" /></label>
               <label class="lso-check"><input type="checkbox" v-model="current.ai_episodes" />允许为分集生成 AI 缩略图</label>
             </template>
             <label class="lso-check"><input type="checkbox" v-model="current.art_locked" />锁定已有图片</label>
-          </div></details>
+          </div>
         </section>
       </div>
-      <details ref="providerPanel" class="lso-provider lso-detail"><summary><VIcon icon="mdi-image-multiple-outline" size="19"/>共享图像服务</summary>
+      <details v-if="needsAI" class="lso-provider lso-detail" open><summary><VIcon icon="mdi-image-multiple-outline" size="19"/>共享图像服务</summary>
         <div class="lso-fold">
           <p>各任务共用此连接。保存后可在插件详情中测试出图。</p>
-          <label class="lso-field">服务地址<input name="ai_url" v-model="draft.ai_url" type="url" placeholder="https://…/v1" autocomplete="off" spellcheck="false" /></label>
+          <label class="lso-field">服务地址（必填）<input name="ai_url" required v-model="draft.ai_url" type="url" placeholder="https://…/v1" autocomplete="off" spellcheck="false" /></label>
           <div class="lso-fields">
-            <label class="lso-field">图像模型<input v-model="draft.ai_model" name="ai_model" placeholder="模型名称" spellcheck="false" /></label>
+            <label class="lso-field">图像模型（必填）<input required v-model="draft.ai_model" name="ai_model" placeholder="模型名称" spellcheck="false" /></label>
             <div class="lso-field"><label>服务密钥<input name="ai_key" type="password" :value="draft.ai_key === MASK ? '' : draft.ai_key" :placeholder="draft.ai_key === MASK ? '已保存 · ' + MASK : '本地服务可留空'" autocomplete="new-password" @input="draft.ai_key = $event.target.value" /></label>
               <button v-if="draft.ai_key" type="button" class="lso-text" @click="draft.ai_key=''">清除密钥</button>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details v-if="needsOrderAI" class="lso-provider lso-detail" open><summary><VIcon icon="mdi-sort-variant" size="19"/>共享排序文本服务</summary>
+        <div class="lso-fold">
+          <p>独立于图像服务。AI 排序会发送目录名、视频标题等显示标签，不发送视频文件。请仅处理允许发送给文本服务的内容。</p>
+          <label class="lso-field">文本服务地址（必填）<input name="order_ai_url" required v-model="draft.order_ai_url" type="url" placeholder="https://…/v1" autocomplete="off" spellcheck="false" /></label>
+          <div class="lso-fields">
+            <label class="lso-field">文本模型（必填）<input required v-model="draft.order_ai_model" name="order_ai_model" placeholder="模型名称" spellcheck="false" /></label>
+            <div class="lso-field"><label>文本服务密钥<input name="order_ai_key" type="password" :value="draft.order_ai_key === MASK ? '' : draft.order_ai_key" :placeholder="draft.order_ai_key === MASK ? '已保存 · ' + MASK : '本地服务可留空'" autocomplete="new-password" @input="draft.order_ai_key = $event.target.value" /></label>
+              <button v-if="draft.order_ai_key" type="button" class="lso-text" @click="draft.order_ai_key=''">清除文本服务密钥</button>
             </div>
           </div>
         </div>

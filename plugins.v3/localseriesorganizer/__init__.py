@@ -17,7 +17,7 @@ class LocalSeriesOrganizer(_PluginBase):
         "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。"
     )
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.9.1"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "localseriesorganizer_"
@@ -59,6 +59,11 @@ class LocalSeriesOrganizer(_PluginBase):
             )
             for t in self.engine.config["tasks"]
             if t["interval"]
+        ] + [
+            dict(id="cleanup." + t["id"], name="清理到期撤销备份 · " + t["name"],
+                 trigger="interval", func=self.engine.cleanup_backups, func_kwargs={"task_id": t["id"]},
+                 kwargs={"hours": 1, "max_instances": 1, "coalesce": True})
+            for t in self.engine.config["tasks"]
         ]
 
     @staticmethod
@@ -77,8 +82,14 @@ class LocalSeriesOrganizer(_PluginBase):
     def get_api(self):
         def action(kind):
             def endpoint(payload: dict, _user: Admin = None):
+                if kind == "source_directories":
+                    return self.engine.source_directories(payload)
                 if kind == "cancel":
                     return self.engine.cancel()
+                if kind == "forget_show":
+                    return self.engine.forget_show(payload)
+                if kind == "mappings":
+                    return self.engine.mappings(payload)
                 if kind in ("art_preview", "art_replace"):
                     return self.engine.poster(payload, replace=kind == "art_replace")
                 return self.engine.start(kind, payload)
@@ -96,9 +107,13 @@ class LocalSeriesOrganizer(_PluginBase):
             )
         ]
         for kind, label in [
+            ("source_directories", "列出源目录的一级子目录"),
             ("preview", "扫描预览"),
+            ("retry_preview", "重试忽略与失败项预览"),
             ("execute", "执行整理"),
             ("cancel", "取消运行"),
+            ("mappings", "查询文件映射"),
+            ("forget_show", "清理已删除剧的整理记录"),
             ("rollback", "撤销发布"),
             ("test_image", "测试图像服务"),
             ("artwork", "生成图片"),

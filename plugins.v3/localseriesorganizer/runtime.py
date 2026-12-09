@@ -19,7 +19,7 @@ from pathlib import Path
 from PIL import ImageOps
 
 from . import artwork as art
-from . import planner, writer
+from . import backup_cleanup, directory_status, forget, mappings, ordering, planner, poster_preview, retry, writer
 
 
 def overlaps(a, b):
@@ -32,7 +32,47 @@ def integer(value, label):
     return value
 
 
+def provider_config(data, last, prefix, label, endpoint, required):
+    """
+    校验一个独立 AI 服务的配置并保留与原地址绑定的密钥。
+
+    :param data: 本次提交的配置。
+    :param last: 已保存的配置。
+    :param prefix: 服务字段前缀。
+    :param label: 服务类型描述。
+    :param endpoint: 地址校验函数。
+    :param required: 是否启用了该服务。
+    :return: 地址、模型和密钥组成的字典。
+    """
+    url_key, model_key, secret_key = (prefix + suffix for suffix in ("_url", "_model", "_key"))
+    url = str(data.get(url_key, last.get(url_key)) or "").strip()
+    model = str(data.get(model_key, last.get(model_key)) or "").strip()
+    if required and not url:
+        raise ValueError(f"请填写{label}服务地址")
+    if required and not model:
+        raise ValueError(f"请填写{label}模型")
+    if url:
+        endpoint(url)
+    saved_key = last.get(secret_key, "") if url == last.get(url_key) else ""
+    key = data.get(secret_key, saved_key) or ""
+    if key == art.MASK:
+        if not saved_key:
+            raise ValueError(f"{label}服务地址已变更，请重新填写或清除密钥")
+        key = saved_key
+    if not isinstance(key, str) or any(ord(c) < 32 for c in key):
+        raise ValueError(f"{label}密钥格式错误")
+    return {url_key: url, model_key: model, secret_key: key}
+
+
 def normalize(data, last):
+    """
+    校验整理任务和图像服务配置。仅 AI 任务要求主题、地址和模型；
+    本地模式可省略共享图像服务字段，沿用已经保存的配置。
+
+    :param data: 本次提交的任务及配置。
+    :param last: 上一次保存的配置，用于复用地址和与地址绑定的凭据。
+    :return: 校验后的配置。
+    """
     if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
         raise ValueError("请提供有效的整理任务列表")
     tasks, ids = [], set()
@@ -70,14 +110,16 @@ def normalize(data, last):
             ("transfer", ("link", "link_copy", "copy")),
             ("compat", ("original", "remux", "transcode")),
             ("art", ("local", "ai")),
+            ("ordering", ("rules", "ai")),
         ]:
             task[k] = item.get(k, values[0])
             if task[k] not in values:
-                raise ValueError("请选择有效的传输、封装和图片方式")
+                raise ValueError("请选择有效的传输、封装、图片和排序方式")
         for k in ("ai_episodes", "art_locked"):
             task[k] = item.get(k, False)
             if type(task[k]) is not bool:
                 raise ValueError("图片开关无效")
+        task["backup_days"] = integer(item.get("backup_days", 30), "撤销备份保留天数")
         task["interval"] = integer(item.get("interval", 0), "扫描间隔")
         task["ai_limit"] = integer(item.get("ai_limit", 3), "出图上限")
         exts = item.get("extensions", [])
@@ -87,21 +129,16 @@ def normalize(data, last):
             raise ValueError("自定义扩展名格式错误")
         task["extensions"] = sorted({"." + e.lower().lstrip(".") for e in exts})
         tasks.append(task)
-    url = str(data.get("ai_url") or "").strip()
-    if url:
-        art.image_endpoint(url)
-    key = data.get("ai_key") or ""
-    if key == art.MASK:
-        if not last.get("ai_key") or url != last.get("ai_url"):
-            raise ValueError("服务地址已变更，请重新填写或清除密钥")
-        key = last["ai_key"]
-    if not isinstance(key, str) or any(ord(c) < 32 for c in key):
-        raise ValueError("密钥格式错误")
+    image_config = provider_config(data, last, "ai", "图像", art.image_endpoint,
+                                   any(task["art"] == "ai" for task in tasks))
+    if any(task["art"] == "ai" and not task["ai_theme"] for task in tasks):
+        raise ValueError("请选择 AI 生图的任务填写允许发送的主题词")
+    text_config = provider_config(data, last, "order_ai", "文本", ordering.text_endpoint,
+                                  any(task["ordering"] == "ai" for task in tasks))
     return dict(
         tasks=tasks,
-        ai_url=url,
-        ai_model=str(data.get("ai_model") or "").strip(),
-        ai_key=key,
+        **image_config,
+        **text_config,
     )
 
 
@@ -139,6 +176,75 @@ def select_rows(rows, args):
         and (args.get("season") is None or r["season"] == int(args["season"]))
         and (args.get("episode") is None or r["episode"] == int(args["episode"]))
     ]
+
+
+
+def ai_review_report(data, show=None):
+    """标出全量预览的不可执行视频；人工明确跳过不作为阻断项。"""
+    for row in data["rows"]:
+        status = row["status"]
+        row["ai_unresolved"] = not row.get("ai_acknowledged", False) and bool(
+            status in ("conflict", "missing")
+            or (status == "skipped" and row.get("reason") != "人工跳过")
+            or (status == "duplicate" and row.get("duplicate_blocked"))
+        )
+    scoped = select_rows(data["rows"], {"show": show})
+    return dict(ai_review_required=True, ai_review_summary=dict(
+        resolved=sum(bool(row.get("ai_reviewed")) and row["status"] in ("ready", "existing") for row in scoped),
+        unresolved=len(ai_unresolved_rows(data["rows"], {"show": show})),
+    ))
+
+
+def ai_unresolved_rows(rows, args):
+    """返回所选执行范围的完整未通过复核清单，未知季或集归属的疑点不得绕过门禁。"""
+    show, season, episode = args.get("show"), args.get("season"), args.get("episode")
+    return [dict(rel=row["rel"], show=row["show"], season=row["season"], episode=row["episode"],
+                 reason=row.get("reason") or "需要核对")
+            for row in rows if row.get("ai_unresolved")
+            and (not show or not row["show"] or show == row["show"])
+            and (season is None or row.get("ai_scope_unknown") or row["season"] == int(season))
+            and (episode is None or not row["episode"] or row["episode"] == int(episode))]
+
+def retry_artwork(task, row, source, media, temp):
+    """只生成重试预览已确认的缺失图片，不重新处理别的已有分集或季。"""
+    wanted = set(row.get("retry_assets", {}).get("art", []))
+    if not wanted or task.get("art_locked"):
+        return {}
+    return art.local_art(task, row, source, media, temp, only_paths=wanted)
+
+
+def select_standalone(data, args):
+    """独立资料属于剧或季，不纳入单集执行范围。"""
+    return [] if args.get("episode") is not None else select_rows(data.get("standalone_files", []), args)
+
+
+def material_report(data, rows, args):
+    """
+    按执行范围记录计划挂接数量，并列出相应源目录下没有归属的资料。
+
+    :param data: 含未挂接资料的本次扫描结果。
+    :param rows: 执行范围内的分集。
+    :param args: 调用方选定的剧、季和集。
+    :return: 计划挂接总数和本范围保留的源资料。
+    """
+    unassigned = data.get("unassigned_attachments", [])
+    if args.get("show") or args.get("season") is not None or args.get("episode") is not None:
+        depth = 1
+        if args.get("episode") is not None:
+            depth = None
+        elif args.get("season") is not None:
+            depth = 2
+        folders = {Path(row["rel"]).parent.parts[:depth] for row in rows}
+        if depth == 1 and not rows and args.get("show"):
+            folders.add((args["show"],))
+        unassigned = [item for item in unassigned if Path(item["rel"]).parent.parts[:depth] in folders]
+    return {
+        "attachments_planned": sum(len(row.get("attachments", ())) for row in rows),
+        "standalone_planned": len(select_standalone(data, args)),
+        "duplicates_planned": sum(r["status"] == "duplicate" and not r.get("duplicate_registered")
+                                  and not r.get("duplicate_blocked") for r in rows),
+        "unassigned_attachments": unassigned,
+    }
 
 
 def uri(image):
@@ -188,6 +294,8 @@ class Engine:
         self.stop_flag = threading.Event()
         self.stopped = False
         self.job = self.preview = None
+        self._recent_history = []
+        self.mapping_cache = mappings.SnapshotCache()
         self.pending = {}
         self.retry_timer = None
         private = self.directory / "settings.json"
@@ -247,6 +355,7 @@ class Engine:
         return {
             **copy.deepcopy(self.config),
             "ai_key": art.MASK if self.config["ai_key"] else "",
+            "order_ai_key": art.MASK if self.config.get("order_ai_key") else "",
             "form_error": self.error,
         }
 
@@ -255,6 +364,83 @@ class Engine:
             if task["id"] == args.get("task_id"):
                 return task
         raise ValueError("任务不存在，请先保存设置")
+
+    def source_directories(self, args):
+        try:
+            task = self.task(args)
+            source = Path(task["source"])
+            saved = self.state(task, "directory_status")
+            with writer._directory(source) as fd, os.scandir(fd) as entries:
+                names = planner.ordered(e.name for e in entries if e.name.casefold() not in ("@eadir", "eadir")
+                                        and e.is_dir(follow_symlinks=False))
+            return {"ok": True, "directories": [
+                {"name": name, "kind": planner.source_directory_kind(name), "summary": saved.get(name)} for name in names
+            ]}
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return {"ok": False, "error": f"无法读取源目录：{exc}"}
+
+    def save_directory_counts(self, task, totals, stale=(), recorded_at=None):
+        directory = task.get("_source_dir")
+        saved = self.state(task, "directory_status") if directory is not None else {}
+        stamp = recorded_at or now()
+        for name, counts in totals.items():
+            if directory is None or name == directory:
+                saved[name] = dict(counts=counts, updated_at=stamp, stale=name in stale)
+        self.state(task, "directory_status", saved)
+
+    def cleanup_backups(self, task_id):
+        with self.lock:
+            if self.stopped:
+                return {"removed": 0}
+            task = self.task({"task_id": task_id})
+            try:
+                handle = self.lease()
+            except BlockingIOError:
+                return {"removed": 0}
+        with handle:
+            return backup_cleanup.cleanup(self.db, self.control, task)
+
+    def forget_show(self, args):
+        try:
+            with self.lock, self.lease():
+                if self.stopped:
+                    raise ValueError("设置已更改，请刷新页面")
+                task = self.task(args)
+                token = args.get("token")
+                result = forget.check_or_forget(self.db, self.control, task, scope(task), args.get("show"), token)
+                if token is not None:
+                    if self.preview and self.preview["task_id"] == task["id"]:
+                        self.preview = None
+                    self.mapping_cache = mappings.SnapshotCache()
+                return {"ok": True, **result}
+        except BlockingIOError:
+            return {"ok": False, "error": "整理任务正在运行，请稍后再试"}
+        except (KeyError, ValueError, TypeError, RuntimeError, OSError, sqlite3.Error) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def mappings(self, args):
+        """
+        只读查询当前任务的文件清单。查询不获取整理工作的独占锁，也不触发恢复或扫描。
+
+        :param args: 任务 ID、剧季、文件类型、关键词和分页条件。
+        :return: 当前已提交映射及筛选项，或查询失败原因。
+        """
+        try:
+            task = self.task(args)
+            return {"ok": True, **mappings.query_mappings(
+                self.db, task, show=args.get("show"), season=args.get("season"),
+                kind=args.get("kind"), query=args.get("query", ""),
+                page=args.get("page", 1), page_size=args.get("page_size", 50),
+                facet_kind=args.get("facet_kind"), cache=self.mapping_cache,
+            )}
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            message = "清单正在写入，请稍后重试" if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "无法读取文件映射清单"
+            return {"ok": False, "error": message}
+        except (sqlite3.Error, OSError):
+            return {"ok": False, "error": "无法读取文件映射清单"}
 
     def state(self, task, name, data=None):
         with closing(sqlite3.connect(self.control)) as con:
@@ -278,8 +464,14 @@ class Engine:
             )
             con.commit()
 
-    def history(self):
-        with closing(sqlite3.connect(self.control)) as con:
+    def history(self, timeout=5.0):
+        """
+        读取最近五十条已持久化的批次记录。
+
+        :param timeout: 等待 SQLite 写锁的秒数。
+        :return: 按最新批次在前排列的记录列表。
+        """
+        with closing(sqlite3.connect(self.control, timeout=timeout)) as con:
             return [
                 json.loads(r[0])
                 for r in con.execute(
@@ -288,13 +480,27 @@ class Engine:
             ]
 
     def status(self):
+        """
+        返回实时进度。历史库暂时被写入锁定时沿用上次成功读取的记录。
+
+        :return: 任务、进度、最近历史和历史延迟标记。
+        """
         with self.lock:
-            history = self.history()
+            delayed = False
+            try:
+                self._recent_history = self.history(timeout=0.1)
+            except sqlite3.OperationalError as exc:
+                primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                delayed = True
+            history = self._recent_history
             return {
                 "tasks": self.form()["tasks"],
                 "preview": self.preview,
                 "job": dict(self.job) if self.job else next(iter(history), None),
                 "history": history,
+                "history_delayed": delayed,
                 "error": self.error,
             }
 
@@ -359,6 +565,20 @@ class Engine:
                     or preview["token"] != args.get("token")
                 ):
                     raise ValueError("预览已失效，请重新扫描")
+                directory = args.get("source_dir")
+                if kind == "execute":
+                    if "source_dir" in args and directory != preview.get("source_dir"):
+                        raise ValueError("执行范围与预览不一致，请重新扫描")
+                    directory = preview.get("source_dir")
+                if directory is not None:
+                    if kind not in ("preview", "retry_preview", "execute"):
+                        raise ValueError("此操作不支持选择子目录")
+                    planner.scan_directory(Path(task["source"]), directory)
+                    task = dict(task, _source_dir=directory)
+                if kind == "execute" and preview.get("ai_review_required"):
+                    unresolved = ai_unresolved_rows(preview["rows"], args)
+                    if unresolved:
+                        raise ValueError(f"AI 全局复核未通过：所选范围仍有 {len(unresolved)} 个视频待核对，请先处理预览中的疑点")
                 if kind == "rollback":
                     with closing(sqlite3.connect(self.control)) as con:
                         record = con.execute(
@@ -372,14 +592,26 @@ class Engine:
                         "art_replace",
                     ):
                         raise ValueError("找不到此任务的发布记录")
+                    previous_job = json.loads(record[0])
+                    if previous_job.get("result", {}).get("backup_expired"):
+                        raise ValueError("本批次的撤销备份已到期清理")
+                    changed = previous_job.get("result", {}).get("affected_directories")
+                    if changed is None and previous_job.get("source_dir"):
+                        changed = [previous_job["source_dir"]]
+                    args = dict(args, _invalidate_dirs=changed if previous_job["kind"] in ("execute", "scheduled") else [])
                 if kind in ("art_replace", "artwork") and task["art_locked"]:
                     raise ValueError("图片已锁定，请先在配置页解锁")
                 handle = self.lease()
                 try:
-                    if kind in ("preview", "execute", "scheduled", "rollback"):
+                    # 在工作线程开始写入前保留最近一致清单；仅供页面查询忙锁时读旧快照。
+                    if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback", "artwork"):
+                        self.mapping_cache.seed(self.db, task)
+                    if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback"):
                         self.preview = None
                     self.stop_flag.clear()
                     job = new_job(task, kind)
+                    if directory is not None:
+                        job["source_dir"] = directory
                     self.remember(task, job)
                     self.job = job
                     threading.Thread(
@@ -403,6 +635,12 @@ class Engine:
         result = {}
         try:
             if kind == "rollback":
+                saved = self.state(task, "directory_status")
+                changed = args["_invalidate_dirs"]
+                for name in saved if changed is None else changed:
+                    if name in saved:
+                        saved[name]["stale"] = True
+                self.state(task, "directory_status", saved)
                 result = writer.rollback(self.db, task, args["run_id"])
             elif kind == "test_image":
                 image = art.generate(self.config, task["ai_theme"], "poster")
@@ -412,6 +650,7 @@ class Engine:
                     task,
                     select_rows(writer.previous(self.db, task), args),
                     bool(args.get("refresh")),
+                    covers_only=args.get("covers_only") is True,
                 )
             else:
                 result = self.organize(kind, task, args, preview)
@@ -419,7 +658,9 @@ class Engine:
                 "cancelled"
                 if self.stop_flag.is_set()
                 else "error"
-                if result.get("failed")
+                if (result.get("failed") or result.get("attachments_failed") or result.get("standalone_failed")
+                    or result.get("duplicates_failed") or result.get("ai_blocked") or result.get("recovery_failed") or (result.get("retry_only") and (
+                        result.get("errors") or result.get("art_errors") or result.get("artwork", {}).get("failed"))))
                 else "done"
             )
             message = {
@@ -427,11 +668,15 @@ class Engine:
                 "error": "部分条目失败，请查看运行结果",
                 "done": "已完成",
             }[status]
+            if status == "error" and result.get("ai_blocked"):
+                message = f"AI 全局复核未通过：仍有 {result['ai_blocked']} 个视频待核对，未开始整理"
         except Exception as exc:
             status = "cancelled" if self.stop_flag.is_set() else "error"
             message = str(exc) or type(exc).__name__
-            if self.config["ai_key"]:
-                message = message.replace(self.config["ai_key"], "[密钥]")
+            for key_name in ("ai_key", "order_ai_key"):
+                secret = self.config.get(key_name)
+                if secret:
+                    message = message.replace(secret, "[密钥]")
         with self.lock:
             try:
                 self.job.update(
@@ -444,7 +689,7 @@ class Engine:
             finally:
                 handle.close()
 
-    def scan(self, task, choices, reorder):
+    def scan(self, task, choices, reorder, ranker=None, preserve_titles=False, retry_only=False):
         owned = writer.previous(self.db, task)
         known = {r["rel"] for r in owned}
         reserved = self.state(task, "reserved")
@@ -456,15 +701,40 @@ class Engine:
         effective = {
             rel: choice for rel, choice in choices.items() if rel not in resets
         }
-        return planner.plan(
-            dict(task, _cancelled=self.stop_flag.is_set), previous, effective, reorder
+        previous_standalone = writer.previous_standalone(self.db, task)
+        scan_task = dict(task, _cancelled=self.stop_flag.is_set)
+        data = planner.plan(
+            scan_task, previous, effective, reorder,
+            ranker=ranker, preserve_titles=preserve_titles,
+            previous_standalone=previous_standalone,
+            previous_duplicates=writer.previous_duplicates(self.db, task),
         )
+        # 先使用完整清单编号和检查冲突，再缩小至待重试文件，不能按子集重新定季集。
+        if retry_only and not self.stop_flag.is_set():
+            by_rel = {r["rel"]: r for r in owned}
+            for row in data["rows"]:
+                prior = by_rel.get(row.get("previous_rel") or row["rel"])
+                if prior and row.get("previous_dest") and any(
+                    row.get(key) != prior.get(key) for key in ("show", "season", "episode", "dest")
+                ):
+                    # 仅在筛选阶段拒绝旧集移动仍可能让其他新集占用释放的旧编号。
+                    raise ValueError(f"重试不能改变已发布映射：{row['rel']}，请恢复原编号或使用普通扫描")
+            if task.get("art") == "ai" and not task.get("art_locked"):
+                scan_task["_retry_art_marks"] = self.state(task, "artwork")
+            subset = retry.select_retry(self.db, scan_task, data, owned, previous_standalone)
+            subset["_directory_counts"] = directory_status.counts(data, subset)
+            return subset
+        return data
 
     def organize(self, kind, task, args, preview):
-        self.progress(0, 0, "正在读取目录和编号")
+        retry_only = kind == "retry_preview" or (kind == "execute" and bool(preview.get("retry_only")))
+        self.progress(0, 0, "正在核对未整理和失败文件" if retry_only else "正在读取目录和编号")
         saved = self.state(task, "choices")
         identities = self.state(task, "identities")
+        directory = task.get("_source_dir")
         for rel in list(saved):
+            if not planner.in_source_dir(rel, directory):
+                continue
             try:
                 stat = (Path(task["source"]) / rel).stat()
                 current = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
@@ -474,31 +744,98 @@ class Engine:
                 saved.pop(rel)
         if kind == "execute":
             choices, reorder = preview["overrides"], preview["reorder"]
+            ai_show = preview.get("ai_show")
+            preserve_titles = preview.get("preserve_titles", False)
+            if ai_show and args.get("show") != ai_show:
+                raise ValueError("当前 AI 排序预览仅能执行所选剧的范围，请重新扫描")
         else:
             supplied = args.get("overrides") or {}
             if not isinstance(supplied, dict) or not all(
                 isinstance(v, dict) for v in supplied.values()
             ):
                 raise ValueError("确认选项格式错误")
-            choices, reorder = {**saved, **supplied}, bool(args.get("reorder"))
-        data = self.scan(task, choices, reorder)
+            choices = {rel: value for rel, value in {**saved, **supplied}.items()
+                       if planner.in_source_dir(rel, directory)}
+            reorder = bool(args.get("reorder"))
+            ai_show = args.get("ai_show") if kind == "preview" else None
+            if retry_only and reorder:
+                raise ValueError("重试不允许重排已发布映射，请使用普通扫描预览")
+            preserve_titles = args.get("preserve_titles") is True and reorder
+            if ai_show is not None and (not isinstance(ai_show, str) or not ai_show.strip()):
+                raise ValueError("AI 排序范围须指定有效剧名")
+        session = None
+        ordering_report = {}
+        if task.get("ordering", "rules") == "ai":
+            if kind == "execute" and "ordering_snapshot" not in preview:
+                raise ValueError("AI 排序预览已失效，请重新扫描")
+            session = ordering.OrderingSession(
+                self.config, cache=self.state(task, "ordering_cache"),
+                frozen=preview["ordering_snapshot"] if kind == "execute" else None,
+                cancelled=self.stop_flag.is_set,
+            )
+        def ranker(kind, context, candidates):
+            """只向模型发送选定剧的候选；其他剧仍由规则计算以检查路径冲突。"""
+            if ai_show and context[0] != ai_show:
+                return None
+            return session.rank(kind, context, candidates)
+
+        data = self.scan(task, choices, reorder, ranker if session else None, preserve_titles, retry_only)
         if self.stop_flag.is_set():
             return {}
-        if kind == "preview":
+        if session is not None:
+            if kind == "execute":
+                if session.snapshot != preview["ordering_snapshot"]:
+                    raise ValueError("AI 排序候选自预览后已变化，请重新扫描确认")
+                stats = preview["ai_ordering"]
+                warnings = preview.get("ordering_warnings", [])
+            else:
+                stats = dict(used=session.used, fallback=session.fallback, cached=session.cached)
+                warnings = session.warnings
+                self.state(task, "ordering_cache", session.cache)
+            ordering_report = dict(ai_ordering=stats, ordering_warnings=warnings,
+                                   **ai_review_report(data, ai_show))
+            data.update(ordering_report)
+            data["warnings"].extend(warnings)
+        totals = data.pop("_directory_counts", None)
+        if totals is None:
+            totals = directory_status.counts(data)
+        if kind in ("preview", "retry_preview"):
             with self.lock:
-                if not self.stopped:
+                if not self.stopped and not self.stop_flag.is_set():
+                    self.save_directory_counts(task, totals)
                     self.preview = dict(
                         data,
                         token=uuid.uuid4().hex,
                         task_id=task["id"],
+                        source_dir=directory,
                         reorder=reorder,
                         overrides=choices,
+                        ai_show=ai_show,
+                        preserve_titles=preserve_titles,
                     )
-            return {"rows": len(data["rows"]), "skipped": data["skipped"]}
+                    if session is not None:
+                        self.preview["ordering_snapshot"] = session.snapshot
+            return {"rows": len(data["rows"]), "skipped": data["skipped"],
+                    **material_report(data, data["rows"], {}), **ordering_report,
+                    **({"retry_only": True, "retry_summary": data["retry_summary"]} if retry_only else {})}
         rows = select_rows(data["rows"], args)
-        if kind == "execute" and rows != select_rows(preview["rows"], args):
+        standalone = select_standalone(data, args)
+        if kind == "execute" and (rows != select_rows(preview["rows"], args)
+                                  or standalone != select_standalone(preview, args)):
             raise ValueError("源文件、目标库或编号自预览后已变化，请重新扫描确认")
-        if not rows:
+        if session is not None:
+            unresolved = ai_unresolved_rows(data["rows"], args)
+            if unresolved:
+                return dict(written=0, existing=0, skipped=0, failed=0, ai_blocked=len(unresolved),
+                            ai_unresolved_rows=unresolved,
+                            errors=[f"{row['rel']} · {row['reason']}" for row in unresolved],
+                            **material_report(data, rows, args), **ordering_report,
+                            **({"retry_only": True} if retry_only else {}))
+        if not rows and not standalone:
+            report = material_report(data, rows, args)
+            if report["unassigned_attachments"] or retry_only:
+                return dict(written=0, existing=0, skipped=0, failed=0, **report, **ordering_report,
+                            **({"retry_only": True} if retry_only else {}))
             raise ValueError("此范围没有可整理的条目")
         # Confirmations for a replaced file bind to this identity. Future replacements need fresh review.
         selected = {r["rel"]: r for r in rows}
@@ -521,6 +858,9 @@ class Engine:
             else:
                 reserved.pop(r["rel"], None)
         self.state(task, "reserved", reserved)
+        selected_items = rows + standalone
+        affected = sorted({name for row in selected_items if (name := directory_status.folder(row))})
+        self.save_directory_counts(task, totals, stale=affected)
         result = writer.publish(
             self.db,
             task,
@@ -528,48 +868,91 @@ class Engine:
             self.job["id"],
             self.progress,
             self.stop_flag.is_set,
-            art.local_art,
+            (None if task["art_locked"] else retry_artwork) if retry_only else art.local_art,
+            standalone_files=standalone,
+            retry_only=retry_only,
         )
         result["run_id"] = self.job["id"]
+        result["affected_directories"] = affected
+        if retry_only:
+            result["retry_only"] = True
+        result.update(material_report(data, rows, args))
+        result.update(ordering_report)
         if (
             task["art"] == "ai"
+            and not result.get("recovery_failed")
             and not task["art_locked"]
             and not self.stop_flag.is_set()
         ):
             try:
-                result["artwork"] = self.images(
-                    task, select_rows(writer.previous(self.db, task), args), False
-                )
+                image_rows = select_rows(writer.previous(self.db, task), args)
+                if directory is not None:
+                    image_rows = [r for r in image_rows if planner.in_source_dir(r["rel"], directory)]
+                if retry_only:
+                    selected_files = {r["rel"] for r in rows if r["status"] in ("ready", "existing")
+                                      and any(r.get("retry_assets", {}).get(kind) for kind in ("art", "ai_art"))}
+                    wanted = {path for r in rows if r["rel"] in selected_files
+                              for kind in ("art", "ai_art") for path in r["retry_assets"].get(kind, [])}
+                    image_rows = [r for r in image_rows if r["rel"] in selected_files]
+                    result["artwork"] = (self.images(task, image_rows, False, only_paths=wanted)
+                                         if wanted else {"written": 0, "generated": 0, "errors": []})
+                else:
+                    result["artwork"] = self.images(task, image_rows, False)
                 if result["artwork"]["errors"]:
                     result.setdefault("art_errors", []).extend(
                         result["artwork"]["errors"]
                     )
             except (ValueError, OSError) as exc:
                 result["art_errors"] = [str(exc)]
+        if not self.stop_flag.is_set() and directory_status.confirm_published(totals, selected_items, result):
+            self.save_directory_counts(task, totals)
         return result
 
-    def images(self, task, rows, refresh):
+    def images(self, task, rows, refresh, covers_only=False, only_paths=None):
+        """
+        生成或重做任务范围内的受管图片。
+
+        :param task: 整理任务配置。
+        :param rows: 已发布且目标身份可核实的分集。
+        :param refresh: 是否更新已有受管图片。
+        :param covers_only: 仅重做本地自动生成的剧、季封面，跳过源素材。
+        :param only_paths: 重试预览中冻结的缺失图片路径；其他调用不限制。
+        :return: 图片生成、写入和失败统计。
+        """
         if task["art_locked"]:
             raise ValueError("图片已锁定")
+        if covers_only and task["art"] != "local":
+            raise ValueError("仅本地生图模式可重做自动生成的剧、季封面")
         marks = self.state(task, "artwork")
         cache = self.directory / "covers"
         cache.mkdir(exist_ok=True)
         seen, calls, written, errors = set(), 0, 0, []
+        pending_marks = False
         for row in rows:
             if self.stop_flag.is_set():
                 break
             if not row.get("target_identity"):
                 continue
             for kind, rel in art.locations(row).items():
+                if only_paths is not None and rel not in only_paths:
+                    continue
+                if covers_only and kind not in ("poster", "season"):
+                    continue
                 if rel in seen or rel in row.get("protected_art", ()):
                     continue
                 seen.add(rel)
                 dest = Path(task["target"]) / rel
-                current = marks.get(art_signature(dest))
+                signature = art_signature(dest)
+                current = marks.get(signature)
                 if current == "manual":
                     continue
                 if task["art"] == "local":
                     source = Path(task["source"]) / row["rel"]
+                    if covers_only:
+                        if art.source_art(task, row, source, kind) is not None:
+                            continue
+                        if not art.is_generated_cover(task, row, kind, dest):
+                            continue
                     im = art.local_image(
                         task, row, source, Path(task["target"]) / row["dest"], kind
                     )
@@ -596,6 +979,14 @@ class Engine:
                     is not None
                 ):
                     continue
+                # 只登记预览确认的待补图片或已能完整复现的本地模板。旧版未记录来源
+                # 的原图即使当前源素材消失，也不能仅凭无标记将它判定为待重试占位图。
+                if signature and current is None and (
+                    (only_paths is not None and rel in only_paths)
+                    or (kind in ("poster", "season") and art.is_generated_cover(task, row, kind, dest))
+                ):
+                    marks[signature] = "pending"
+                    pending_marks = True
                 image_file = cache / (key + ".jpg")
                 if refresh or not image_file.exists():
                     if calls >= task["ai_limit"]:
@@ -610,6 +1001,8 @@ class Engine:
                         art.save_jpeg(cover, cache).replace(image_file)
                     except (ValueError, OSError) as exc:
                         errors.append(str(exc))
+                        if pending_marks:
+                            self.state(task, "artwork", marks)
                         return dict(
                             generated=calls, written=written, failed=1, errors=errors
                         )
@@ -622,7 +1015,10 @@ class Engine:
                 if outcome["written"]:
                     marks[art_signature(dest)] = key
                     self.state(task, "artwork", marks)
+                    pending_marks = False
                     written += 1
+        if pending_marks:
+            self.state(task, "artwork", marks)
         return dict(generated=calls, written=written, failed=len(errors), errors=errors)
 
     def poster_row(self, args):
@@ -646,7 +1042,24 @@ class Engine:
         )
         return task, row, kind, art.locations(row)[kind]
 
+    def view_poster(self, args):
+        """从一致清单快照只读查看海报；不持有整理工作锁，不触发清单恢复。"""
+        try:
+            with self.lock:
+                if self.stopped:
+                    raise ValueError("设置已更改，请刷新页面")
+                task = self.task(args)
+                busy = bool(self.job and self.job["status"] == "running")
+            content, snapshot = poster_preview.read_poster(self.db, task, args, self.mapping_cache, busy=busy)
+            return {"ok": True, "image": uri(art._load(content)), **snapshot}
+        except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as exc:
+            return {"ok": False, "error": str(exc)}
+
     def poster(self, args, replace=False):
+        if not replace:
+            return self.view_poster(args)
+        if "image_kind" in args:
+            return {"ok": False, "error": "指定类型的图片仅支持只读查看"}
         try:
             with self.lock:
                 if self.stopped:
@@ -663,6 +1076,7 @@ class Engine:
                         ):
                             raise ValueError("图片超过 8 MiB")
                         im = ImageOps.fit(art.decode_image(data), art.SIZES[kind])
+                        self.mapping_cache.seed(self.db, task)
                         job = new_job(task, "art_replace")
                         self.remember(task, job)
                         try:
@@ -697,17 +1111,7 @@ class Engine:
                             self.remember(task, job)
                             self.job = job
                         return {"ok": True, "result": job["result"]}
-                    root = Path(task["target"])
-                    path = root / rel
-                    if (
-                        path.resolve() != path
-                        or not path.is_relative_to(root)
-                        or not path.is_file()
-                        or path.stat().st_size > art.LIMIT
-                    ):
-                        raise ValueError("没有可预览的本地图片")
-                    return {"ok": True, "image": uri(art._load(path.read_bytes()))}
         except BlockingIOError:
-            return {"ok": False, "error": "整理任务正在运行，请稍后查看图片"}
+            return {"ok": False, "error": "整理任务正在运行，请稍后更换图片"}
         except (ValueError, TypeError, OSError) as exc:
             return {"ok": False, "error": str(exc)}

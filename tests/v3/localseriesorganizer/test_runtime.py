@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -44,6 +46,487 @@ def test_preview_identity_and_configuration_guard(tmp_path):
     ]
 
 
+def test_source_directory_listing_and_validation(tmp_path):
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"])
+    for name in ("第10课", "第2课", "@eaDir", "EADIR", "BDMV"):
+        (root / name).mkdir()
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    (root / "notes.pdf").touch()
+    listing = engine.source_directories({"task_id": "one"})
+    assert listing["ok"] and engine.job is None
+    names = {d["name"]: d["kind"] for d in listing["directories"]}
+    assert names == {"Show": "directory", "第2课": "directory", "第10课": "directory",
+                     "BDMV": "disc"}
+    assert list(names).index("第2课") < list(names).index("第10课")
+    finish(engine, "preview")
+    token = engine.preview["token"]
+    for invalid in ("", ".", "..", "../Show", "Show/", "/etc", "Show/season", "link", "absent", "@eaDir", "BDMV", 1):
+        assert not engine.start("preview", {"task_id": "one", "source_dir": invalid})["ok"]
+        assert engine.preview["token"] == token
+
+
+def test_directory_status_survives_restart_and_updates_only_the_scanned_folder(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"])
+    (root / "Empty").mkdir()
+    (root / "Docs").mkdir()
+    (root / "Docs/notes.pdf").touch()
+    def summaries(e):
+        return {d["name"]: d.get("summary") for d in e.source_directories({"task_id":"one"})["directories"]}
+    assert summaries(engine) == {"Docs":None, "Empty":None, "Show":None}
+    finish(engine, "preview")
+    initial = summaries(engine)
+    assert initial["Empty"]["counts"] == {}
+    assert initial["Docs"]["counts"] == initial["Show"]["counts"] == {"pending":1}
+    (root / "Docs/extra.pdf").touch()
+    finish(engine, "preview", source_dir="Docs")
+    updated = summaries(engine)
+    assert updated["Docs"]["counts"] == {"pending":2}
+    assert updated["Show"] == initial["Show"]
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    assert summaries(engine)["Docs"]["counts"] == {"done":2}
+    run_id = engine.job["id"]
+    finish(engine, "retry_preview", source_dir="Docs")
+    assert engine.preview["standalone_files"] == []
+    assert summaries(engine)["Docs"]["counts"] == {"done":2}
+    finish(engine, "rollback", run_id=run_id)
+    assert summaries(engine)["Docs"]["stale"]
+    assert summaries(engine)["Show"] == initial["Show"]
+    reopened = runtime.Engine(tmp_path / "private")
+    monkeypatch.setattr(runtime.planner, "discover", lambda *a: pytest.fail("目录列表触发了扫描"))
+    assert summaries(reopened) == summaries(engine)
+    assert reopened.preview is None
+
+
+def test_scoped_preview_rescan_and_execute_keep_the_original_root_and_skip_siblings(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"])
+    other = root / "Show extra"
+    other.mkdir()
+    (other / "EP01.mp4").write_bytes(b"other")
+    (other / "docs").mkdir()
+    (other / "docs" / "notes.pdf").write_bytes(b"notes")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *a: {})
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"], show="Show extra")["status"] == "done"
+    (other / "EP01.mp4").unlink()
+    (other / "docs" / "notes.pdf").unlink()
+    (root / "Show" / "test.pdf").touch()
+    (root / "Show" / "docs").mkdir()
+    (root / "Show" / "docs" / "notes.pdf").touch()
+    (root / "at-root.mp4").touch()
+    walks = []
+    walk = runtime.planner.os.fwalk
+    def record_walk(path, *args, **kwargs):
+        walks.append(Path(path))
+        yield from walk(path, *args, **kwargs)
+    monkeypatch.setattr(runtime.planner.os, "fwalk", record_walk)
+    for route in ("retry_preview", "preview"):
+        job = finish(engine, route, source_dir="Show")
+        assert job["status"] == "done", job
+        preview = engine.preview
+        assert preview["source_dir"] == "Show"
+        assert [r["rel"] for r in preview["rows"]] == ["Show/EP03 Video.mp4"]
+        assert preview["rows"][0]["show"] == "Show"
+        assert preview["rows"][0]["attachments"][0]["rel"] == "Show/test.pdf"
+        assert [r["rel"] for r in preview["standalone_files"]] == ["Show/docs/notes.pdf"]
+        assert not preview["unassigned_attachments"]
+    assert not engine.start("execute", {"task_id":"one", "token":preview["token"], "source_dir":"Show extra"})["ok"]
+    assert finish(engine, "execute", token=preview["token"])["status"] == "done"
+    assert walks == [root / "Show"] * 3
+    assert len(runtime.writer.previous(engine.db, task)) == 2
+    finish(engine, "preview")
+    assert any(r["rel"] == "Show extra/EP01.mp4" and r["status"] == "missing" for r in engine.preview["rows"])
+
+
+def test_material_reports_survive_restart_and_respect_selected_show(tmp_path, monkeypatch):
+    """
+    扫描记录统计独立资料，执行记录只写入所选剧目录中的资料。
+    """
+    engine, task = setup_job(tmp_path)
+    source = Path(task["source"])
+    for show in ("Show", "Other"):
+        notes = source / show / "讲义"
+        notes.mkdir(parents=True)
+        (notes / "独立讲义.pdf").write_bytes(b"orphan")
+    (source / "Other" / "EP01.mp4").write_bytes(b"other video")
+    (source / "Show" / "abc.pdf").write_bytes(b"lesson")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    preview = finish(engine, "preview")
+    assert preview["result"]["attachments_planned"] == 1
+    assert preview["result"]["standalone_planned"] == 2
+    assert preview["result"]["unassigned_attachments"] == []
+    run = finish(engine, "execute", token=engine.preview["token"], show="Show")
+    assert run["status"] == "done", run
+    result = run["result"]
+    assert result["attachments_written"] == 1 and result["written"] == 1
+    assert result["standalone_written"] == result["standalone_planned"] == 1
+    assert result["unassigned_attachments"] == []
+    assert (source / "Show/讲义/独立讲义.pdf").samefile(Path(task["target"]) / "Show/讲义/独立讲义.pdf")
+    assert not (Path(task["target"]) / "Other").exists()
+    reopened = runtime.Engine(tmp_path / "private")
+    assert reopened.history()[0]["result"] == result
+
+
+def test_material_failure_is_visible_in_job_history(tmp_path, monkeypatch):
+    """
+    资料写入失败时保存部分失败状态及错误详情，视频成功数仍可单独查询。
+    """
+    engine, _ = setup_job(tmp_path)
+    summary = {"failed": 0, "written": 1, "attachments_failed": 1, "errors": ["abc.pdf · 目标已改变"]}
+    monkeypatch.setattr(runtime.writer, "publish", lambda *args, **kwargs: summary.copy())
+    finish(engine, "preview")
+    job = finish(engine, "execute", token=engine.preview["token"])
+    assert job["status"] == "error"
+    assert job["result"]["written"] == 1 and job["result"]["failed"] == 0
+    assert job["result"]["errors"] == ["abc.pdf · 目标已改变"]
+
+
+def test_document_only_show_publishes_original_directory(tmp_path):
+    """
+    整个课程只有资料时，按剧执行保留原目录结构、文件名和映射。
+    """
+    engine, task = setup_job(tmp_path)
+    source = Path(task["source"])
+    document = source / "讲义集" / "二年级" / "讲义.pdf"
+    document.parent.mkdir(parents=True)
+    document.write_bytes(b"handout")
+    finish(engine, "preview")
+    run = finish(engine, "execute", token=engine.preview["token"], show="讲义集")
+    assert run["status"] == "done", run
+    result = run["result"]
+    assert result["written"] == result["attachments_planned"] == 0
+    assert result["standalone_written"] == result["standalone_planned"] == 1
+    assert not result["unassigned_attachments"]
+    assert document.samefile(Path(task["target"]) / "讲义集/二年级/讲义.pdf")
+    mapped = engine.mappings({"task_id": "one", "show": "讲义集", "kind": "standalone"})
+    assert mapped["ok"] and mapped["total"] == 1
+    assert mapped["rows"][0]["season"] is None and mapped["rows"][0]["source_kind"] == "exact"
+
+
+def test_standalone_respects_season_scope_episode_scope_and_preview_identity(tmp_path, monkeypatch):
+    """
+    季级独立资料仅随对应季或剧执行；单集执行不会发布；预览后的变更要求重扫。
+    """
+    engine, task = setup_job(tmp_path)
+    source = Path(task["source"])
+    (source / "Show/EP03 Video.mp4").unlink()
+    for n in (1, 2):
+        folder = source / f"Show/S0{n}"
+        folder.mkdir()
+        (folder / "EP01.mp4").write_bytes(b"video")
+        (folder / "讲义").mkdir()
+        (folder / "讲义/练习.pdf").write_bytes(b"notes")
+    common = source / "Show/公共资料/说明.txt"
+    common.parent.mkdir()
+    common.write_text("notes")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    assert finish(engine, "preview")["status"] == "done"
+    result = finish(engine, "execute", token=engine.preview["token"], show="Show", season=1, episode=1)
+    assert result["status"] == "done" and result["result"]["standalone_planned"] == 0
+    assert not (Path(task["target"]) / "Show/Season 01/讲义").exists()
+    assert finish(engine, "preview")["status"] == "done"
+    (source / "Show/S01/讲义/练习.pdf").write_bytes(b"changed after preview")
+    assert finish(engine, "execute", token=engine.preview["token"], show="Show", season=1)["status"] == "error"
+    assert finish(engine, "preview")["status"] == "done"
+    result = finish(engine, "execute", token=engine.preview["token"], show="Show", season=1)
+    assert result["status"] == "done" and result["result"]["standalone_written"] == 1, result
+    dest = Path(task["target"]) / "Show/Season 01/讲义/练习.pdf"
+    assert dest.samefile(source / "Show/S01/讲义/练习.pdf")
+    assert not (Path(task["target"]) / "Show/Season 02/讲义").exists()
+    assert not (Path(task["target"]) / "Show/公共资料").exists()
+    mapped = engine.mappings({"task_id": "one", "show": "Show", "season": 1, "kind": "standalone"})
+    assert mapped["ok"] and mapped["total"] == 1 and mapped["rows"][0]["source_root"] == task["source"]
+    assert finish(engine, "rollback", run_id=result["id"])["status"] == "done"
+    assert not dest.exists() and (source / "Show/S01/讲义/练习.pdf").exists()
+
+
+def test_retry_preview_executes_only_unfinished_files_and_preserves_existing_mappings(tmp_path, monkeypatch):
+    """
+    重试按当前源和清单找出未发布、失败及待补资料，正常分集不重新处理，人工跳过保留。
+    """
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0]["art_locked"] = True
+    folder = Path(task["source"]) / "Show"
+    healthy = "Show/EP03 Video.mp4"
+    failed = "Show/EP04 Failed.mp4"
+    ignored = "Show/EP05 Manual.mp4"
+    (folder / "EP04 Failed.mp4").write_bytes(b"fail")
+    (folder / "EP05 Manual.mp4").write_bytes(b"skip")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    real = runtime.writer._link_or_copy
+
+    def fail_one(src, parent, name, *args):
+        if name == "EP04 Failed.mp4":
+            raise OSError("transient")
+        return real(src, parent, name, *args)
+
+    monkeypatch.setattr(runtime.writer, "_link_or_copy", fail_one)
+    finish(engine, "preview", overrides={ignored: {"skip": True}})
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "error" and run["result"]["failed"] == 1, run
+    original = engine.mappings({"task_id": "one", "kind": "media"})["rows"]
+    assert [row["source_rel"] for row in original] == [healthy]
+    monkeypatch.setattr(runtime.writer, "_link_or_copy", real)
+    doc = folder / "独立资料" / "练习.pdf"
+    doc.parent.mkdir()
+    doc.write_bytes(b"notes")
+    assert finish(engine, "retry_preview")["status"] == "done"
+    preview = engine.preview
+    assert preview["retry_only"] is True and preview["reorder"] is False
+    assert {r["rel"] for r in preview["rows"]} == {failed, ignored}
+    assert {r["rel"] for r in preview["rows"] if r["status"] == "ready"} == {failed}
+    assert [item["rel"] for item in preview["standalone_files"]] == ["Show/独立资料/练习.pdf"]
+    assert preview["retry_summary"]["healthy_omitted"] >= 1
+    result = finish(engine, "execute", token=preview["token"])
+    assert result["status"] == "done" and result["result"]["retry_only"] is True
+    assert result["result"]["written"] == 1 and result["result"]["existing"] == 0
+    assert result["result"]["standalone_written"] == 1
+    final = engine.mappings({"task_id": "one", "kind": "media"})["rows"]
+    assert next(row for row in final if row["source_rel"] == healthy) == original[0]
+    assert not any(row["source_rel"] == ignored for row in final)
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert not engine.preview["standalone_files"]
+    assert [r["rel"] for r in engine.preview["rows"]] == [ignored]
+    assert finish(engine, "retry_preview", overrides={ignored: {"skip": False, "accept": True}})["status"] == "done"
+    assert engine.preview["rows"][0]["status"] == "ready"
+    assert finish(engine, "execute", token=engine.preview["token"])["result"]["written"] == 1
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert not engine.preview["rows"] and not engine.preview["standalone_files"]
+
+
+def test_retry_preview_cannot_reorder_and_changed_candidate_requires_new_preview(tmp_path, monkeypatch):
+    """
+    重试禁止重排，未成功文件在预览后变化时不得执行旧令牌。
+    """
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    assert finish(engine, "retry_preview", reorder=True)["status"] == "error"
+    assert finish(engine, "retry_preview")["status"] == "done"
+    token = engine.preview["token"]
+    (Path(task["source"]) / "Show/EP03 Video.mp4").write_bytes(b"changed")
+    assert finish(engine, "execute", token=token)["status"] == "error"
+    assert not Path(task["target"]).exists()
+
+
+def test_retry_never_releases_successful_numbering_for_other_items(tmp_path, monkeypatch):
+    """重试不可通过人工改旧集号让新文件占用已有编号，且失败预览不能保存修改。"""
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0]["art_locked"] = True
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    original = engine.mappings({"task_id": "one", "kind": "media"})["rows"]
+    path = Path(task["source"]) / "Show/EP04 New.mp4"
+    path.write_bytes(b"new")
+    edited = {"Show/EP03 Video.mp4": {"episode": 8, "accept": True},
+              "Show/EP04 New.mp4": {"episode": 3, "accept": True}}
+    run = finish(engine, "retry_preview", overrides=edited)
+    assert run["status"] == "error" and "重试" in run["message"]
+    assert engine.mappings({"task_id": "one", "kind": "media"})["rows"] == original
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert [r["episode"] for r in engine.preview["rows"]] == [4]
+
+
+def test_retry_repairs_missing_sidecars_without_republishing_video(tmp_path, monkeypatch):
+    """同一已成功视频只补缺失或新增文件；预览冻结字幕源身份。"""
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0]["art_locked"] = True
+    folder = Path(task["source"]) / "Show"
+    subtitle = folder / "EP03 Video.zh.srt"
+    subtitle.write_bytes(b"subtitle")
+    (folder / "ABC.pdf").write_bytes(b"doc")
+    (folder / "Keep.txt").write_bytes(b"keep")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    original = engine.mappings({"task_id": "one", "kind": "media"})["rows"][0]
+    target = Path(task["target"])
+    video = target / original["dest"]
+    missing_sub = video.with_name(video.stem + ".zh.srt")
+    missing_nfo = video.with_suffix(".nfo")
+    missing_doc = video.with_name(video.stem + "(ABC).pdf")
+    for path in (missing_sub, missing_nfo, missing_doc):
+        path.unlink()
+    (folder / "New.pdf").write_bytes(b"new")
+    assert finish(engine, "retry_preview")["status"] == "done"
+    [row] = engine.preview["rows"]
+    assert row["status"] == "existing" and not row["retry_assets"]["media"]
+    assert {item["rel"] for item in row["attachments"]} == {"Show/ABC.pdf", "Show/New.pdf"}
+    assert len(row["retry_assets"]["subtitles"]) == 1 and str(missing_nfo.relative_to(target)) in row["retry_assets"]["nfo"]
+    subtitle.write_bytes(b"changed since preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "error"
+    assert not missing_sub.exists() and not missing_doc.exists()
+    assert finish(engine, "retry_preview")["status"] == "done"
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "done" and run["result"]["existing"] == 1 and run["result"]["written"] == 0, run
+    assert run["result"]["attachments_written"] == 2 and run["result"]["attachments_existing"] == 0
+    assert missing_sub.read_bytes() == b"changed since preview" and missing_nfo.is_file() and missing_doc.is_file()
+    assert engine.mappings({"task_id": "one", "kind": "media"})["rows"] == [original]
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert not engine.preview["rows"]
+
+
+def test_retry_ai_artwork_failure_selects_pending_managed_images_only(tmp_path, monkeypatch):
+    """AI 请求失败而本地图已写入时，重试仅调用之前未完成的 AI 图片，不重做已成功媒体。"""
+    from PIL import Image
+
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0].update(art="ai", ai_limit=3, ai_episodes=False)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    def fail(*args):
+        raise ValueError("provider failed")
+    monkeypatch.setattr(runtime.art, "generate", fail)
+    finish(engine, "preview")
+    initial = finish(engine, "execute", token=engine.preview["token"])
+    assert initial["result"]["artwork"]["failed"] == 1
+    original = engine.mappings({"task_id": "one", "kind": "media"})["rows"]
+    calls = []
+    def generate(*args):
+        calls.append(args[-1])
+        return Image.new("RGB", (20, 20), "red")
+    monkeypatch.setattr(runtime.art, "generate", generate)
+    assert finish(engine, "retry_preview")["status"] == "done"
+    [row] = engine.preview["rows"]
+    assert sorted(row["retry_assets"]["ai_art"]) == ["Show/poster.jpg", "Show/season01-poster.jpg"]
+    assert not row["retry_assets"]["art"] and not row["retry_assets"]["media"]
+    result = finish(engine, "execute", token=engine.preview["token"])
+    assert result["status"] == "done" and result["result"]["artwork"]["written"] == 2
+    assert sorted(calls) == ["poster", "season"]
+    assert engine.mappings({"task_id": "one", "kind": "media"})["rows"] == original
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert not engine.preview["rows"]
+
+
+def test_mapping_cache_is_seeded_before_worker_and_remains_readable_under_write_lock(tmp_path, monkeypatch):
+    """不需用户预先查询，在工作线程取得写锁前保存一致快照；忙锁下仍能分页筛选。"""
+    from threading import Event
+
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    locked, release = Event(), Event()
+    original_worker = engine.worker
+
+    def worker(kind, current_task, args, preview, handle):
+        with closing(sqlite3.connect(engine.db)) as con:
+            con.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            assert release.wait(10)
+            con.rollback()
+        original_worker(kind, current_task, args, preview, handle)
+
+    monkeypatch.setattr(engine, "worker", worker)
+    accepted = engine.start("preview", {"task_id": "one"})
+    assert accepted["ok"] and locked.wait(5)
+    try:
+        result = engine.mappings({"task_id": "one", "show": "Show", "season": 1, "kind": "media", "page_size": 1})
+        assert result["ok"] and result["stale"] is True and result["total"] == 1
+        assert result["snapshot_at"] and result["rows"][0]["source_rel"] == "Show/EP03 Video.mp4"
+    finally:
+        release.set()
+    deadline = monotonic() + 10
+    while engine.status()["job"]["status"] == "running" and monotonic() < deadline:
+        sleep(.02)
+    assert engine.status()["job"]["status"] == "done"
+    fresh = engine.mappings({"task_id": "one", "kind": "media"})
+    assert fresh["ok"] and fresh["stale"] is False and fresh["total"] == 1
+    assert fresh["snapshot_at"] >= result["snapshot_at"]
+
+
+def test_poster_preview_reads_committed_art_during_worker_lock_without_mutating(tmp_path, monkeypatch):
+    """整理中查看已提交的海报不获取工作独占锁，忙时按缓存身份核对并拒绝已变图。"""
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    target = Path(task["target"]) / "Show/season01-poster.jpg"
+    assert target.is_file()
+    assert engine.mapping_cache.seed(engine.db, engine.config["tasks"][0])
+    with engine.lease(), closing(sqlite3.connect(engine.db)) as conn:
+        engine.job["status"] = "running"
+        conn.execute("BEGIN EXCLUSIVE")
+        args = {"task_id": "one", "show": "Show", "season": 1}
+        original = target.read_bytes()
+        view = engine.poster(args)
+        assert view["ok"] and view["stale"] and view["read_only"]
+        assert view["image"].startswith("data:image/jpeg;base64,")
+        assert not engine.poster(dict(args, image="bad"), replace=True)["ok"]
+        assert target.read_bytes() == original
+        target.write_bytes(b"external replacement")
+        assert not engine.poster(args)["ok"]
+        conn.rollback()
+    engine.job["status"] = "done"
+
+
+def test_poster_preview_refuses_unverified_image_if_worker_started_after_snapshot(tmp_path, monkeypatch):
+    """读取完旧映射后同时开始重排，不把新路径中的其他图误作手工海报返回。"""
+    from PIL import Image
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    target = Path(task["target"]) / "Show/season01-poster.jpg"
+    real_read = engine.mapping_cache.read
+    handles = []
+    def start_after_snapshot(*args):
+        snapshot = real_read(*args)
+        handles.append(engine.lease())
+        Image.new("RGB", (20, 20), "red").save(target)
+        return snapshot
+    monkeypatch.setattr(engine.mapping_cache, "read", start_after_snapshot)
+    try:
+        result = engine.poster({"task_id": "one", "show": "Show", "season": 1})
+        assert not result["ok"] and "刷新" in result["error"]
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+def test_show_fanart_preview_is_separate_and_read_only_even_when_art_unlocked(tmp_path, monkeypatch):
+    """横版剧背景独立读取，不把其请求当作竖版海报替换或季级图片操作。"""
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    base = {"task_id": "one", "show": "Show"}
+    ordinary = engine.poster(base)
+    fanart = engine.poster(dict(base, image_kind="fanart"))
+    assert ordinary["ok"] and fanart["ok"] and fanart["read_only"]
+    assert fanart["image"] != ordinary["image"]
+    assert not engine.poster(dict(base, image_kind="fanart", season=1))["ok"]
+    assert not engine.poster(dict(base, image_kind="fanart", season=None))["ok"]
+    assert not engine.poster(dict(base, image_kind="unknown"))["ok"]
+    assert not engine.poster(dict(base, image_kind="fanart", image=ordinary["image"]), replace=True)["ok"]
+    assert not engine.poster(dict(base, image_kind=None, image=ordinary["image"]), replace=True)["ok"]
+    assert engine.poster(base)["image"] == ordinary["image"]
+    with engine.lease():
+        engine.job["status"] = "running"
+        assert engine.poster(dict(base, image_kind="fanart"))["ok"]
+    engine.job["status"] = "done"
+
+
+def test_status_reports_progress_while_history_is_locked(tmp_path):
+    """
+    SQLite 短暂持有独占写锁时仍能读取上次历史和实时进度，解锁后继续读取数据库。
+    """
+    engine, _ = setup_job(tmp_path)
+    completed = finish(engine, "preview")
+    previous = engine.status()["history"]
+    with closing(sqlite3.connect(engine.control)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        writer.execute("DELETE FROM history WHERE id=?", (completed["id"],))
+        engine.progress(2, 6, "第 2 集")
+        status = engine.status()
+        assert status["history_delayed"] and status["history"] == previous
+        assert status["job"]["done"] == 2 and status["job"]["total"] == 6
+        writer.commit()
+    refreshed = engine.status()
+    assert not refreshed["history_delayed"] and refreshed["history"] == []
+
+
 def test_credential_bound_to_provider_and_hidden(tmp_path):
     config = {
         "tasks": [],
@@ -60,6 +543,280 @@ def test_credential_bound_to_provider_and_hidden(tmp_path):
     again = runtime.Engine(tmp_path, saved)
     assert not again.form()["form_error"]
     assert again.config["ai_key"] == "some-key"
+
+
+def test_local_mode_can_omit_ai_service_and_reuse_saved_settings(tmp_path):
+    """
+    本地封面模式无需图像服务配置，隐藏字段时保留已保存的连接供切换使用。
+    """
+    engine, task = setup_job(tmp_path)
+    local = {"tasks": [task]}
+    previous = {"ai_url": "https://images.example/v1", "ai_model": "demo", "ai_key": "some-key"}
+    assert not runtime.normalize(local, {})["ai_url"]
+    normalized = runtime.normalize(local, previous)
+    assert all(normalized[key] == value for key, value in previous.items())
+    ai_task = dict(task, art="ai", ai_theme="数学课程")
+    assert runtime.normalize({"tasks": [ai_task]}, normalized)["ai_model"] == "demo"
+    assert not runtime.normalize({**local, "ai_url": "https://other.example/v1"}, normalized)["ai_key"]
+
+
+def test_only_ai_mode_requires_theme_address_and_model(tmp_path):
+    """
+    AI 任务需要主题、接口和模型，本地无认证图像服务允许没有密钥。
+    """
+    _, task = setup_job(tmp_path)
+    ai_task = dict(task, art="ai", ai_theme="数学课程")
+    with pytest.raises(ValueError, match="服务地址"):
+        runtime.normalize({"tasks": [ai_task]}, {})
+    with pytest.raises(ValueError, match="模型"):
+        runtime.normalize({"tasks": [ai_task], "ai_url": "https://images.example/v1"}, {})
+    configured = {"ai_url": "https://images.example/v1", "ai_model": "demo"}
+    with pytest.raises(ValueError, match="主题词"):
+        runtime.normalize({"tasks": [dict(ai_task, ai_theme="")], **configured}, {})
+    assert runtime.normalize({"tasks": [ai_task], **configured}, {})["ai_key"] == ""
+
+
+def test_text_ordering_configuration_is_independent_and_keeps_credentials_bound(tmp_path):
+    """
+    旧任务采用规则排序；AI 排序独立要求文本地址及模型，仅返回掩码，并保护地址绑定。
+    """
+    _, task = setup_job(tmp_path)
+    assert runtime.normalize({"tasks": [task]}, {})["tasks"][0]["ordering"] == "rules"
+    ordered_task = dict(task, ordering="ai")
+    with pytest.raises(ValueError, match="文本服务地址"):
+        runtime.normalize({"tasks": [ordered_task]}, {})
+    with pytest.raises(ValueError, match="文本模型"):
+        runtime.normalize({"tasks": [ordered_task], "order_ai_url": "https://text.example/v1"}, {})
+    config = {"tasks": [ordered_task], "order_ai_url": "https://text.example/v1", "order_ai_model": "text",
+              "order_ai_key": "text-private-key", "ai_url": "https://image.example/v1", "ai_key": "image-private-key"}
+    engine = runtime.Engine(tmp_path / "text-config", config)
+    assert not engine.error
+    form = engine.form()
+    assert form["order_ai_key"] == runtime.art.MASK and form["ai_key"] == runtime.art.MASK
+    assert "text-private-key" not in str(engine.status())
+    local = runtime.normalize({"tasks": [task]}, engine.config)
+    assert local["order_ai_key"] == "text-private-key"
+    with pytest.raises(ValueError, match="服务地址已变更"):
+        runtime.normalize({**form, "order_ai_url": "https://another.example/v1"}, engine.config)
+    changed = runtime.normalize({"tasks": [ordered_task], "order_ai_url": "https://another.example/v1"}, engine.config)
+    assert changed["order_ai_key"] == "" and changed["ai_key"] == "image-private-key"
+
+
+def ai_ordering_engine(tmp_path):
+    """
+    构造两个中文年级目录，每季包含一集明确编号的视频。
+    """
+    source = tmp_path / "source"
+    for title in ("三年级", "二年级"):
+        folder = source / "Show" / title
+        folder.mkdir(parents=True)
+        (folder / "EP01.mp4").write_bytes(title.encode())
+    task = dict(id="one", name="Test", source=str(source), target=str(tmp_path / "target"), ordering="ai")
+    return runtime.Engine(tmp_path / "private", {"tasks": [task], "order_ai_url": "https://text.example/v1",
+                                                "order_ai_model": "demo"}), task
+
+
+def test_ai_ordering_preview_freezes_model_result_and_reuses_success_cache(tmp_path, monkeypatch):
+    """
+    实际扫描、缓存、执行入口依次验证 AI 建议，发布阶段只使用预览被冻结的排列。
+    """
+    engine, task = ai_ordering_engine(tmp_path)
+    calls = []
+
+    def request(url, model, key, kind, context, items, cancelled=None):
+        assert kind == "season" and model == "demo"
+        calls.append(kind)
+        return [item["id"] for item in sorted(items, key=lambda item: 0 if "二年级" in item["label"] else 1)]
+
+    monkeypatch.setattr(runtime.ordering, "request_order", request)
+    first = finish(engine, "preview")
+    assert first["status"] == "done" and first["result"]["ai_ordering"] == {"used": 1, "fallback": 0, "cached": 0}
+    expected = {"二年级": 1, "三年级": 2}
+    assert {row["season_name"]: row["season"] for row in engine.preview["rows"]} == expected
+    assert calls == ["season"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("执行或成功缓存命中时不得调用文本服务")
+
+    monkeypatch.setattr(runtime.ordering, "request_order", unexpected)
+    cached = finish(engine, "preview")
+    assert cached["result"]["ai_ordering"] == {"used": 1, "fallback": 0, "cached": 1}
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    published = finish(engine, "execute", token=engine.preview["token"])
+    assert published["status"] == "done" and published["result"]["written"] == 2, published
+    assert published["result"]["ai_ordering"] == cached["result"]["ai_ordering"]
+    assert (Path(task["target"]) / "Show" / "Season 01").is_dir()
+
+
+def test_ai_ordering_failure_is_frozen_and_source_drift_rejects_execution(tmp_path, monkeypatch):
+    """
+    无法获得有效排列时保留规则排序及原因；预览后的候选变化必须重新扫描。
+    """
+    engine, task = ai_ordering_engine(tmp_path)
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda *args, **kwargs: ["unknown"])
+    preview = finish(engine, "preview")
+    assert preview["status"] == "done" and preview["result"]["ai_ordering"]["fallback"] == 1
+    assert preview["result"]["ordering_warnings"] and engine.preview["warnings"]
+    folder = Path(task["source"]) / "Show" / "四年级"
+    folder.mkdir()
+    (folder / "EP01.mp4").write_bytes(b"new")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("候选变化不应在执行阶段重新访问 AI")
+
+    monkeypatch.setattr(runtime.ordering, "request_order", unexpected)
+    result = finish(engine, "execute", token=engine.preview["token"])
+    assert result["status"] == "error" and "重新扫描" in result["message"]
+    assert not Path(task["target"]).exists()
+
+
+def test_confirmed_ai_fallback_executes_without_another_model_request(tmp_path, monkeypatch):
+    """
+    模型返回错误排列后，管理员确认的规则回退仍可发布并记录原因。
+    """
+    engine, _ = ai_ordering_engine(tmp_path)
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda *args, **kwargs: ["unknown"])
+    first = finish(engine, "preview")
+    assert first["result"]["ai_ordering"]["fallback"] == 1
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda *args, **kwargs: pytest.fail("不应重新调用服务"))
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    result = finish(engine, "execute", token=engine.preview["token"])
+    assert result["status"] == "done" and result["result"]["written"] == 2
+    assert result["result"]["ordering_warnings"] == first["result"]["ordering_warnings"]
+    assert result["result"]["ai_ordering"] == first["result"]["ai_ordering"]
+
+
+def test_ai_snapshot_must_replay_all_requests_even_for_selected_season(tmp_path, monkeypatch):
+    """
+    删除另一候选季后即使所选季的目标行不变，也不得静默跳过原有 AI 排序快照。
+    """
+    engine, task = ai_ordering_engine(tmp_path)
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda url, model, key, kind, context, items, cancelled=None:
+                        [item["id"] for item in items])
+    assert finish(engine, "preview")["result"]["ai_ordering"]["used"] == 1
+    last = next(row for row in engine.preview["rows"] if row["season"] == 2)
+    path = Path(task["source"]) / last["rel"]
+    path.unlink()
+    path.parent.rmdir()
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    result = finish(engine, "execute", token=engine.preview["token"], season=1)
+    assert result["status"] == "error" and "重新扫描" in result["message"]
+    assert not Path(task["target"]).exists()
+
+
+def test_scoped_ai_preview_only_sends_selected_show_and_limits_execution(tmp_path, monkeypatch):
+    """
+    指定剧的重排只把该剧候选发给模型，且该预览不能用于发布其他剧或整个任务。
+    """
+    engine, task = ai_ordering_engine(tmp_path)
+    for title in ("Later", "Earlier"):
+        directory = Path(task["source"]) / "Other" / title
+        directory.mkdir(parents=True)
+        (directory / "EP01.mp4").write_bytes(b"other")
+    calls = []
+
+    def request(url, model, key, kind, context, items, cancelled=None):
+        calls.append(context[0])
+        return [item["id"] for item in items]
+
+    monkeypatch.setattr(runtime.ordering, "request_order", request)
+    assert finish(engine, "preview", ai_show="Show", reorder=True, preserve_titles=True)["status"] == "done"
+    assert calls == ["Show"]
+    assert engine.preview["ai_show"] == "Show" and engine.preview["preserve_titles"] is True
+    token = engine.preview["token"]
+    result = finish(engine, "execute", token=token, show="Other")
+    assert result["status"] == "error" and "范围" in result["message"]
+    assert not Path(task["target"]).exists()
+
+
+def test_mapping_api_reads_committed_files_without_starting_job(tmp_path, monkeypatch):
+    """
+    管理员映射接口只查询清单，支持过滤视频和配套资料，不创建运行批次或空数据库。
+    """
+    from app.plugins.localseriesorganizer import LocalSeriesOrganizer
+
+    engine, task = setup_job(tmp_path)
+    plugin = object.__new__(LocalSeriesOrganizer)
+    plugin.engine = engine
+    retry_api = next(item for item in plugin.get_api() if item["path"] == "/retry_preview")
+    assert retry_api["auth"] == "bear" and retry_api["methods"] == ["POST"]
+    api = next(item for item in plugin.get_api() if item["path"] == "/mappings")
+    assert api["auth"] == "bear" and api["methods"] == ["POST"]
+    read = api["endpoint"]
+    empty = read({"task_id": "one"})
+    assert empty["ok"] and empty["total"] == 0 and not engine.db.exists()
+    assert not read({"task_id": "unknown"})["ok"]
+    (Path(task["source"]) / "Show" / "资料.pdf").write_bytes(b"document")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    finish(engine, "preview")
+    published = finish(engine, "execute", token=engine.preview["token"])
+    assert published["status"] == "done"
+    before = engine.history()
+    result = read({"task_id": "one", "show": "Show", "season": 1, "kind": "attachment"})
+    assert result["ok"] and result["total"] == 1
+    assert result["rows"][0]["source_rel"] == "Show/资料.pdf"
+    assert result["rows"][0]["owner_rel"] == "Show/EP03 Video.mp4"
+    assert result["rows"][0]["source_root"] == task["source"]
+    assert result["rows"][0]["owner_root"] == task["source"]
+    assert result["source_root"] == task["source"] and result["target_root"] == task["target"]
+    art_options = read({"task_id": "one", "kind": "media", "facet_kind": "media", "show": "Show", "page_size": 1})
+    assert art_options["ok"] and art_options["shows"] == [{"show": "Show", "count": 1}]
+    assert art_options["seasons"][0]["season"] == 1 and art_options["seasons"][0]["count"] == 1
+    assert not read({"task_id": "one", "facet_kind": "bad"})["ok"]
+    assert not read({"task_id": "one", "page": 0})["ok"]
+    assert engine.history() == before and engine.status()["job"]["id"] == published["id"]
+
+
+def test_subtitle_source_mapping_is_recorded_and_survives_reorder(tmp_path, monkeypatch):
+    """
+    新登记字幕保存直接源路径；已经复制的字幕在随视频重排时沿用该记录。
+    """
+    engine, task = setup_job(tmp_path)
+    source = Path(task["source"]) / "Show" / "EP03 Video.zh.srt"
+    source.write_bytes(b"subtitle")
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    result = engine.mappings({"task_id": "one", "kind": "subtitle"})
+    assert result["ok"] and result["rows"][0]["source_rel"] == "Show/EP03 Video.zh.srt"
+    assert result["rows"][0]["source_kind"] == "exact"
+    assert result["rows"][0]["source_root"] == task["source"]
+    old_destination = result["rows"][0]["dest"]
+    source.unlink()
+    finish(engine, "preview", reorder=True, overrides={"Show/EP03 Video.mp4": {"episode": 4}})
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    result = engine.mappings({"task_id": "one", "kind": "subtitle"})
+    assert result["total"] == 1 and result["rows"][0]["source_kind"] == "exact"
+    assert result["rows"][0]["source_rel"] == "Show/EP03 Video.zh.srt"
+    assert result["rows"][0]["dest"] != old_destination
+    assert result["rows"][0]["source_root"] == task["source"]
+
+
+@pytest.mark.parametrize("source_removed", [False, True])
+def test_refresh_only_generated_local_covers_keeps_source_and_episode_art(tmp_path, monkeypatch, source_removed):
+    """
+    仅重做本地剧、季封面时保留已有源封面、背景图和视频缩略图，并可批次撤销。
+    """
+    from PIL import Image
+
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    show_source = Path(task["source"]) / "Show" / "poster.jpg"
+    Image.new("RGB", (60, 90), "blue").save(show_source)
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    folder = Path(task["target"]) / "Show"
+    before = {p: p.read_bytes() for p in folder.rglob("*.jpg")}
+    assert len(before) == 4
+    if source_removed:
+        show_source.unlink()
+    monkeypatch.setattr(runtime.art, "local_image", lambda task, row, source, media, kind: Image.new("RGB", runtime.art.SIZES[kind], "red"))
+    job = finish(engine, "artwork", show="Show", refresh=True, covers_only=True)
+    assert job["status"] == "done" and job["result"]["written"] == 1, job
+    for path, contents in before.items():
+        assert (path.read_bytes() != contents) == (path.name == "season01-poster.jpg")
+    assert finish(engine, "rollback", run_id=job["id"])["status"] == "done"
+    assert all(path.read_bytes() == contents for path, contents in before.items())
 
 
 def test_publish_repeat_replace_and_rollback(tmp_path, monkeypatch):
@@ -201,3 +958,265 @@ def test_nas_inherited_file_mode_is_restricted_before_storing_a_key(
     settings.chmod(0o755)
     runtime.Engine(tmp_path)
     assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+
+
+def test_unresolved_publish_recovery_is_an_error_with_committed_counts(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    preview = finish(engine, "preview")
+    assert preview["status"] == "done"
+    monkeypatch.setattr(runtime.writer, "publish", lambda *args, **kwargs: dict(
+        written=12, existing=0, skipped=1, failed=0, recovery_failed=True, errors=["恢复未完成"]))
+    result = finish(engine, "execute", token=engine.preview["token"])
+    assert result["status"] == "error"
+    assert result["result"]["written"] == 12 and result["result"]["failed"] == 0
+
+
+def test_exact_copy_is_recorded_without_extra_media_and_not_retried(tmp_path, monkeypatch):
+    """端到端覆盖重复身份、真实目标、增量重试和批次撤销。"""
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0]["art_locked"] = True
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    src = Path(task["source"]) / "Show"
+    original = src / "EP03 Video.mp4"
+    duplicate = src / "EP03 Video(1).mp4"
+    duplicate.write_bytes(original.read_bytes())
+    done = finish(engine, "preview")
+    assert done["status"] == "done", done
+    rows = engine.preview["rows"]
+    distinct, = [row for row in rows if row["status"] == "ready"]
+    ignored, = [row for row in rows if row["status"] == "duplicate"]
+    assert distinct["rel"] == str(original.relative_to(Path(task["source"])))
+    assert ignored["duplicate_of"] == distinct["rel"] and ignored["episode"] == distinct["episode"]
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "done", run
+    assert run["result"]["written"] == 1 and run["result"]["duplicates_recorded"] == 1
+    mapped = engine.mappings({"task_id": "one", "kind": "duplicate"})
+    row, = mapped["rows"]
+    assert row["duplicate_valid"] and row["dest"] == distinct["dest"]
+    assert row["owner_rel"] == distinct["rel"] and row["source_rel"] == ignored["rel"]
+    assert (Path(task["target"]) / row["dest"]).samefile(original)
+    assert duplicate.exists() and len(list(Path(task["target"]).rglob("*.mp4"))) == 1
+    assert finish(engine, "retry_preview")["status"] == "done"
+    assert not engine.preview["rows"]
+    assert finish(engine, "rollback", run_id=run["id"])["status"] == "done"
+    assert engine.mappings({"task_id": "one", "kind": "duplicate"})["total"] == 0
+    assert original.exists() and duplicate.exists()
+
+
+def test_ai_global_review_blocks_unresolved_scope_before_publication(tmp_path, monkeypatch):
+    """AI 无法核实的分集阻断范围执行；不影响用户明确选择的其他健康剧。"""
+    engine, task = ai_ordering_engine(tmp_path)
+    folder = Path(task["source"]) / "Blocked" / "S01"
+    folder.mkdir(parents=True)
+    (folder / "EP01 Part 1.mp4").write_bytes(b"first")
+    (folder / "EP01 Part 2.mp4").write_bytes(b"second")
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda url, model, key, kind, context, items, cancelled=None:
+                        [item["id"] for item in items])
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    assert finish(engine, "preview")["status"] == "done"
+    preview = engine.preview
+    assert preview["ai_review_required"] is True
+    assert preview["ai_review_summary"]["unresolved"] == 2
+    assert all(r["ai_unresolved"] for r in preview["rows"] if r["show"] == "Blocked")
+    rejected = engine.start("execute", {"task_id": "one", "token": preview["token"]})
+    assert not rejected["ok"] and "核对" in rejected["error"]
+    assert engine.preview["token"] == preview["token"] and not Path(task["target"]).exists()
+    result = finish(engine, "execute", token=preview["token"], show="Show")
+    assert result["status"] == "done" and result["result"]["written"] == 2
+    assert not (Path(task["target"]) / "Blocked").exists()
+
+
+def test_ai_preview_resolves_soft_ambiguities_and_replays_without_remote_call(tmp_path, monkeypatch):
+    """AI 复核只能在预览时调用，确认后的实际发布只使用冻结结果。"""
+    engine, task = ai_ordering_engine(tmp_path)
+    folder = Path(task["source"]) / "Lesson" / "S01" / "主题课"
+    folder.mkdir(parents=True)
+    names = ["第2课 认识猫.mp4", "第2课 认识狗.mp4"]
+    for name in names:
+        (folder / name).write_bytes(name.encode())
+    calls = []
+
+    def request(url, model, key, kind, context, items, cancelled=None):
+        calls.append(kind)
+        return [item["id"] for item in items]
+
+    monkeypatch.setattr(runtime.ordering, "request_order", request)
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    assert finish(engine, "preview")["status"] == "done"
+    p = engine.preview
+    assert "review" in calls and p["ai_review_summary"]["resolved"] == 2
+    assert p["ai_review_summary"]["unresolved"] == 0
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("执行阶段不得重新调用 AI 模型")
+
+    monkeypatch.setattr(runtime.ordering, "request_order", unexpected)
+    result = finish(engine, "execute", token=p["token"])
+    assert result["status"] == "done" and result["result"]["written"] == 4
+
+
+def test_ai_scheduled_task_refuses_real_conflicts_without_writing(tmp_path, monkeypatch):
+    """定时任务也必须先完成全局复核，真实冲突时不启动实际发布。"""
+    engine, task = ai_ordering_engine(tmp_path)
+    engine.config["tasks"][0]["interval"] = 1
+    folder = Path(task["source"]) / "Blocked" / "S01"
+    folder.mkdir(parents=True)
+    (folder / "EP01 Part 1.mp4").write_bytes(b"first")
+    (folder / "EP01 Part 2.mp4").write_bytes(b"second")
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda url, model, key, kind, context, items, cancelled=None:
+                        [item["id"] for item in items])
+    job = finish(engine, "scheduled")
+    assert job["status"] == "error" and "核对" in job["message"]
+    assert not Path(task["target"]).exists()
+
+
+def test_ai_excluded_files_block_their_season_until_explicitly_acknowledged(tmp_path, monkeypatch):
+    """不能探测的源及光盘仍不可发布；明确人工跳过可解除门禁，保留原原因。"""
+    engine, task = ai_ordering_engine(tmp_path)
+    folder = Path(task["source"]) / "DiscShow" / "S01"
+    folder.mkdir(parents=True)
+    (folder / "EP01.mp4").write_bytes(b"video")
+    disc = "DiscShow/S01/disc.iso"
+    (Path(task["source"]) / disc).write_bytes(b"disc")
+    monkeypatch.setattr(runtime.ordering, "request_order", lambda url, model, key, kind, context, items, cancelled=None:
+                        [item["id"] for item in items])
+    monkeypatch.setattr(runtime.art, "local_art", lambda *args: {})
+    assert finish(engine, "preview")["status"] == "done"
+    p = engine.preview
+    row = next(r for r in p["rows"] if r["rel"] == disc)
+    assert row["season"] == 1 and row["ai_unresolved"]
+    assert not engine.start("execute", {"task_id": "one", "token": p["token"], "show": "DiscShow", "season": 1})["ok"]
+    assert finish(engine, "preview", overrides={disc: {"skip": True}})["status"] == "done"
+    p = engine.preview
+    row = next(r for r in p["rows"] if r["rel"] == disc)
+    assert row["ai_acknowledged"] and not row["ai_unresolved"] and row["status"] == "skipped"
+    assert "光盘" in row["reason"]
+    result = finish(engine, "execute", token=p["token"], show="DiscShow", season=1)
+    assert result["status"] == "done" and result["result"]["written"] == 1
+    assert (Path(task["source"]) / disc).exists() and not list(Path(task["target"]).rglob("*.iso"))
+
+
+def test_ai_unknown_season_cannot_bypass_scope_gate():
+    """未知归属的阻断项对所属剧的任何季适用。"""
+    row = dict(rel="Show/未知/disc.iso", show="Show", season=0, episode=0, reason="光盘",
+               ai_scope_unknown=True, ai_unresolved=True)
+    assert runtime.ai_unresolved_rows([row], {"show": "Show", "season": 5})
+    assert not runtime.ai_unresolved_rows([row], {"show": "Other", "season": 5})
+
+
+def test_forget_deleted_show_is_scoped_and_rechecks_target(tmp_path):
+    engine, task = setup_job(tmp_path)
+    source = Path(task["source"])
+    (source / "Show 2").mkdir()
+    (source / "Show 2/01.mp4").write_bytes(b"other video")
+    finish(engine, "preview")
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "done", run
+    args = {"task_id": "one", "show": "Show"}
+    media = engine.mappings(dict(args, kind="media"))["rows"][0]
+    video = Path(task["target"]) / media["dest"]
+    assert not engine.forget_show(args)["ok"]
+    renamed = video.rename(video.with_name("重新命名.mp4"))
+    assert not engine.forget_show(args)["ok"]
+    renamed.unlink()
+    check = engine.forget_show(args)
+    assert check["ok"] and check["files"] >= 2
+    assert engine.mappings(args)["total"] == check["files"]
+    video.write_bytes(b"restored")
+    assert not engine.forget_show(dict(args, token=check["token"]))["ok"]
+    video.unlink()
+    finish(engine, "preview")
+    before = engine.mappings(dict(args, show="Show 2"))["total"]
+    files = {p: p.read_bytes() for p in Path(task["target"]).rglob("*") if p.is_file()}
+    assert engine.forget_show(dict(args, token=check["token"]))["ok"]
+    assert engine.mappings(args)["total"] == 0
+    assert engine.mappings(dict(args, show="Show 2"))["total"] == before
+    assert all(p.read_bytes() == content for p, content in files.items())
+    assert (source / media["source_rel"]).is_file() and engine.preview is None
+    dirs = {x["name"]: x["summary"] for x in engine.source_directories(args)["directories"]}
+    assert dirs["Show"] is None and dirs["Show 2"]
+    assert not engine.forget_show(dict(args, token=check["token"]))["ok"]
+    assert finish(engine, "preview", source_dir="Show")["status"] == "done"
+    assert "NFO" in engine.preview["rows"][0]["reason"]  # 用户保留的同名文件仍受覆盖保护。
+    import shutil
+    shutil.rmtree(Path(task["target"]) / "Show")
+    finish(engine, "preview", source_dir="Show")
+    assert engine.preview["rows"][0]["status"] == "ready"
+
+
+def test_expire_only_owned_undo_backups_and_disable_old_undo(tmp_path):
+    import os
+    import time
+    engine, task = setup_job(tmp_path)
+    finish(engine, "preview")
+    finish(engine, "execute", token=engine.preview["token"])
+    (Path(task["source"]) / "Show/EP04 Next.mp4").write_bytes(b"more video")
+    finish(engine, "preview")
+    updated = finish(engine, "execute", token=engine.preview["token"])
+    assert updated["status"] == "done"
+    target = Path(task["target"])
+    assert not list(target.glob(".localseries-*"))
+    backups = list((target / ".localseries").iterdir())
+    assert backups
+    unknown = target / (".localseries-" + "f" * 32)
+    unknown.mkdir()
+    (unknown / "user.txt").write_text("preserve")
+    assert engine.cleanup_backups("one")["removed"] == 0
+    for d in backups:
+        eight_days_ago = time.time() - 8 * 86400
+        os.utime(d, (eight_days_ago, eight_days_ago))
+    assert engine.cleanup_backups("one")["removed"] == 0
+    for d in backups + [unknown]:
+        stamp = time.time() - 31 * 86400
+        os.utime(d, (stamp, stamp))
+    with engine.lease():
+        assert engine.cleanup_backups("one")["removed"] == 0
+    engine.config["tasks"][0]["backup_days"] = 0
+    assert engine.cleanup_backups("one")["removed"] == 0
+    engine.config["tasks"][0]["backup_days"] = 30
+    unexpected = backups[0] / "私人笔记"
+    unexpected.touch()
+    assert engine.cleanup_backups("one")["removed"] == len(backups) - 1
+    assert unexpected.is_file()
+    unexpected.unlink()
+    os.utime(backups[0], (stamp, stamp))
+    assert engine.cleanup_backups("one")["removed"] == 1
+    assert (unknown / "user.txt").is_file()
+    assert all(not d.exists() for d in backups)
+    history = next(j for j in engine.history() if j["id"] == updated["id"])
+    assert history["result"]["rollback_available"] is False
+    assert not engine.start("rollback", dict(task_id="one", run_id=updated["id"]))["ok"]
+    assert engine.mappings(dict(task_id="one", kind="media"))["total"] == 2
+    assert engine.cleanup_backups("one")["removed"] == 0
+
+
+def test_migrate_legacy_backup_without_losing_undo(tmp_path):
+    engine, task = setup_job(tmp_path)
+    finish(engine, "preview")
+    finish(engine, "execute", token=engine.preview["token"])
+    (Path(task["source"]) / "Show/EP04 Next.mp4").write_bytes(b"another episode")
+    finish(engine, "preview")
+    run = finish(engine, "execute", token=engine.preview["token"])
+    target = Path(task["target"])
+    with closing(sqlite3.connect(engine.db)) as con:
+        names = [n for n, in con.execute("SELECT name FROM series_work WHERE transient=0")]
+    assert names and engine.form()["tasks"][0]["backup_days"] == 30
+    home = target / ".localseries"
+    # 模拟从旧版本升级，撤销台账仍持有原标识。
+    placed = {}
+    for key in names:
+        path = home / key.removeprefix(".localseries-")
+        placed[key] = path.stat().st_ino
+        path.rename(target / key)
+    unknown = target / (".localseries-" + "0" * 32)
+    unknown.mkdir()
+    engine.config["tasks"][0]["backup_days"] = 0
+    engine.cleanup_backups("one")
+    for key in names:
+        assert not (target / key).exists()
+        assert (home / key.removeprefix(".localseries-")).stat().st_ino == placed[key]
+    assert unknown.is_dir()
+    engine.cleanup_backups("one")
+    undone = finish(engine, "rollback", run_id=run["id"])
+    assert undone["status"] == "done" and undone["result"]["restored"] >= 1
+    assert engine.mappings({"task_id": "one", "kind": "media"})["total"] == 1
