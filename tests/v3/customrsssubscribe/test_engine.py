@@ -40,6 +40,68 @@ class EngineTests(unittest.TestCase):
         self.now = self.clock.start()
         self.addCleanup(self.clock.stop)
 
+    def test_limit_counts_filtered_distinct_candidates_and_releases_retries(self):
+        config = feed(max_new_per_refresh=2, blacklist=['ignore'])
+        old = {'title': 'Known', 'link': 'https://rss.invalid/details.php?id=4',
+               'enclosure': 'https://rss.invalid/file?signature=first'}
+        record = self.store.prepare(config, old, old['enclosure'])
+        self.store.finish(record, 'qB', 'ab' * 20)
+        new = [{'title': f'New {n}', 'link': f'https://rss.invalid/t/{n}'} for n in range(3)]
+        entries = [dict(old, enclosure=old['enclosure'] + '-renewed'), new[0], *new,
+                   dict(title='ignore', link='https://rss.invalid/ignored')]
+        calls = []
+        def submit(feed, item, url):
+            calls.append(url)
+            return 'qB', hashlib.sha256(url.encode()).hexdigest()
+        runner = self.engine.RssEngine(self.store, lambda _: entries, submit)
+        self.assertEqual(runner.refresh(config).get('held'), 3)
+        self.assertEqual((calls, self.store.query()['total']), ([], 1))
+        entries.remove(new[2])
+        result = runner.refresh(config)
+        self.assertEqual((result['downloaded'], result['filtered'], result['duplicate']), (2, 1, 2))
+        self.assertEqual(calls, [item['link'] for item in new[:2]])
+
+    def test_limit_recognizes_existing_magnets_and_alternate_trackers_in_one_read(self):
+        config = feed(max_new_per_refresh=1)
+        existing, new = 'a' * 40, 'b' * 40
+        record = self.store.prepare(config, {'title': 'Known'}, 'https://rss.invalid/original')
+        self.store.finish(record, 'qB', existing)
+        def magnet(digest, suffix):
+            return {'title': 'Item', 'link': f'magnet:?xt=urn:btih:{digest}&dn={suffix}'}
+        entries = [magnet(existing, 'a'), magnet(new, 'b'), magnet(new, 'c')]
+        calls = []
+        def submit(feed, item, url):
+            calls.append(url)
+            return 'qB', new
+        result = self.engine.RssEngine(self.store, lambda _: entries, submit).refresh(config)
+        self.assertEqual((result['downloaded'], calls), (1, [entries[1]['link']]))
+
+    def test_blocked_feed_does_not_submit_due_download_retries(self):
+        config = feed(max_new_per_refresh=1)
+        original = {'title': 'Earlier', 'link': 'https://rss.invalid/earlier'}
+        identifier = self.store.prepare(config, original, original['link'])
+        self.store.fail(identifier, 'test failure')
+        self.now.return_value = '2026-01-02T00:00:00+00:00'
+        entries = [original, {'title': 'Another', 'link': 'https://rss.invalid/another'}]
+        calls = []
+        def submit(feed, item, url):
+            calls.append(url)
+            return 'qB', 'c' * 40
+        runner = self.engine.RssEngine(self.store, lambda _: entries, submit)
+        self.assertEqual(runner.refresh(config)['held'], 2)
+        runner.retry_due(config)
+        self.assertEqual(calls, [])
+        entries.clear()
+        runner.refresh(config)
+        runner.retry_due(config)
+        self.assertEqual(calls, [original['link']])
+
+    def test_batch_limit_config_bounds_and_legacy_default(self):
+        self.assertEqual(self.engine.parse_feeds([feed()])[0]['max_new_per_refresh'], 0)
+        for bad in (True, '10', -1, 0.5):
+            with self.assertRaises(ValueError):
+                self.engine.parse_feeds([feed(max_new_per_refresh=bad)])
+
     def test_json_feeds_have_independent_rules_and_stable_ids(self):
         first = feed()
         first.pop('id')

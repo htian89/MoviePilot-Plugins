@@ -6,6 +6,7 @@ kept and skipped, since retrying an unknown result could start a second task.
 """
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
 import html
 import json
@@ -15,9 +16,10 @@ import re
 import sqlite3
 import time
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
+SKIPPED_READ = object()
 DEFAULT_RETRY_COUNT = 1
 
 
@@ -117,6 +119,9 @@ def parse_feeds(value):
             raise ValueError('RSS ID 不能重复')
         identifiers.add(identifier)
         interval = _refresh_period(raw.get('interval_minutes', 5))
+        batch_limit = raw.get('max_new_per_refresh', 0)
+        if type(batch_limit) is not int or not 0 <= batch_limit <= 10000:
+            raise ValueError('单次新增上限必须为 0 至 10000 的整数')
         retry_count = raw.get('retry_count', DEFAULT_RETRY_COUNT)
         if type(retry_count) is not int or not 0 <= retry_count <= 100:
             raise ValueError('重试次数必须为 0 至 100 的整数')
@@ -140,6 +145,7 @@ def parse_feeds(value):
             'notify': notify,
             'interval_minutes': interval,
             'retry_count': retry_count,
+            'max_new_per_refresh': batch_limit,
             'retry_interval_minutes': retry_interval,
             'whitelist': _words(raw.get('whitelist', []), '白名单'),
             'blacklist': _words(raw.get('blacklist', []), '黑名单'),
@@ -158,6 +164,21 @@ def _now():
 
 def _digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _magnet_hash(url):
+    if not url.lower().startswith('magnet:'):
+        return None
+    v2_hash = None
+    for identity in parse_qs(urlsplit(url).query).get('xt', []):
+        value = identity.lower()
+        if re.fullmatch(r'urn:btih:[0-9a-f]{40}', value):
+            return value[9:]
+        if re.fullmatch(r'urn:btih:[a-z2-7]{32}', value):
+            return base64.b32decode(value[9:].upper()).hex()
+        if re.fullmatch(r'urn:btmh:1220[0-9a-f]{64}', value):
+            v2_hash = value[13:]
+    return v2_hash
 
 
 def _detail_key(feed_url, item, enclosure):
@@ -181,6 +202,8 @@ def _detail_key(feed_url, item, enclosure):
 def _policy_key(feed):
     values = [feed.get('url'), feed.get('enabled', True), feed.get('whitelist', []),
               feed.get('blacklist', []), feed.get('retry_count', DEFAULT_RETRY_COUNT), feed.get('retry_interval_minutes', 10)]
+    if feed.get('max_new_per_refresh'):
+        values.append(feed['max_new_per_refresh'])
     return _digest(json.dumps(values, ensure_ascii=False))
 
 
@@ -291,6 +314,9 @@ class HistoryStore:
             )""")
             if 'failure_streak' not in {row['name'] for row in connection.execute('PRAGMA table_info(rss_reads)')}:
                 connection.execute('ALTER TABLE rss_reads ADD COLUMN failure_streak INTEGER NOT NULL DEFAULT 0')
+            connection.execute('''CREATE TABLE IF NOT EXISTS rss_batch_holds (
+                feed_id TEXT PRIMARY KEY, source TEXT NOT NULL, batch_limit INTEGER NOT NULL
+            )''')
             connection.execute('CREATE TABLE IF NOT EXISTS completed_transfers (download_id INTEGER PRIMARY KEY)')
 
     @contextmanager
@@ -330,6 +356,8 @@ class HistoryStore:
                 if managed:
                     return managed['policy'] == policy
             else:
+                if not feed.get('max_new_per_refresh'):
+                    connection.execute('DELETE FROM rss_batch_holds WHERE feed_id=?', (feed['id'],))
                 connection.execute('INSERT OR REPLACE INTO download_policies VALUES(?,?)', (feed['id'], policy))
             rows = connection.execute("""SELECT * FROM downloads WHERE feed_id=? AND kind='download'
                 AND status IN ('failed','submitting') AND retry_interval_minutes IS NOT NULL
@@ -390,8 +418,43 @@ class HistoryStore:
                 return success
         return prior
 
-    def prepare(self, feed, item, url, *, rediscovered=True):
+    def batch_plan(self, feed, batch):
+        """Test reservations on a single snapshot, rolling back every speculative write."""
+        limit = feed['max_new_per_refresh']
+        key = (feed['id'], _digest(feed['url']), limit)
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            managed = db.execute('SELECT policy FROM download_policies WHERE feed_id=?', (key[0],)).fetchone()
+            if managed and managed['policy'] != _policy_key(feed):
+                return set(), 0, False
+            permitted = None
+            if len(batch) > limit:
+                db.execute('SAVEPOINT batch_check')
+                permitted = set()
+                for idx, (item, url) in enumerate(batch):
+                    if self._reserve(db, feed, item, url, rediscovered=True, may_submit=True) is not None:
+                        permitted.add(idx)
+                db.execute('ROLLBACK TO batch_check')
+                db.execute('RELEASE batch_check')
+                if len(permitted) > limit:
+                    changed = db.execute("""INSERT INTO rss_batch_holds(feed_id,source,batch_limit) VALUES(?,?,?)
+                        ON CONFLICT(feed_id) DO UPDATE SET source=excluded.source,batch_limit=excluded.batch_limit
+                        WHERE source!=excluded.source OR batch_limit!=excluded.batch_limit""", key).rowcount
+                    return permitted, len(permitted), bool(changed)
+            db.execute('DELETE FROM rss_batch_holds WHERE feed_id=?', (key[0],))
+            return permitted, 0, False
+
+    def prepare(self, feed, item, url, *, rediscovered=True, may_submit=True):
         """Claim a new or due URL atomically before contacting the downloader."""
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if feed.get('max_new_per_refresh') and db.execute(
+                    'SELECT 1 FROM rss_batch_holds WHERE feed_id=? AND source=?',
+                    (feed['id'], _digest(feed['url']))).fetchone():
+                return None
+            return self._reserve(db, feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
+
+    def _reserve(self, connection, feed, item, url, *, rediscovered, may_submit):
         url = url.strip()
         key = _digest(url)
         detail_key = _detail_key(feed['url'], item, url) if rediscovered else None
@@ -402,74 +465,77 @@ class HistoryStore:
                   str(feed.get('category') or ''))
         stats = tuple(_rss_number(item.get(key), minimum=1 if key == 'size' else 0)
                       for key in ('size', 'seeders', 'leechers'))
-        with self._connection() as connection, connection:
-            connection.execute('BEGIN IMMEDIATE')
-            now = _now()
-            managed = connection.execute('SELECT policy FROM download_policies WHERE feed_id=?',
-                                         (feed['id'],)).fetchone()
-            if managed and managed['policy'] != policy:
-                return None
-            row = connection.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
-            if not rediscovered and (not row or row['id'] != item.get('history_id')):
-                return None
-            alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
-                                       (key,)).fetchone()
-            owner = self._hash_owner(connection, alias['torrent_hash']) if alias else None
-            if detail_key:
-                known = owner or row
-                detail_owner = self._detail_owner(connection, detail_key, known)
-                if detail_owner and (not known or detail_owner['id'] != known['id']):
-                    if detail_owner['status'] != 'failed' or detail_owner['feed_id'] != feed['id']:
-                        return None
-                    if not known:
-                        self._replace_url(connection, detail_owner, key, url)
-                        row = detail_owner
-            if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
-                return None
-            if alias:
-                if owner:
-                    if (row or alias['retired'] or owner['status'] != 'failed' or owner['feed_id'] != feed['id']
-                            or not rediscovered):
-                        if row and row['next_retry_at'] is not None:
-                            connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
-                        return None
-                    self._replace_url(connection, owner, key, url)
-                    row = owner
-                connection.execute('DELETE FROM duplicate_urls WHERE url_hash=?', (key,))
-            if row:
-                if not rediscovered and (row['feed_url_hash'] != source or row['retry_policy'] != policy):
+        now = _now()
+        managed = connection.execute('SELECT policy FROM download_policies WHERE feed_id=?',
+                                     (feed['id'],)).fetchone()
+        if managed and managed['policy'] != policy:
+            return None
+        row = connection.execute('SELECT * FROM downloads WHERE url_hash=?', (key,)).fetchone()
+        if not rediscovered and (not row or row['id'] != item.get('history_id')):
+            return None
+        magnet_hash = _magnet_hash(url)
+        if not row and magnet_hash and self._hash_owner(connection, magnet_hash):
+            connection.execute('INSERT OR IGNORE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
+                               (key, magnet_hash))
+        alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
+                                   (key,)).fetchone()
+        owner = self._hash_owner(connection, alias['torrent_hash']) if alias else None
+        if detail_key:
+            known = owner or row
+            detail_owner = self._detail_owner(connection, detail_key, known)
+            if detail_owner and (not known or detail_owner['id'] != known['id']):
+                if detail_owner['status'] != 'failed' or detail_owner['feed_id'] != feed['id']:
                     return None
-                due = row['next_retry_at']
-                # A legacy failure (or an item from an edited source) can
-                # join the queue only after it appears again in a matching feed.
-                if rediscovered and (row['retry_policy'] != policy or row['feed_url_hash'] != source
-                                     or row['title'] != values[1] or row['description'] != values[2] or alias):
-                    due = self._configure_row(connection, row, feed, item, source, policy)
-                if due is None or due > now:
-                    return None
-                if row['torrent_hash']:
-                    # Old versions sometimes recorded several failed owners for
-                    # one hash. Keep the earliest one's retry budget authoritative.
-                    owner = self._hash_owner(connection, row['torrent_hash'].strip().lower())
-                    if owner['id'] != row['id']:
+                if not known:
+                    self._replace_url(connection, detail_owner, key, url)
+                    row = detail_owner
+        if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
+            return None
+        if alias:
+            if owner:
+                if (row or alias['retired'] or owner['status'] != 'failed' or owner['feed_id'] != feed['id']
+                        or not rediscovered):
+                    if row and row['next_retry_at'] is not None:
                         connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
-                        return None
-                connection.execute("""UPDATE downloads SET feed_name=?,title=?,description=?,downloader=?,
-                    save_path=?,tags=?,category=?,size=coalesce(?,size),seeders=coalesce(?,seeders),
-                    leechers=coalesce(?,leechers),status='submitting',hash_claimed=0,updated_at=?,
-                    message='',attempts=attempts+1,next_retry_at=NULL WHERE id=?""", values + stats + (now, row['id']))
-                return row['id']
-            if not rediscovered or not feed.get('enabled', True):
+                    return None
+                self._replace_url(connection, owner, key, url)
+                row = owner
+            connection.execute('DELETE FROM duplicate_urls WHERE url_hash=?', (key,))
+        if row:
+            if not rediscovered and (row['feed_url_hash'] != source or row['retry_policy'] != policy):
                 return None
-            cursor = connection.execute("""INSERT INTO downloads
-                (feed_name,title,description,downloader,save_path,tags,category,size,seeders,leechers,status,
-                 url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy)
-                VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?)""",
-                values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
-                          feed.get('retry_interval_minutes', 10), source, policy))
-            if detail_key:
-                connection.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, cursor.lastrowid))
-            return cursor.lastrowid
+            due = row['next_retry_at']
+            # A legacy failure (or an item from an edited source) can
+            # join the queue only after it appears again in a matching feed.
+            if rediscovered and (row['retry_policy'] != policy or row['feed_url_hash'] != source
+                                 or row['title'] != values[1] or row['description'] != values[2] or alias):
+                due = self._configure_row(connection, row, feed, item, source, policy)
+            if not may_submit or due is None or due > now:
+                return None
+            if row['torrent_hash']:
+                # Old versions sometimes recorded several failed owners for
+                # one hash. Keep the earliest one's retry budget authoritative.
+                owner = self._hash_owner(connection, row['torrent_hash'].strip().lower())
+                if owner['id'] != row['id']:
+                    connection.execute('UPDATE downloads SET next_retry_at=NULL WHERE id=?', (row['id'],))
+                    return None
+            connection.execute("""UPDATE downloads SET feed_name=?,title=?,description=?,downloader=?,
+                save_path=?,tags=?,category=?,size=coalesce(?,size),seeders=coalesce(?,seeders),
+                leechers=coalesce(?,leechers),status='submitting',hash_claimed=0,updated_at=?,
+                message='',attempts=attempts+1,next_retry_at=NULL WHERE id=?""", values + stats + (now, row['id']))
+            return row['id']
+        if not may_submit or not rediscovered or not feed.get('enabled', True):
+            return None
+        cursor = connection.execute("""INSERT INTO downloads
+            (feed_name,title,description,downloader,save_path,tags,category,size,seeders,leechers,status,
+             url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy,torrent_hash)
+            VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?,?)""",
+            values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
+                      feed.get('retry_interval_minutes', 10), source, policy, magnet_hash or ''))
+        if detail_key:
+            connection.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, cursor.lastrowid))
+        return cursor.lastrowid
+
 
     @staticmethod
     def _hash_owner(connection, torrent_hash, exclude_id=0):
@@ -756,12 +822,15 @@ class RssEngine:
         except Exception:
             counters['fetch_failed'] = 1
             return counters
+        if items is SKIPPED_READ:
+            return counters
         if not isinstance(items, (list, tuple)):
             counters['fetch_failed'] = 1
             return counters
+        batch = []
         for item in items:
             if not self.current():
-                break
+                return counters
             counters['seen'] += 1
             url = _download_url(item) if isinstance(item, dict) else None
             if not url or not isinstance(item.get('title'), str) or not item['title'].strip():
@@ -770,12 +839,27 @@ class RssEngine:
             if not _matches(feed, item):
                 counters['filtered'] += 1
                 continue
-            self._process(feed, item, url, counters, rediscovered=True)
+            batch.append((item, url))
+
+        permitted = None
+        limit = feed.get('max_new_per_refresh', 0)
+        if limit and self.current():
+            permitted, held, first_notice = self.store.batch_plan(feed, batch)
+            if held:
+                counters['held'] = held
+                if first_notice and self.on_event and self.current():
+                    self.on_event(feed, '整批暂缓', '',
+                                  f'本次有 {held} 条待提交，超过单次上限 {limit} 条。下次读取时重新判断。', '')
+                return counters
+        for idx, (item, url) in enumerate(batch):
+            if not self.current():
+                break
+            self._process(feed, item, url, counters, rediscovered=True, may_submit=permitted is None or idx in permitted)
         return counters
 
-    def _process(self, feed, item, url, counters, *, rediscovered):
+    def _process(self, feed, item, url, counters, *, rediscovered, may_submit=True):
         try:
-            identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered)
+            identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
         except Exception:
             # Without a durable claim, never send a request to a downloader.
             counters['failed'] += 1

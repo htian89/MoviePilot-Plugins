@@ -20,7 +20,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, notify: false, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
       feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, interval_minutes: 5,
-        retry_count: 1, retry_interval_minutes: 10, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
+        retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
     assert.equal(saveConfig(draft).feeds[0].id, 'old-id')
@@ -183,5 +183,20 @@ test('explicit subscription tags, including blank, override downloader defaults 
     assert.equal(saved.feeds[0].tags, tags)
     assert.equal(feedTags(reopened, 'qbittorrent'), tags)
     assert.equal(feedTags(reopened, 'transmission'), tags)
+  }
+})
+
+test('new feed limit defaults to ten and legacy limits round-trip independently', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'old' }] })
+  assert.equal(draft.feeds[0].max_new_per_refresh, 0)
+  const added = Object.assign(createFeed('qB'), { name: 'New', url: 'https://rss.invalid/feed' })
+  draft.feeds.push(added)
+  assert.equal(added.max_new_per_refresh, 10)
+  added.max_new_per_refresh = '3'
+  assert.deepEqual(saveConfig(draft).feeds.map(f => f.max_new_per_refresh), [0, 3])
+  for (const bad of [-1, 2.5, '', true]) {
+    added.max_new_per_refresh = bad
+    assert.ok(feedErrors(added).max_new_per_refresh)
+    assert.throws(() => saveConfig(draft))
   }
 })

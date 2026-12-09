@@ -23,6 +23,7 @@ class FeedReadTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.store = engine.HistoryStore(Path(directory) / 'history.sqlite3')
         self.reads = reads.FeedReads(self.store)
+        self.skipped = engine.SKIPPED_READ
         self.config, = engine.parse_feeds([{
             'id': 'news', 'url': 'https://news.invalid/?key=my-private-key',
             'name': 'News', 'downloader': 'qB', 'retry_count': 1, 'retry_interval_minutes': 3}])
@@ -37,7 +38,7 @@ class FeedReadTests(unittest.TestCase):
 
         reads = type(self.reads)(self.store, on_event=on_event)
         self.assertIs(reads.read(self.config, lambda _: None), False)
-        self.assertEqual(reads.read(self.config, lambda _: self.fail('not due'), retry_only=True), [])
+        self.assertIs(reads.read(self.config, lambda _: self.fail('not due'), retry_only=True), self.skipped)
         self.clock.return_value = '2026-01-01T00:03:00+00:00'
         self.assertIs(reads.read(self.config, lambda _: False, retry_only=True), False)
         self.assertEqual(events, [])
@@ -80,10 +81,10 @@ class FeedReadTests(unittest.TestCase):
         self.assertNotIn('my-private-key', str(first))
         self.reads.configure([dict(self.config, retry_interval_minutes=2)])
         self.clock.return_value = '2026-01-01T00:07:03+00:00'
-        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('too early')), [])
+        self.assertIs(self.reads.read(self.config, lambda _: self.fail('too early')), self.skipped)
         self.clock.return_value = '2026-01-01T00:07:04+00:00'
         self.assertIs(self.reads.read(self.config, lambda _: False, retry_only=True), False)
-        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('spent'), retry_only=True), [])
+        self.assertIs(self.reads.read(self.config, lambda _: self.fail('spent'), retry_only=True), self.skipped)
         self.assertIs(self.reads.read(self.config, lambda _: False), False)
         latest, previous = self.store.query()['items']
         self.assertEqual([e['attempt'] for e in latest['attempt_log']], [1])
@@ -101,11 +102,11 @@ class FeedReadTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             worker = pool.submit(self.reads.read, self.config, fetch)
             self.assertTrue(started.wait(5))
-            self.assertEqual(self.reads.read(self.config, lambda _: self.fail('concurrent read')), [])
+            self.assertIs(self.reads.read(self.config, lambda _: self.fail('concurrent read')), self.skipped)
             changed = dict(self.config, url='https://other.invalid/rss')
             self.reads.configure([changed])
             release.set()
-            self.assertEqual(worker.result(5), [])
+            self.assertIs(worker.result(5), self.skipped)
         self.assertEqual(self.reads.read(changed, lambda _: []), [])
         self.assertEqual(self.store.query()['total'], 0)
 
@@ -118,8 +119,8 @@ class FeedReadTests(unittest.TestCase):
         def delete_during_retry(_):
             self.assertEqual(self.store.delete_history(history['id']), 1)
             return [{'title': 'Stale'}]
-        self.assertEqual(self.reads.read(self.config, delete_during_retry, retry_only=True), [])
-        self.assertEqual(self.reads.read(self.config, lambda _: self.fail('unexpected retry'), retry_only=True), [])
+        self.assertIs(self.reads.read(self.config, delete_during_retry, retry_only=True), self.skipped)
+        self.assertIs(self.reads.read(self.config, lambda _: self.fail('unexpected retry'), retry_only=True), self.skipped)
         self.assertEqual(self.reads.read(self.config, lambda _: ['new']), ['new'])
         remaining, = self.store.query()['items']
         self.assertEqual((remaining['id'], len(remaining['attempt_log'])), (seed, 1))
@@ -150,7 +151,7 @@ class FeedReadTests(unittest.TestCase):
             self.clock.return_value = '2026-01-02T00:00:00+00:00'
             self.assertIs(restarted.read(self.config, lambda _: False), False)
             release.set()
-            self.assertEqual(old.result(5), [])
+            self.assertIs(old.result(5), self.skipped)
         row, = self.store.query()['items']
         self.assertEqual((row['status'], row['attempts']), ('failed', 1))
 

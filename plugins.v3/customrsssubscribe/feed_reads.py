@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from .engine import _digest, _now, _retry_time
+from .engine import SKIPPED_READ, _digest, _now, _retry_time
 
 
 class FeedReads:
@@ -62,11 +62,11 @@ class FeedReads:
             return token, history_id
 
     def read(self, feed, fetch, *, retry_only=False):
-        """Return items, [] for skipped work, or False for a recorded read failure."""
+        """Return items, SKIPPED_READ for skipped work, or False for a recorded read failure."""
         key = (feed['id'], _digest(feed['url']))
         claim = self._claim(key, retry_only)
         if not claim:
-            return []
+            return SKIPPED_READ
         token, history_id = claim
         message = ''
         try:
@@ -86,7 +86,7 @@ class FeedReads:
             state = db.execute("""SELECT retry_count,interval_minutes,failure_streak FROM rss_reads
                 WHERE feed_id=? AND source=? AND token=?""", (*key, token)).fetchone()
             if not state:
-                return []
+                return SKIPPED_READ
             now = _now()
             streak = state['failure_streak'] + 1 if message else 0
             if message:

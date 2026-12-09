@@ -324,6 +324,9 @@ function backupOriginal() {
                 <span>{{ !options.length ? '暂无可用下载器，请在 MoviePilot 设置中启用 qBittorrent 或 Transmission 实例。' : '原下载器当前不可用。可保留原设置，或重新选择实例。' }}</span>
               </div>
               <div class="fields">
+                <VTextField v-model="feed.max_new_per_refresh" v-bind="field" label="单次新增上限" type="number" min="0" max="10000" step="1"
+                  suffix="条" hint="超过上限时整批暂缓，开启订阅通知可收到提醒。填 0 表示不限。" persistent-hint
+                  data-field="max_new_per_refresh" :error-messages="errors.get(feed.id)?.max_new_per_refresh" />
                 <VSelect v-model="feed.downloader" v-bind="field" :items="downloaderItems(feed)" label="下载器实例" no-data-text="暂无可用下载器" data-field="downloader" :error-messages="errors.get(feed.id)?.downloader" />
                 <VCombobox v-if="openQb" :model-value="feed.category" @update:model-value="feed.category = $event ?? ''"
                   v-bind="field" :items="categories" :loading="categoryStatus === 'loading'" :return-object="false" clearable

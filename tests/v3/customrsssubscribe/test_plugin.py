@@ -67,6 +67,30 @@ class PluginTests(unittest.TestCase):
             time.sleep(.005)
         self.assertEqual(self.plugin.post_message.call_count, count)
 
+    def test_refresh_limit_blocks_whole_batch_and_notifies_once_until_recovered(self):
+        config = {'enabled': True, 'notify': True, 'feeds': [dict(self.feeds[0], max_new_per_refresh=10)]}
+        entries = [{'title': f'Item {i}', 'link': f'https://example.test/torrent/{i}'} for i in range(20)]
+        self.plugin._fetch = lambda _: entries
+        self.plugin._submit = Mock(return_value=('qb', 'a' * 40))
+        self.plugin.post_message = Mock()
+        self.plugin.init_plugin(config)
+        self.assertEqual(self.plugin.refresh_feed('first').get('held'), 20)
+        self.plugin.retry_pending()  # An idle retry scan must not release the hold.
+        self.plugin.init_plugin(config)
+        self.assertEqual(self.plugin.run(feed_id='first')['results']['first'].get('held'), 20)
+        self.plugin._submit.assert_not_called()
+        self.assertEqual(self.plugin._store.query()['total'], 0)
+        self.plugin.post_message.assert_called_once()
+        notice = self.plugin.post_message.call_args.kwargs
+        self.assertIn('整批暂缓', notice['title'])
+        self.assertIn('20', notice['text'])
+        self.assertIn('10', notice['text'])
+        entries.clear()
+        self.plugin.refresh_feed('first')  # An actual successful empty read ends the episode.
+        entries.extend({'title': 'Next', 'link': f'https://example.test/new/{i}'} for i in range(11))
+        self.assertEqual(self.plugin.refresh_feed('first')['held'], 11)
+        self.assertEqual(self.plugin.post_message.call_count, 2)
+
     def test_install_defaults_cannot_start_downloads(self):
         self.plugin.init_plugin()
         self.assertFalse(self.plugin.get_state())

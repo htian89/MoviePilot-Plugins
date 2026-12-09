@@ -24,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.6.2'
+    plugin_version = '1.7.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -255,7 +255,8 @@ class CustomRssSubscribe(_PluginBase):
                 return {'skipped': True}
             logger.info(f"{self.plugin_name}：刷新完成，成功={result.get('downloaded', 0)}，"
                         f"重复={result.get('duplicate', 0)}，失败={result.get('failed', 0)}，"
-                        f"待确认={result.get('uncertain', 0)}，RSS读取失败={result.get('fetch_failed', 0)}")
+                        f"待确认={result.get('uncertain', 0)}，RSS读取失败={result.get('fetch_failed', 0)}，"
+                        f"超限暂缓={result.get('held', 0)}")
             return result
         except Exception:
             logger.error(f'{self.plugin_name}：刷新未完成，请检查历史数据库与下载器状态')

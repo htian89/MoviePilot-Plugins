@@ -5,23 +5,14 @@ from pathlib import Path
 import posixpath
 import re
 import time
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
-from .engine import ExistingTask, SubmissionRejected
+from .engine import ExistingTask, SubmissionRejected, _magnet_hash
 
 
 def _torrent_hash(content):
     if isinstance(content, str) and urlsplit(content).scheme.lower() == 'magnet':
-        v2_hash = None
-        for identity in parse_qs(urlsplit(content).query).get('xt', []):
-            value = identity.lower()
-            if re.fullmatch(r'urn:btih:[0-9a-f]{40}', value):
-                return value[9:]
-            if re.fullmatch(r'urn:btih:[a-z2-7]{32}', value):
-                return base64.b32decode(value[9:].upper()).hex()
-            if re.fullmatch(r'urn:btmh:1220[0-9a-f]{64}', value):
-                v2_hash = value[13:]
-        return v2_hash
+        return _magnet_hash(content)
 
     try:
         from app.domain.torrent import download_hashes
