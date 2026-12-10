@@ -92,6 +92,8 @@ def test_directory_status_survives_restart_and_updates_only_the_scanned_folder(t
     assert summaries(engine)["Docs"]["counts"] == {"done":2}
     finish(engine, "rollback", run_id=run_id)
     assert summaries(engine)["Docs"]["stale"]
+    cached = engine.directory_records(dict(task_id="one", source_dir="Docs"))
+    assert cached["stale"] and [r["state"] for r in cached["rows"]] == ["done", "done"]
     assert summaries(engine)["Show"] == initial["Show"]
     reopened = runtime.Engine(tmp_path / "private")
     monkeypatch.setattr(runtime.planner, "discover", lambda *a: pytest.fail("目录列表触发了扫描"))
@@ -1135,6 +1137,8 @@ def test_forget_deleted_show_is_scoped_and_rechecks_target(tmp_path):
     assert (source / media["source_rel"]).is_file() and engine.preview is None
     dirs = {x["name"]: x["summary"] for x in engine.source_directories(args)["directories"]}
     assert dirs["Show"] is None and dirs["Show 2"]
+    assert engine.directory_records(dict(args, source_dir="Show"))["rows"] == []
+    assert engine.directory_records(dict(args, source_dir="Show 2"))["total"] == 1
     assert not engine.forget_show(dict(args, token=check["token"]))["ok"]
     assert finish(engine, "preview", source_dir="Show")["status"] == "done"
     assert "NFO" in engine.preview["rows"][0]["reason"]  # 用户保留的同名文件仍受覆盖保护。
@@ -1220,3 +1224,71 @@ def test_migrate_legacy_backup_without_losing_undo(tmp_path):
     undone = finish(engine, "rollback", run_id=run["id"])
     assert undone["status"] == "done" and undone["result"]["restored"] >= 1
     assert engine.mappings({"task_id": "one", "kind": "media"})["total"] == 1
+
+
+def test_browse_saved_directory_rows_without_scanning_or_replacing_preview(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"])
+    other = root / "Show extra"
+    other.mkdir()
+    (other / "paper.pdf").touch()
+
+    def read(e, folder, page=1):
+        result = e.directory_records({"task_id": "one", "source_dir": folder, "page": page})
+        assert result["ok"], result
+        return result
+
+    assert read(engine, "Show")["rows"] == [] and engine.job is None
+    finish(engine, "preview", source_dir="Show")
+    finish(engine, "preview", source_dir="Show extra")
+    job, token = engine.job["id"], engine.preview["token"]
+    first = read(engine, "Show")
+    assert [(r["rel"], r["state"]) for r in first["rows"]] == [("Show/EP03 Video.mp4", "pending")]
+    assert "token" not in first and (job, token) == (engine.job["id"], engine.preview["token"])
+    assert read(engine, "Show extra")["rows"][0]["kind"] == "standalone"
+    finish(engine, "execute", token=token)
+    assert read(engine, "Show extra")["rows"][0]["state"] == "done"
+    root.rename(root.with_name("offline"))
+    reopened = runtime.Engine(tmp_path / "private")
+    monkeypatch.setattr(runtime.planner, "plan", lambda *_a, **_kw: pytest.fail("读取历史时扫描了源目录"))
+    assert read(reopened, "Show") == first and reopened.job is None
+    for name in ("", "../Show", "Show/EP03", "@eaDir"):
+        assert not reopened.directory_records({"task_id": "one", "source_dir": name})["ok"]
+
+
+def test_old_directory_records_from_committed_files_use_exact_source_folder(tmp_path):
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"])
+    for folder in ("Show extra", "50%_讲义"):
+        (root / folder).mkdir()
+        (root / folder / "paper.pdf").touch()
+    finish(engine, "preview")
+    token = engine.preview["token"]
+    assert finish(engine, "execute", token=token)["status"] == "done"
+    with sqlite3.connect(engine.control) as con:
+        con.execute("DELETE FROM directory_pages")
+    engine.state(task, "directory_status", {})  # 模拟升级前只保留文件映射的任务。
+    for folder in ("Show", "Show extra", "50%_讲义"):
+        result = engine.directory_records({"task_id": "one", "source_dir": folder})
+        assert result["ok"] and result["source"] == "ledger" and result["total"] == 1
+        assert result["rows"][0]["rel"].startswith(folder + "/")
+
+
+def test_directory_record_pagination_and_rescan_replaces_old_pages(tmp_path):
+    engine, task = setup_job(tmp_path)
+    docs = Path(task["source"]) / "Docs"
+    docs.mkdir()
+    for n in range(53):
+        (docs / f"{n:02}.pdf").touch()
+    args = dict(task_id="one", source_dir=docs.name)
+    finish(engine, "preview", source_dir=docs.name)
+    pages = [engine.directory_records(dict(args, page=i)) for i in (1, 2, 3)]
+    assert all(p["total"] == 53 and p["page_size"] == 50 for p in pages)
+    assert [len(p["rows"]) for p in pages] == [50, 3, 0]
+    assert len({r["rel"] for p in pages for r in p["rows"]}) == 53
+    for f in docs.glob("*.pdf"):
+        f.unlink()
+    finish(engine, "preview", source_dir=docs.name)
+    for page in (1, 2):
+        records = engine.directory_records(dict(args, page=page))
+        assert records["total"] == 0 and records["rows"] == [] and records["source"] == "snapshot"

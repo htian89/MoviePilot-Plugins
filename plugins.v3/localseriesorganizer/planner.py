@@ -401,10 +401,14 @@ def in_source_dir(rel, name):
     return name is None or rel.startswith(name + '/')
 
 
-def scan_directory(source, name):
+def validate_directory_name(name):
     if (not isinstance(name, str) or not name or name in ('.', '..') or '/' in name
             or '\x00' in name or source_directory_kind(name) != 'directory'):
         raise ValueError('请选择源目录下可扫描的一级子目录')
+
+
+def scan_directory(source, name):
+    validate_directory_name(name)
     child = source / name
     if child.is_symlink() or not child.is_dir():
         raise ValueError('子目录已不存在或是符号链接，请刷新目录列表')

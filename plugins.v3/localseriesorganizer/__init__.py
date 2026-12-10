@@ -17,7 +17,7 @@ class LocalSeriesOrganizer(_PluginBase):
         "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。"
     )
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.9.1"
+    plugin_version = "1.9.2"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "localseriesorganizer_"
@@ -84,6 +84,8 @@ class LocalSeriesOrganizer(_PluginBase):
             def endpoint(payload: dict, _user: Admin = None):
                 if kind == "source_directories":
                     return self.engine.source_directories(payload)
+                if kind == "directory_records":
+                    return self.engine.directory_records(payload)
                 if kind == "cancel":
                     return self.engine.cancel()
                 if kind == "forget_show":
@@ -108,6 +110,7 @@ class LocalSeriesOrganizer(_PluginBase):
         ]
         for kind, label in [
             ("source_directories", "列出源目录的一级子目录"),
+            ("directory_records", "读取一级目录的已存记录"),
             ("preview", "扫描预览"),
             ("retry_preview", "重试忽略与失败项预览"),
             ("execute", "执行整理"),

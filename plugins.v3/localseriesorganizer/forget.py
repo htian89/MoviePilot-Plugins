@@ -94,6 +94,8 @@ def _clear_state(con, scope, show, rels):
         state = json.loads(raw)
         if name == "directory_status":
             keys = {rel.split("/", 1)[0] for rel in rels if "/" in rel}
+            con.executemany("DELETE FROM control.directory_pages WHERE scope=? AND directory=?",
+                            ((scope, key) for key in keys))
         else:
             keys = rels
         if keys.intersection(state):

@@ -119,15 +119,16 @@ export function rowState(row) {
   return { label, category }
 }
 
-export function directorySummary(summary) {
-  if (!summary) return {label:'未扫描',detail:'',complete:false}
-  const labels = {done:'已整理',pending:'待整理',conflict:'冲突',review:'待核对',missing:'源文件缺失',
+export const directoryStateLabels = {done:'已整理',pending:'待整理',conflict:'冲突',review:'待核对',missing:'源文件缺失',
     skipped:'已跳过',error:'失败',duplicate_done:'重复已登记',duplicate_pending:'重复待登记',
     duplicate_review:'重复待核对',unassigned:'未归属附件'}
+
+export function directorySummary(summary) {
+  if (!summary) return {label:'未扫描',detail:'',complete:false}
   const entries = Object.entries(summary.counts).filter(([,count]) => count > 0)
   const complete = !summary.stale && entries.length > 0 && entries.every(([key]) => key === 'done' || key === 'duplicate_done')
   const label = summary.stale ? '待复查' : complete ? '全部已整理' : entries.length ? '' : '无可整理项目'
-  const detail = entries.map(([key,count]) => (labels[key] || key) + ' ' + count).join(' · ')
+  const detail = entries.map(([key,count]) => (directoryStateLabels[key] || key) + ' ' + count).join(' · ')
   return {label,detail,complete}
 }
 export const rowNeedsReview = row => rowState(row).category === 'review' || (row.status === 'duplicate' && row.duplicate_blocked === true)

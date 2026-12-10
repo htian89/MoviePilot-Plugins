@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { aiReviewBlockers, apiData, displayValue, previewRequest, resultSummary, runKinds, runStates } from './organizer.mjs'
 import PreviewList from './PreviewList.vue'
 import SourceDirectories from './SourceDirectories.vue'
+import DirectoryRecords from './DirectoryRecords.vue'
 import AttachmentList from './AttachmentList.vue'
 import PosterDialog from './PosterDialog.vue'
 import MappingList from './MappingList.vue'
@@ -35,7 +36,20 @@ const task = computed(() => tasks.value.find(t => t.id === selected.value))
 const job = computed(() => data.value?.job)
 const running = computed(() => ['running','queued'].includes(job.value?.status))
 const busy = computed(() => running.value || sending.value || Boolean(readError.value))
-const preview = computed(() => data.value?.preview?.task_id === selected.value ? data.value.preview : null)
+const livePreview = computed(() => data.value?.preview?.task_id === selected.value ? data.value.preview : null)
+const selectedDirectory = ref(undefined)
+const browsing = ref(false)
+const currentDirectory = computed(() => selectedDirectory.value === undefined ? livePreview.value?.source_dir : selectedDirectory.value)
+const matchingPreview = computed(() => livePreview.value && (livePreview.value.source_dir || null) === (currentDirectory.value || null))
+const preview = computed(() => !browsing.value && matchingPreview.value ? livePreview.value : null)
+function selectDirectory(name) {
+  selectedDirectory.value = name
+  browsing.value = true
+}
+watch([() => props.pluginId, selected, () => task.value?.source, () => task.value?.target], () => {
+  selectedDirectory.value = undefined
+  browsing.value = false
+})
 const history = computed(() => (data.value?.history || []).filter(r => r.task_id === selected.value))
 const historyPages = computed(() => Math.max(1,Math.ceil(history.value.length / historySize)))
 const historyRows = computed(() => history.value.slice((historyPage.value-1)*historySize,historyPage.value*historySize))
@@ -89,6 +103,7 @@ async function post(name, body) {
     if (id !== lifetime) return
     if (result?.ok !== true) throw Error('无法确认操作结果，请刷新状态。')
     notice.value = name === 'cancel' ? '已申请取消，正在等待当前操作结束。' : '已提交' + (runKinds[name] || '操作') + '。'
+    return true
   } catch (e) { if (id === lifetime) error.value = e?.message || '操作失败。' }
   finally {
     if (id === lifetime) {
@@ -97,11 +112,15 @@ async function post(name, body) {
     }
   }
 }
-function scan(options={}, retryOnly=false) {
+async function scan(options={}, retryOnly=false) {
   if (busy.value || !task.value) return
   tab.value = 'preview'
   const {route,payload} = previewRequest(task.value.id,options,retryOnly)
-  post(route,payload)
+  const directory = options.source_dir || null
+  selectedDirectory.value = directory
+  browsing.value = false
+  const ok = await post(route,payload)
+  if (!ok && directory && selectedDirectory.value === directory) browsing.value = true
 }
 function ask(name, body, title, text, button) {
   if (busy.value || !task.value) return
@@ -178,7 +197,7 @@ function openPoster(scope, contextReadOnly = false) {
           <div class="lso-section-title"><label class="lso-task-picker">整理任务<select v-model="selected"><option v-for="t in tasks" :key="t.id" :value="t.id">{{ t.name }}</option></select></label>
             <span class="lso-tag"><VIcon icon="mdi-clock-outline" size="14"/>{{ task.interval ? '每 ' + task.interval + ' 分钟' : '手动整理' }}</span></div>
           <dl class="lso-paths"><dt>源目录</dt><dd>{{ task.source }}</dd><dt>目标目录</dt><dd>{{ task.target }}</dd></dl>
-          <div class="lso-buttons"><button type="button" class="lso-btn" :disabled="busy" @click="scan({source_dir:preview?.source_dir},true)">{{preview?.source_dir ? '重试此目录的忽略与失败项' : '重试忽略与失败项'}}</button></div>
+          <div class="lso-buttons"><button type="button" class="lso-btn" :disabled="busy" @click="scan({source_dir:currentDirectory},true)">{{currentDirectory ? '重试此目录的忽略与失败项' : '重试忽略与失败项'}}</button></div>
         </section>
         <div v-if="running" class="lso-job" role="status"><div class="lso-section-title"><strong>{{runName(job)}}进行中 · {{taskName(job.task_id)}}</strong><button type="button" class="lso-btn" :disabled="sending" @click="post('cancel',{})">取消运行</button></div>
           <progress :value="job.total ? job.done : undefined" :max="job.total || 1"></progress><p>{{ job.message }} <span v-if="job.total">{{ job.done }} / {{ job.total }}</span></p></div>
@@ -191,8 +210,13 @@ function openPoster(scope, contextReadOnly = false) {
         <p v-if="error" class="lso-alert error" role="alert">{{error}}</p><p v-else-if="notice" class="lso-hint" role="status">{{notice}}</p>
         <nav class="lso-tabs" aria-label="任务视图"><button type="button" :aria-pressed="tab==='preview'" @click="tab='preview'">扫描预览</button><button type="button" :aria-pressed="tab==='mappings'" @click="tab='mappings'">文件映射</button><button type="button" :aria-pressed="tab==='history'" @click="tab='history'">运行记录 <span>{{history.length}}</span></button><button type="button" :aria-pressed="tab==='art'" @click="tab='art'">图片管理</button></nav>
         <div v-show="tab==='preview'">
-          <SourceDirectories :api="api" :plugin-id="pluginId" :task="task" :active="tab==='preview'" :busy="busy" :current="preview?.source_dir"
-            :last-update="history.find(r=>r.finished_at)?.id" @scan="scan($event)"/>
+          <SourceDirectories :api="api" :plugin-id="pluginId" :task="task" :active="tab==='preview'" :busy="busy" :current="currentDirectory"
+            :last-update="history.find(r=>r.finished_at)?.id" @select="selectDirectory" @scan="scan($event)"/>
+          <template v-if="browsing && currentDirectory && tab==='preview'">
+            <DirectoryRecords :key="JSON.stringify([pluginId,selected,task.source,task.target,currentDirectory])" :api="api" :plugin-id="pluginId"
+              :task-id="selected" :directory="currentDirectory" :last-update="history.find(r=>r.finished_at)?.id"/>
+            <button v-if="matchingPreview" type="button" class="lso-btn" @click="browsing=false">打开上次可执行预览</button>
+          </template>
           <p v-if="preview" class="lso-preview-scope">当前预览范围 · <strong>{{preview.source_dir || '整个源目录'}}</strong></p>
           <PreviewList v-if="preview" :key="selected" :preview="preview" :busy="busy" :ordering="task.ordering" @scan="scan($event,Boolean(preview.retry_only))" @execute="execute" @poster="openPoster"/>
         </div>

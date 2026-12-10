@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { apiData, directorySummary } from './organizer.mjs'
 
 const props = defineProps({api:Object,pluginId:String,task:Object,busy:Boolean,active:Boolean,current:String,lastUpdate:String})
-const emit = defineEmits(['scan'])
+const emit = defineEmits(['select','scan'])
 const directories = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -40,11 +40,11 @@ watch([() => props.pluginId,() => props.task.id,() => props.task.source,() => pr
     <p v-if="loading && !directories.length" role="status">正在读取一级子目录…</p>
     <p v-else-if="error" role="alert" class="lso-alert error">{{error}}</p>
     <template v-else-if="directories.length">
-      <p>显示上次记录的整理状态。点击目录名可重新扫描该目录。</p>
+      <p>选择目录可查看已存记录。</p>
       <div class="lso-directory-grid">
         <button v-for="dir in directories" :key="dir.name" type="button" class="lso-btn" :class="{'lso-directory-complete':dir.complete}"
-          :aria-current="dir.name === current ? 'true' : undefined" :disabled="busy || dir.kind !== 'directory'"
-          @click="emit('scan',{source_dir:dir.name})">
+          :aria-current="dir.name === current ? 'true' : undefined" :disabled="dir.kind !== 'directory'"
+          @click="emit('select',dir.name)">
           <VIcon :icon="dir.complete ? 'mdi-folder-check-outline' : 'mdi-folder-outline'" size="17"/>
           <span class="lso-directory-info"><strong>{{dir.name}}</strong>
             <small v-if="dir.kind !== 'directory'">{{dir.kind === 'disc' ? '光盘目录' : '已忽略'}}</small>
@@ -54,6 +54,11 @@ watch([() => props.pluginId,() => props.task.id,() => props.task.source,() => pr
             </template>
           </span>
         </button>
+      </div>
+      <div v-if="current" class="lso-section-title lso-directory-action">
+        <strong>{{current}}</strong>
+        <button type="button" class="lso-btn primary" :disabled="busy || !directories.some(d=>d.name===current && d.kind==='directory')"
+          @click="$event.detail < 2 && emit('scan',{source_dir:current})">扫描此目录</button>
       </div>
     </template>
     <p v-else>源目录下没有子目录。点击「扫描全部」可扫描根目录中的文件。</p>

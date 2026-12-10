@@ -320,6 +320,8 @@ class Engine:
         with closing(sqlite3.connect(self.control)) as con:
             con.executescript(
                 "CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, scope TEXT, data TEXT);"
+                "CREATE TABLE IF NOT EXISTS directory_pages (scope TEXT, directory TEXT, page INTEGER, data TEXT,"
+                " PRIMARY KEY(scope,directory,page));"
                 "CREATE TABLE IF NOT EXISTS state (scope TEXT, name TEXT, data TEXT, PRIMARY KEY(scope,name));"
             )
         # A process can die without closing its last job. Only the current lock owner may declare it interrupted.
@@ -379,14 +381,23 @@ class Engine:
         except (ValueError, OSError, sqlite3.Error) as exc:
             return {"ok": False, "error": f"无法读取源目录：{exc}"}
 
-    def save_directory_counts(self, task, totals, stale=(), recorded_at=None):
-        directory = task.get("_source_dir")
-        saved = self.state(task, "directory_status") if directory is not None else {}
-        stamp = recorded_at or now()
-        for name, counts in totals.items():
-            if directory is None or name == directory:
-                saved[name] = dict(counts=counts, updated_at=stamp, stale=name in stale)
-        self.state(task, "directory_status", saved)
+    def directory_records(self, args):
+        try:
+            task = self.task(args)
+            name = args.get("source_dir")
+            planner.validate_directory_name(name)
+            page = args.get("page", 1)
+            if type(page) is not int or not 1 <= page <= 2**31:
+                raise ValueError("页码无效")
+            result = directory_status.read(self.control, scope(task), name, page)
+            if result is None:
+                result = directory_status.read_ledger(self.db, task, name, page)
+            return dict(ok=True, page=page, page_size=directory_status.PAGE_SIZE, **result)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return {"ok": False, "error": f"无法读取目录记录：{exc}"}
+
+    def save_directory_records(self, task, records, stale=()):
+        directory_status.save(self.control, scope(task), task.get("_source_dir"), records, now(), stale)
 
     def cleanup_backups(self, task_id):
         with self.lock:
@@ -722,7 +733,7 @@ class Engine:
             if task.get("art") == "ai" and not task.get("art_locked"):
                 scan_task["_retry_art_marks"] = self.state(task, "artwork")
             subset = retry.select_retry(self.db, scan_task, data, owned, previous_standalone)
-            subset["_directory_counts"] = directory_status.counts(data, subset)
+            subset["_directory_records"] = directory_status.records(data, subset)
             return subset
         return data
 
@@ -796,13 +807,13 @@ class Engine:
                                    **ai_review_report(data, ai_show))
             data.update(ordering_report)
             data["warnings"].extend(warnings)
-        totals = data.pop("_directory_counts", None)
-        if totals is None:
-            totals = directory_status.counts(data)
+        records = data.pop("_directory_records", None)
+        if records is None:
+            records = directory_status.records(data)
         if kind in ("preview", "retry_preview"):
             with self.lock:
                 if not self.stopped and not self.stop_flag.is_set():
-                    self.save_directory_counts(task, totals)
+                    self.save_directory_records(task, records)
                     self.preview = dict(
                         data,
                         token=uuid.uuid4().hex,
@@ -860,7 +871,7 @@ class Engine:
         self.state(task, "reserved", reserved)
         selected_items = rows + standalone
         affected = sorted({name for row in selected_items if (name := directory_status.folder(row))})
-        self.save_directory_counts(task, totals, stale=affected)
+        self.save_directory_records(task, records, stale=affected)
         result = writer.publish(
             self.db,
             task,
@@ -904,8 +915,8 @@ class Engine:
                     )
             except (ValueError, OSError) as exc:
                 result["art_errors"] = [str(exc)]
-        if not self.stop_flag.is_set() and directory_status.confirm_published(totals, selected_items, result):
-            self.save_directory_counts(task, totals)
+        if not self.stop_flag.is_set() and directory_status.confirm_published(records, selected_items, result):
+            self.save_directory_records(task, records)
         return result
 
     def images(self, task, rows, refresh, covers_only=False, only_paths=None):
