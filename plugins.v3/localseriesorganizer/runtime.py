@@ -372,11 +372,13 @@ class Engine:
             task = self.task(args)
             source = Path(task["source"])
             saved = self.state(task, "directory_status")
+            markers = self.state(task, "download_markers")
             with writer._directory(source) as fd, os.scandir(fd) as entries:
                 names = planner.ordered(e.name for e in entries if e.name.casefold() not in ("@eadir", "eadir")
                                         and e.is_dir(follow_symlinks=False))
             return {"ok": True, "directories": [
-                {"name": name, "kind": planner.source_directory_kind(name), "summary": saved.get(name)} for name in names
+                {"name": name, "kind": planner.source_directory_kind(name), "summary": saved.get(name),
+                 "download_marker": markers.get("") or markers.get(name)} for name in names
             ]}
         except (ValueError, OSError, sqlite3.Error) as exc:
             return {"ok": False, "error": f"无法读取源目录：{exc}"}
@@ -396,8 +398,21 @@ class Engine:
         except (ValueError, OSError, sqlite3.Error) as exc:
             return {"ok": False, "error": f"无法读取目录记录：{exc}"}
 
+    def remember_download_markers(self, task, markers):
+        directory = task.get("_source_dir")
+        saved = self.state(task, "download_markers")
+        if "" in markers:
+            updated = {**saved, **markers}
+        elif directory is None:
+            updated = markers
+        else:
+            updated = {name: path for name, path in saved.items() if name not in ("", directory)}
+            updated.update(markers)
+        if updated != saved:
+            self.state(task, "download_markers", updated)
+
     def save_directory_records(self, task, records, stale=()):
-        directory_status.save(self.control, scope(task), task.get("_source_dir"), records, now(), stale)
+        directory_status.save(self.control, scope(task), task.get("_source_dir"), records, now(), stale, task.get("_download_markers", {}))
 
     def cleanup_backups(self, task_id):
         with self.lock:
@@ -581,6 +596,10 @@ class Engine:
                     if "source_dir" in args and directory != preview.get("source_dir"):
                         raise ValueError("执行范围与预览不一致，请重新扫描")
                     directory = preview.get("source_dir")
+                    markers = preview.get("download_markers", {})
+                    if markers and ("" in markers or directory in markers or not (
+                            select_rows(preview["rows"], args) or select_standalone(preview, args))):
+                        raise ValueError("目录下载中，请在下载完成后重新扫描")
                 if directory is not None:
                     if kind not in ("preview", "retry_preview", "execute"):
                         raise ValueError("此操作不支持选择子目录")
@@ -793,6 +812,14 @@ class Engine:
         data = self.scan(task, choices, reorder, ranker if session else None, preserve_titles, retry_only)
         if self.stop_flag.is_set():
             return {}
+        markers = data.get("download_markers", {})
+        self.remember_download_markers(task, markers)
+        task = dict(task, _download_markers=markers)
+        download_report = {"download_markers": markers} if markers else {}
+        if kind == "execute" and markers:
+            reviewed = select_rows(preview["rows"], args) + select_standalone(preview, args)
+            if "" in markers or directory in markers or any(planner.download_blocked(r["rel"], markers) for r in reviewed):
+                raise ValueError("目录下载中，已停止执行，请在下载完成后重新扫描")
         if session is not None:
             if kind == "execute":
                 if session.snapshot != preview["ordering_snapshot"]:
@@ -827,7 +854,7 @@ class Engine:
                     if session is not None:
                         self.preview["ordering_snapshot"] = session.snapshot
             return {"rows": len(data["rows"]), "skipped": data["skipped"],
-                    **material_report(data, data["rows"], {}), **ordering_report,
+                    **material_report(data, data["rows"], {}), **ordering_report, **download_report,
                     **({"retry_only": True, "retry_summary": data["retry_summary"]} if retry_only else {})}
         rows = select_rows(data["rows"], args)
         standalone = select_standalone(data, args)
@@ -843,11 +870,20 @@ class Engine:
                             **material_report(data, rows, args), **ordering_report,
                             **({"retry_only": True} if retry_only else {}))
         if not rows and not standalone:
+            if markers:
+                return dict(written=0, skipped=0, **download_report)
             report = material_report(data, rows, args)
             if report["unassigned_attachments"] or retry_only:
                 return dict(written=0, existing=0, skipped=0, failed=0, **report, **ordering_report,
                             **({"retry_only": True} if retry_only else {}))
             raise ValueError("此范围没有可整理的条目")
+        candidates = [row for row in rows + standalone if row["status"] in ("ready", "existing", "duplicate")]
+        if candidates:
+            late = planner.publication_marker(task, candidates)
+            if late:
+                owner, path = late
+                self.remember_download_markers(task, {**markers, owner: path})
+                raise ValueError(f"目录下载中，已停止执行：{path}，请在下载完成后重新扫描")
         # Confirmations for a replaced file bind to this identity. Future replacements need fresh review.
         selected = {r["rel"]: r for r in rows}
         for rel, choice in choices.items():
@@ -889,6 +925,7 @@ class Engine:
             result["retry_only"] = True
         result.update(material_report(data, rows, args))
         result.update(ordering_report)
+        result.update(download_report)
         if (
             task["art"] == "ai"
             and not result.get("recovery_failed")
@@ -897,6 +934,8 @@ class Engine:
         ):
             try:
                 image_rows = select_rows(writer.previous(self.db, task), args)
+                if markers:
+                    image_rows = [r for r in image_rows if not planner.download_blocked(r["rel"], markers)]
                 if directory is not None:
                     image_rows = [r for r in image_rows if planner.in_source_dir(r["rel"], directory)]
                 if retry_only:

@@ -1292,3 +1292,85 @@ def test_directory_record_pagination_and_rescan_replaces_old_pages(tmp_path):
     for page in (1, 2):
         records = engine.directory_records(dict(args, page=page))
         assert records["total"] == 0 and records["rows"] == [] and records["source"] == "snapshot"
+
+
+def test_qb_marker_blocks_whole_course_and_preserves_its_cached_records(tmp_path):
+    engine, task = setup_job(tmp_path)
+    src = Path(task["source"])
+    finish(engine, "preview", source_dir="Show")
+    cached = engine.directory_records(dict(task_id="one", source_dir="Show"))["rows"]
+    marker = src / "Show/第二季/.unwanted/讲义.pdf.!qB"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    (src / "Show extra").mkdir()
+    (src / "Show extra/讲义.pdf").touch()
+    for kind in ("preview", "retry_preview"):
+        assert finish(engine, kind, source_dir="Show")["status"] == "done"
+        assert engine.preview["download_markers"] == {"Show": marker.relative_to(src).as_posix()}
+        assert not engine.preview["rows"] and not engine.preview["standalone_files"]
+        denied = engine.start("execute", dict(task_id="one", token=engine.preview["token"]))
+        assert not denied["ok"] and "下载中" in denied["error"]
+    assert finish(engine, "preview")["status"] == "done"
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    assert not (Path(task["target"]) / "Show").exists()
+    assert list((Path(task["target"]) / "Show extra").rglob("*.pdf"))
+    restarted = runtime.Engine(tmp_path / "private")
+    cards = {r["name"]: r for r in restarted.source_directories(dict(task_id="one"))["directories"]}
+    assert cards["Show"]["download_marker"] == marker.relative_to(src).as_posix()
+    assert restarted.directory_records(dict(task_id="one", source_dir="Show"))["rows"] == cached
+    marker.unlink()
+    (marker.parent / "讲义.!qB.bak").touch()
+    assert finish(engine, "preview", source_dir="Show")["status"] == "done"
+    assert not engine.preview["download_markers"]
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+
+
+@pytest.mark.parametrize("relative", ["Show/新一季/正在下载.!QB", ".临时.!qb"])
+def test_new_qb_marker_after_preview_forbids_scoped_execute(tmp_path, relative):
+    engine, task = setup_job(tmp_path)
+    finish(engine, "preview", source_dir="Show")
+    marker = Path(task["source"]) / relative
+    marker.parent.mkdir(exist_ok=True, parents=True)
+    marker.touch()
+    result = finish(engine, "execute", token=engine.preview["token"])
+    assert result["status"] == "error" and "下载中" in result["message"]
+    assert not list(Path(task["target"]).rglob("*.mp4"))
+    assert marker.is_file()
+
+
+def test_scheduled_qb_guard_and_unrelated_partial_files(tmp_path):
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0]["interval"] = 60
+    src = Path(task["source"])
+    (src / "Show/EP04.mp4.!qB").touch()
+    (src / "Other").mkdir()
+    (src / "Other/EP01.mp4").write_bytes(b"completed video")
+    (src / "Other/EP02.mp4.part").touch()
+    (src / "Other/directory.!qB").mkdir()
+    (src / "Other/link.!qB").symlink_to(src / "Show/EP04.mp4.!qB")
+    run = finish(engine, "scheduled")
+    assert run["status"] == "done" and run["result"]["written"] == 1
+    assert run["result"]["download_markers"] == {"Show": "Show/EP04.mp4.!qB"}
+    assert not (Path(task["target"]) / "Show").exists()
+    (src / "root.!qB").touch()
+    run = finish(engine, "scheduled")
+    assert run["status"] == "done" and run["result"]["download_markers"] == {"": "root.!qB"}
+    assert run["result"].get("written", 0) == 0
+
+
+def test_qb_marker_arriving_during_execute_rescan_prevents_publication(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    assert finish(engine, "preview", source_dir="Show")["status"] == "done"
+    scan = engine.scan
+
+    def scan_then_start_download(*args, **kwargs):
+        data = scan(*args, **kwargs)
+        (Path(task["source"]) / "Show/新任务.!qB").touch()
+        return data
+
+    monkeypatch.setattr(engine, "scan", scan_then_start_download)
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "error" and "下载中" in run["message"]
+    assert not Path(task["target"]).exists()
+    card = engine.source_directories(dict(task_id="one"))["directories"][0]
+    assert card["download_marker"] == "Show/新任务.!qB"

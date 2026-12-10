@@ -398,3 +398,11 @@ test('older tasks receive thirty days of backup retention and zero explicitly di
   assert.equal(configIssue(draft,''),null)
   assert.equal(configPayload(draft).tasks[0].backup_days,0)
 })
+
+test('download marker takes precedence over a green cached directory', async () => {
+  const {directorySummary, resultSummary} = await import('../src/organizer.mjs')
+  const marker = '课程/第二季/视频.mp4.!qB'
+  assert.deepEqual(directorySummary({counts:{done:2}}, marker), {label:'下载中', detail:marker, complete:false})
+  assert.match(resultSummary({written:1, download_markers:{'课程':marker}}), /下载中目录 1/)
+  assert.match(resultSummary({download_markers:{'':'根文件.!qB'}}), /源目录下载中/)
+})

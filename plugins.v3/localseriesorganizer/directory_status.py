@@ -51,18 +51,23 @@ def records(plan, retry=None):
     return folders
 
 
-def save(control, scope, directory, records, stamp, stale):
+def save(control, scope, directory, records, stamp, stale, markers=()):
+    if "" in markers or directory in markers:
+        return
     with closing(sqlite3.connect(control)) as con, con:
         con.execute("BEGIN IMMEDIATE")
         saved = {}
-        if directory is None:
+        if directory is None and not markers:
             con.execute("DELETE FROM directory_pages WHERE scope=?", (scope,))
             names = records
         else:
             old = con.execute("SELECT data FROM state WHERE scope=? AND name='directory_status'", (scope,)).fetchone()
             saved = json.loads(old[0]) if old else {}
-            con.execute("DELETE FROM directory_pages WHERE scope=? AND directory=?", (scope, directory))
-            names = [directory]
+            replace = [directory] if directory is not None else (set(saved) | set(records)).difference(markers)
+            for name in replace:
+                saved.pop(name, None)
+                con.execute("DELETE FROM directory_pages WHERE scope=? AND directory=?", (scope, name))
+            names = [directory] if directory is not None else records.keys() - markers.keys()
         for name in names:
             rows = records.get(name, [])
             saved[name] = dict(counts=Counter(row["state"] for row in rows), record_count=len(rows),

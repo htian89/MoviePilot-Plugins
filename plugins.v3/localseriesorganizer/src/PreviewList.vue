@@ -172,6 +172,11 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
 </script>
 <template>
   <section class="lso-preview" :aria-label="retryOnly ? '重试预览' : '扫描预览'">
+    <div v-if="Object.keys(preview.download_markers || {}).length" class="lso-alert warn" role="status">
+      <strong>下载中的目录已暂停整理</strong>
+      <p v-for="(path,dir) in preview.download_markers" :key="dir">{{dir || '整个源目录'}} · {{path}}</p>
+      <p>下载完成后，重新扫描即可整理。</p>
+    </div>
     <div v-if="retryOnly" class="lso-alert warn">
       <strong>重试预览</strong>
       <p>只核对尚未完成或待修复的候选，保留未纳入重试的已成功映射。需要人工确认的项目请先调整并重新预览；系统过滤项不会强行复制。</p>

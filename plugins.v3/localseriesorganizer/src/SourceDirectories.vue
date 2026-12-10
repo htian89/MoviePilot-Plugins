@@ -21,7 +21,7 @@ watch([() => props.pluginId,() => props.task.id,() => props.task.source,() => pr
     const result = apiData(await props.api.post('plugin/'+props.pluginId+'/source_directories',{task_id:props.task.id},{feedback:'silent'}))
     if (!Array.isArray(result?.directories)) throw Error('目录列表格式异常')
     if (current) directories.value = result.directories.filter(dir => !/^@?eadir$/i.test(dir.name)).map(dir => ({
-      ...dir, ...directorySummary(dir.summary),
+      ...dir, ...directorySummary(dir.summary, dir.download_marker),
       recorded:dir.summary?.updated_at ? timeFormat.format(new Date(dir.summary.updated_at)) : '',
     }))
   } catch (e) {
