@@ -24,6 +24,12 @@ const feeds = ref([])
 const tags = ref([])
 const categories = ref([])
 const rows = ref([])
+const taskNames = ref(new Map())
+const taskNameMessages = {
+  missing: '原下载器中未找到这个任务。',
+  removed: '任务已自动移除。',
+  unavailable: '无法核对该任务的名称。',
+}
 const total = ref(0)
 const ready = ref(false)
 const busy = ref(false)
@@ -115,6 +121,51 @@ async function read(path, params) {
   return response?.data ?? response
 }
 
+function toggleTaskName(item, open) {
+  if (!isHistory.value) return
+  if (!open) {
+    taskNames.value.delete(item.entryKey)
+    return
+  }
+  readTaskName(item)
+}
+
+async function readTaskName(item) {
+  const key = item.entryKey
+  if (item.task_removed_at) {
+    taskNames.value.set(key, { message: taskNameMessages.removed })
+    return
+  }
+  if (typeof item.torrent_hash !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(item.torrent_hash.trim())) {
+    taskNames.value.set(key, { message: '缺少完整种子哈希，无法读取任务名称。' })
+    return
+  }
+  if (typeof item.downloader !== 'string' || !item.downloader.trim() ||
+      !Number.isSafeInteger(item.task_generation) || item.task_generation < 0) {
+    taskNames.value.set(key, { message: '缺少原下载器或任务标识，无法读取任务名称。' })
+    return
+  }
+  const ticket = Symbol()
+  taskNames.value.set(key, { ticket, message: '正在读取下载任务名称…' })
+  let result
+  try {
+    const data = await read(`history/${item.id}/task-name`, { generation: item.task_generation })
+    if (data?.status === 'present' && typeof data.name === 'string' && data.name.trim() &&
+        !/(?:\w+:\/\/|magnet:\?|[?&][^\s&=]+=|[\r\n])/i.test(data.name)) {
+      result = { message: data.name }
+    } else {
+      const status = Object.hasOwn(taskNameMessages, data?.status) ? data.status : 'unavailable'
+      result = { message: taskNameMessages[status], retry: status !== 'removed' }
+    }
+  } catch (reason) {
+    const status = reason?.response?.status ?? reason?.status
+    result = [404, 409].includes(status)
+      ? { message: '这条运行历史已变化，请刷新列表。' }
+      : { message: '无法连接原下载器，请稍后重试。', retry: true }
+  }
+  if (taskNames.value.get(key)?.ticket === ticket) taskNames.value.set(key, result)
+}
+
 async function load(page = filters.value.page) {
   clearTimeout(searchTimer)
   const ticket = ++request
@@ -131,7 +182,15 @@ async function load(page = filters.value.page) {
     if (page > 1 && !data.items.length) {
       return load(Math.min(page - 1, Math.max(1, Math.ceil(data.total / query.page_size))))
     }
-    rows.value = data.items.map(item => ({ ...item, detail_url: detailLink(item.detail_url) }))
+    rows.value = data.items.map(item => ({
+      ...item, detail_url: detailLink(item.detail_url),
+      entryKey: JSON.stringify([view.value, item.id, item.task_generation, item.downloader, item.torrent_hash,
+        item.submitted_at, item.task_removed_at]),
+    }))
+    const visibleKeys = new Set(rows.value.map(item => item.entryKey))
+    for (const key of taskNames.value.keys()) {
+      if (!visibleKeys.has(key)) taskNames.value.delete(key)
+    }
     if (data.total === rows.value.length && selected.value.size) {
       const visible = new Set(rows.value.map(item => item.id))
       unselect([...selected.value.keys()].filter(id => !visible.has(id)))
@@ -148,6 +207,7 @@ async function load(page = filters.value.page) {
 async function initialize() {
   clearTimeout(searchTimer)
   const ticket = ++request
+  taskNames.value.clear()
   bulkBusy.value = false
   resetSelection()
   ready.value = false
@@ -192,6 +252,7 @@ async function initialize() {
 function changeView(next) {
   if (!ready.value || next === view.value || actionsLocked.value) return
   resetSelection()
+  taskNames.value.clear()
   view.value = next
   rows.value = []
   total.value = 0
@@ -374,6 +435,7 @@ function recordTime(item) {
 watch([deleteItem, needsTaskPreview], refreshTaskPreview, { flush: 'sync' })
 watch([() => props.pluginId, () => props.api], initialize, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => {
+  taskNames.value.clear()
   ++request
   clearTimeout(searchTimer)
   pendingAction.value = null
@@ -432,12 +494,12 @@ onBeforeUnmount(() => {
         @busy-change="bulkBusy = $event" @completed="bulkCompleted" />
     </template>
     <div v-if="rows.length && !error" class="entries">
-      <div v-for="item in rows" :key="item.id" class="entry">
+      <div v-for="item in rows" :key="item.entryKey" class="entry">
         <label class="row-check">
           <input type="checkbox" :checked="selected.has(item.id)" :disabled="selectionLocked"
             :aria-label="`选择「${item.title}」`" @change="changeSelection([item], $event.target.checked)" />
         </label>
-        <details>
+        <details @toggle="toggleTaskName(item, $event.currentTarget.open)">
           <summary>
             <strong>{{ item.title }}</strong>
             <span v-if="!isHistory">{{ item.feed_name }} · 收藏时{{ labels[item.status] || item.status }}</span>
@@ -445,6 +507,14 @@ onBeforeUnmount(() => {
             <time :datetime="recordTime(item)">{{ timestamp(recordTime(item)) }}</time>
           </summary>
           <dl>
+            <template v-if="isHistory">
+              <dt>下载任务名称</dt>
+              <dd aria-live="polite">
+                {{ taskNames.get(item.entryKey)?.message || '—' }}
+                <VBtn v-if="taskNames.get(item.entryKey)?.retry" size="small" variant="text"
+                  aria-label="重试读取下载任务名称" @click="readTaskName(item)">重试</VBtn>
+              </dd>
+            </template>
             <dt>下载器</dt><dd>{{ item.downloader || '—' }}</dd>
             <dt>配置目录</dt><dd>{{ item.save_path || '由下载器决定' }}</dd>
             <dt>标签 / 分类</dt><dd>{{ item.tags || '—' }} / {{ item.category || '—' }}</dd>

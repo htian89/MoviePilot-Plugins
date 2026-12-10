@@ -454,6 +454,9 @@ class HistoryStore:
                 replay_status TEXT NOT NULL DEFAULT '', replay_message TEXT NOT NULL DEFAULT ''
             )""")
             favorites_columns = {r['name'] for r in connection.execute('PRAGMA table_info(rss_favorites)')}
+            if 'cache_pending' not in favorites_columns:
+                connection.execute('ALTER TABLE rss_favorites ADD COLUMN cache_pending INTEGER NOT NULL DEFAULT 0')
+            connection.execute('CREATE INDEX IF NOT EXISTS ix_favorites_cache_pending ON rss_favorites(id) WHERE cache_pending=1')
             if 'detail_url' not in favorites_columns:
                 connection.execute("ALTER TABLE rss_favorites ADD COLUMN detail_url TEXT NOT NULL DEFAULT ''")
             if 'detail_url' not in columns or 'detail_url' not in favorites_columns:
@@ -1129,6 +1132,14 @@ class HistoryStore:
         target['torrent_hash'] = record['torrent_hash'].strip().lower()
         return target
 
+    def history_name_target(self, record_id, generation):
+        with self._connection() as db:
+            record = self._removal_record(db, record_id, generation, require_task=False)
+            if record is None:
+                return None
+            return {key: record[key] for key in
+                    ('downloader', 'torrent_hash', 'added_at', 'client_type', 'service_key', 'submitted_at', 'task_removed_at')}
+
     def removal_target(self, record_id, generation):
         with self._connection() as db:
             record = self._removal_record(db, record_id, generation)
@@ -1173,7 +1184,7 @@ class HistoryStore:
             existing = db.execute(f'SELECT {_FAVORITE_PUBLIC} FROM rss_favorites WHERE current_history_id=?',
                                   (record_id,)).fetchone()
             if existing:
-                return dict(existing)
+                return self._queue_favorite_cache(db, existing)
             if row['favorite_settings']:
                 settings = json.loads(row['favorite_settings'])
             else:
@@ -1190,8 +1201,29 @@ class HistoryStore:
                 VALUES ({','.join('?' for _ in fields)},?,?,?,?,?,?,?)""",
                 tuple(row[field] for field in fields) + (record_id, record_id, now, now, settings['feed_url'],
                                                          settings['proxy'], settings['tags']))
-            return dict(db.execute(f'SELECT {_FAVORITE_PUBLIC} FROM rss_favorites WHERE id=?',
-                                   (cursor.lastrowid,)).fetchone())
+            saved = db.execute(f'SELECT {_FAVORITE_PUBLIC} FROM rss_favorites WHERE id=?',
+                               (cursor.lastrowid,)).fetchone()
+            return self._queue_favorite_cache(db, saved)
+
+    @staticmethod
+    def _queue_favorite_cache(db, saved):
+        if saved['source_mode'] == 'link' and saved['torrent_hash']:
+            db.execute('UPDATE rss_favorites SET cache_pending=1 WHERE id=? AND cache_pending=0', (saved['id'],))
+        return dict(saved)
+
+    def favorite_cache_guard(self):
+        # Keep HTTP reads serialized across overlapping plugin instances without locking the history database.
+        return closing(self._lock_activity(self._activity_path('favorite-cache')))
+
+    def next_favorite_to_cache(self):
+        with self._connection() as db:
+            row = db.execute('''SELECT id,url,feed_url,proxy,torrent_hash FROM rss_favorites
+                WHERE cache_pending=1 AND metainfo IS NULL ORDER BY id LIMIT 1''').fetchone()
+            return dict(row) if row else None
+
+    def finish_favorite_cache(self, favorite_id):
+        with self._connection() as db:
+            db.execute('UPDATE rss_favorites SET cache_pending=0 WHERE id=?', (favorite_id,))
 
     def get_favorite(self, favorite_id):
         """Private replay snapshot. It may contain a signed enclosure and torrent bytes."""
@@ -1204,7 +1236,7 @@ class HistoryStore:
         if not isinstance(content, bytes) or not 0 < len(content) <= 20 * 1024 * 1024:
             raise ValueError('种子内容为空或超过 20 MiB')
         with self._connection() as db:
-            return bool(db.execute("""UPDATE rss_favorites SET metainfo=? WHERE id=?
+            return bool(db.execute("""UPDATE rss_favorites SET metainfo=?,cache_pending=0 WHERE id=?
                 AND lower(trim(torrent_hash))=? AND metainfo IS NULL""",
                 (content, favorite_id, expected_hash.strip().lower())).rowcount)
 

@@ -1,4 +1,5 @@
 """Submit RSS torrents through the named MoviePilot downloader service."""
+import asyncio
 import base64
 import json
 import logging
@@ -6,10 +7,17 @@ from pathlib import Path
 import posixpath
 import re
 import time
+import zlib
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit
 
 from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, downloader_service_key
+
+
+_MAX_METAINFO_BYTES = 20 * 1024 * 1024
+_FAVORITE_CHUNK_SIZE = 64 * 1024
+_FAVORITE_FETCH_TIMEOUT = 90
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
 def _torrent_hash(content):
@@ -47,25 +55,29 @@ def _enclosure_request_failure(status):
     return SubmissionRejected.known('获取种子失败，未提交下载请求')
 
 
+def _enclosure_site_options(url, trusted):
+    if trusted and _https_origin(url) == trusted:
+        from app.db.oper.site import SiteOper
+        site = SiteOper().get_by_domain(trusted[0])
+        if site and _https_origin(site.url) == trusted and (site.cookie or site.ua):
+            return {'cookies': site.cookie, 'ua': site.ua, 'verify': True}
+    return {}
+
+
 def _fetch_content(url, proxy, feed_url=None):
     from app.sdk.config import settings
     from app.sdk.network import RequestUtils
 
     options = {'timeout': 30, 'proxies': settings.PROXY if proxy else None}
     trusted = _https_origin(feed_url)
-    site_options = {}
-    if trusted and _https_origin(url) == trusted:
-        from app.db.oper.site import SiteOper
-        site = SiteOper().get_by_domain(trusted[0])
-        if site and _https_origin(site.url) == trusted and (site.cookie or site.ua):
-            site_options = {'cookies': site.cookie, 'ua': site.ua, 'verify': True}
+    site_options = _enclosure_site_options(url, trusted)
 
     # Requests cookies constructed from a string have no domain restriction.
     # Inspect each authenticated redirect before sending another GET.
     for _ in range(31):
         request = RequestUtils(**options, **site_options)
         response = request.get_res(url=url, allow_redirects=not site_options, raise_exception=True)
-        if (not site_options or response is None or response.status_code not in (301, 302, 303, 307, 308)
+        if (not site_options or response is None or response.status_code not in _REDIRECT_CODES
                 or not response.headers.get('Location')):
             break
         url = urljoin(url, response.headers['Location'])
@@ -77,9 +89,97 @@ def _fetch_content(url, proxy, feed_url=None):
         raise _enclosure_request_failure(getattr(response, 'status_code', None))
     if not response.content:
         raise SubmissionRejected.known('种子链接返回空内容，未提交下载请求')
-    if len(response.content) > 20 * 1024 * 1024:
+    if len(response.content) > _MAX_METAINFO_BYTES:
         raise SubmissionRejected.known('种子内容超过 20 MiB，未提交下载请求')
     return response.content
+
+
+def _fetch_favorite_content(url, proxy, feed_url):
+    """Fetch an enclosure on the synchronous favorite cache worker."""
+    from app.sdk.config import settings
+
+    trusted = _https_origin(feed_url)
+    site_options = _enclosure_site_options(url, trusted)
+    stream = _stream_favorite_content(url, settings.PROXY if proxy else None, trusted, site_options)
+    return asyncio.run(asyncio.wait_for(stream, timeout=_FAVORITE_FETCH_TIMEOUT))
+
+
+async def _stream_favorite_content(url, proxies, trusted, site_options):
+    from app.sdk.network import AsyncRequestUtils
+
+    for _ in range(31):
+        scheme = urlsplit(url).scheme.lower()
+        if scheme not in ('http', 'https'):
+            return None
+        proxy = proxies.get(scheme) if isinstance(proxies, dict) else proxies
+        # A per-hop client closes its transport on this worker's loop and drops
+        # every response cookie before we contact a redirect target.
+        async with AsyncRequestUtils.create_sdk_client(proxy=proxy, timeout=30) as client:
+            request = AsyncRequestUtils(client=client, **site_options)
+            request.update_headers({'Accept-Encoding': 'identity'})
+            async with request.get_stream(url, follow_redirects=False, raise_exception=True) as response:
+                if response is None:
+                    return None
+                location = response.headers.get('Location')
+                if response.status_code in _REDIRECT_CODES and location:
+                    url = urljoin(url, location)
+                    if _https_origin(url) != trusted:
+                        site_options = {}
+                    continue
+                if response.status_code != 200:
+                    return None
+                return await _read_favorite_body(response)
+    return None
+
+
+def _favorite_decompressor(encoding, first_chunk):
+    if encoding == 'gzip':
+        return zlib.decompressobj(zlib.MAX_WBITS + 16)
+    # HTTP deflate normally has an RFC 1950 header. Some trackers send raw
+    # RFC 1951 data. aiter_raw supplies a full chunk unless this is the last.
+    header = int.from_bytes(first_chunk[:2], 'big')
+    wrapped = (len(first_chunk) >= 2 and first_chunk[0] & 15 == 8
+               and first_chunk[0] <= 120 and header % 31 == 0)
+    return zlib.decompressobj(zlib.MAX_WBITS if wrapped else -zlib.MAX_WBITS)
+
+
+async def _read_favorite_body(response):
+    length = response.headers.get('Content-Length')
+    if length is not None and int(length) > _MAX_METAINFO_BYTES:
+        return None
+    encoding = response.headers.get('Content-Encoding', 'identity').strip().lower()
+    if encoding not in ('identity', 'gzip', 'deflate'):
+        return None
+
+    wire_size = 0
+    content = bytearray()
+    decoder = None
+    async for chunk in response.aiter_raw(chunk_size=_FAVORITE_CHUNK_SIZE):
+        wire_size += len(chunk)
+        if wire_size > _MAX_METAINFO_BYTES:
+            return None
+        if encoding == 'identity':
+            content.extend(chunk)
+            continue
+        while True:
+            if decoder is None or decoder.eof:
+                if decoder is not None and encoding != 'gzip':
+                    return None
+                decoder = _favorite_decompressor(encoding, chunk)
+            # Limit the decoder itself. Slicing an already expanded chunk can
+            # allocate the entire expansion before the size check runs.
+            room = _MAX_METAINFO_BYTES - len(content)
+            chunk_limit = min(room + 1, _FAVORITE_CHUNK_SIZE)
+            decoded = decoder.decompress(chunk, chunk_limit)
+            if len(decoded) > room:
+                return None
+            content.extend(decoded)
+            chunk = decoder.unused_data if decoder.eof else decoder.unconsumed_tail
+            if not chunk and (decoder.eof or len(decoded) < chunk_limit):
+                break
+    if not content or (decoder is not None and not decoder.eof):
+        return None
+    return bytes(content)
 
 
 def _labels(value):
@@ -144,7 +244,7 @@ class DownloaderAdapter:
                 raise SubmissionRejected.known('下载目录映射失败，请检查下载器的路径映射配置')
         try:
             if metainfo is not None:
-                if not isinstance(metainfo, bytes) or not 0 < len(metainfo) <= 20 * 1024 * 1024:
+                if not isinstance(metainfo, bytes) or not 0 < len(metainfo) <= _MAX_METAINFO_BYTES:
                     raise SubmissionRejected.known('收藏的种子文件无效')
                 content = metainfo
             elif urlsplit(url).scheme.lower() == 'magnet':
@@ -213,8 +313,8 @@ class DownloaderAdapter:
             return None
         try:
             content = (self.fetch_content(url, favorite['proxy']) if self.fetch_content
-                       else _fetch_content(url, favorite['proxy'], favorite['feed_url']))
-            if isinstance(content, bytes) and 0 < len(content) <= 20 * 1024 * 1024 and self.hash_content(content) == digest:
+                       else _fetch_favorite_content(url, favorite['proxy'], favorite['feed_url']))
+            if isinstance(content, bytes) and 0 < len(content) <= _MAX_METAINFO_BYTES and self.hash_content(content) == digest:
                 return content
         except Exception:
             pass

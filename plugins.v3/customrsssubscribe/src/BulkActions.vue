@@ -19,6 +19,7 @@ const results = ref([])
 const resultTitle = ref('')
 const activator = shallowRef(null)
 const stopping = ref(false)
+const currentItem = shallowRef(null)
 const previewPending = computed(() => entries.value.some(entry => entry.status === 'preview'))
 const readyCount = computed(() => entries.value.filter(entry => entry.status === 'ready' || (entry.status === 'review' && entry.reviewed)).length)
 const resultSummary = computed(() => {
@@ -63,6 +64,7 @@ function release() {
     emit('busy-change', false)
   }
   entries.value = []
+  currentItem.value = null
   stopping.value = false
 }
 
@@ -75,7 +77,13 @@ async function execute() {
   stopping.value = false
   await runBulkAction({ api: props.api, pluginId: props.pluginId, view: props.view, action: action.value,
     mode: mode.value, entries: entries.value, stopped: () => ticket !== revision || stopping.value,
-    onResult: row => { if (ticket === revision) results.value.push(row) },
+    onStart: item => { if (ticket === revision) currentItem.value = item },
+    onResult: row => {
+      if (ticket === revision) {
+        currentItem.value = null
+        results.value.push(row)
+      }
+    },
   })
   if (ticket !== revision) return
   const succeeded = results.value.filter(row => ['success', 'satisfied'].includes(row.status)).map(row => row.id)
@@ -155,6 +163,7 @@ onBeforeUnmount(release)
       <VBtn v-if="phase === 'running'" size="small" variant="text" :disabled="stopping" @click="stopping = true">停止后续操作</VBtn>
       <VBtn v-else size="small" variant="text" @click="results = []">收起结果</VBtn>
     </div>
+    <p v-if="currentItem" role="status">正在处理「{{ currentItem.title }}」</p>
     <ul v-if="results.length" class="bulk-rows">
       <li v-for="row in results" :key="row.id"><strong>{{ row.title }}</strong> <span class="record-id">#{{ row.id }}</span>
         <p :class="{ 'skip-reason': row.status === 'failed' }">{{ resultLabels[row.status] }} · {{ row.message }}</p>

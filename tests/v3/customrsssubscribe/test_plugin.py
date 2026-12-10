@@ -69,6 +69,46 @@ class PluginTests(unittest.TestCase):
             time.sleep(.005)
         self.assertEqual(self.plugin.post_message.call_count, count)
 
+    def test_history_task_name_reads_legacy_receipts_without_a_removal_preview(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        route = next((r for r in self.plugin.get_api() if r['path'] == '/history/{record_id}/task-name'), None)
+        self.assertIsNotNone(route, 'missing read-only history task name route')
+        self.assertEqual((route['methods'], route['auth']), (['GET'], 'bear'))
+        read_name = route['endpoint']
+        self.assertIs(inspect.signature(read_name).parameters['_user'].default.dependency,
+                      self.plugin_module.get_current_active_superuser)
+        feed = self.plugin._feeds[0]
+        store = self.plugin._store
+        item = store.prepare(feed, {'title': 'RSS 标题'}, 'https://example.test/dl?passkey=EXAMPLE')
+        digest = 'ab' * 20
+        store.finish(item, 'qb', digest, client_type='qbittorrent', added_at=None)
+        generation = self.plugin.history()['items'][0]['task_generation']
+        qb = Mock()
+        qb.torrents_info.return_value = [{'hash': digest.upper(), 'name': '下载器任务名称'}]
+        service = types.SimpleNamespace(name='qb', type='qbittorrent', config=types.SimpleNamespace(enabled=True),
+                                        instance=types.SimpleNamespace(qbc=qb))
+        with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
+            helper.return_value.get_service.side_effect = lambda name: service if name == 'qb' else None
+            self.assertEqual(read_name(item, generation), {'status': 'present', 'name': '下载器任务名称'})
+            # Even an old receipt can rule out a same-hash task added after this submission.
+            qb.torrents_info.return_value[0]['added_on'] = 4102444800
+            self.assertEqual(read_name(item, generation), {'status': 'missing'})
+            with self.assertRaises(self.http_error) as stale:
+                read_name(item, generation + 1)
+            self.assertEqual(stale.exception.status_code, 409)
+            with self.assertRaises(self.http_error) as absent:
+                read_name(item + 1, generation)
+            self.assertEqual(absent.exception.status_code, 404)
+            qb.torrents_info.side_effect = OSError('https://private.test/?passkey=EXAMPLE')
+            with self.assertRaises(self.http_error) as offline:
+                read_name(item, generation)
+            self.assertEqual(offline.exception.status_code, 502)
+            self.assertNotIn('EXAMPLE', str(offline.exception))
+            with store._connection() as db:
+                db.execute('UPDATE downloads SET task_removed_at=updated_at WHERE id=?', (item,))
+            self.assertEqual(read_name(item, generation), {'status': 'removed'})
+            self.assertEqual(qb.torrents_info.call_count, 3)
+
     def test_manual_removal_modes_forward_only_stored_identity_and_keep_record_on_failure(self):
         self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
         feed=self.plugin._feeds[0]
@@ -303,12 +343,13 @@ class PluginTests(unittest.TestCase):
                              ('/favorites/{favorite_id}','DELETE'), ('/favorites/{favorite_id}/redownload','POST')]:
             self.assertEqual((paths[path, method]['auth'], paths[path, method]['methods']), ('bear', [method]))
         feed = self.plugin._feeds[0]
-        url = 'magnet:?xt=urn:btih:' + 'd'*40
+        url = 'https://example.test/saved.torrent'
         store = self.plugin._store
         row = store.prepare(feed, {'title':'A saved film'}, url)
         store.finish(row, 'qb', 'd'*40)
         with patch.object(self.plugin_module.DownloaderAdapter, 'favorite_metainfo', return_value=b'fixture'):
             saved = self.plugin.add_favorite(row)
+            self.wait_for_cached(store, 1)
         fid = saved['favorite_id']
         self.assertEqual(self.plugin.history(kind='download')['items'][0]['favorite_id'], fid)
         self.plugin.delete_history(row)
@@ -325,6 +366,90 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(self.plugin.delete_favorite(fid)['success'])
         self.assertEqual(self.plugin.favorites()['total'],0)
         self.assertEqual(store.query()['total'],1)
+
+    def test_five_favorites_finish_while_first_cache_fetch_is_blocked(self):
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        rows = []
+        for i in range(5):
+            url = f'https://example.test/saved/{i}'
+            record = store.prepare(self.plugin._feeds[0], {}, url)
+            store.finish(record, 'qb', f'{i:040x}')
+            rows.append(record)
+        fetched = []
+        def fetch(item):
+            fetched.append(item['id'])
+            if len(fetched) == 1:
+                entered.set()
+                release.wait(5)
+            return b'cached'
+        def save_all():
+            for record in [*rows, rows[0]]:
+                self.plugin.add_favorite(record)
+            finished.set()
+        with patch.object(self.plugin_module.DownloaderAdapter, 'favorite_metainfo', side_effect=fetch):
+            with ThreadPoolExecutor(1) as pool:
+                call = pool.submit(save_all)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.assertTrue(finished.wait(1), 'a slow metainfo source blocked bookmark acknowledgements')
+                    saved = store.query_favorites()['items']
+                    self.assertEqual(len(saved), 5)
+                    self.assertEqual(len(fetched), 1)
+                    self.assertEqual({row['source_mode'] for row in saved}, {'link'})
+                    deleted = next(row['id'] for row in saved if row['history_id'] == rows[2])
+                    self.plugin.delete_favorite(deleted)
+                finally:
+                    release.set()
+                call.result(3)
+            self.wait_for_cached(store, 4)
+            self.assertEqual(len(fetched), 4)
+            self.assertNotIn(deleted, fetched)
+
+    def test_pending_cache_survives_reload_and_failed_source_keeps_original_link(self):
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        self.plugin.stop_service()
+        rows = []
+        for i in range(3):
+            row = store.prepare(self.plugin._feeds[0], {}, f'https://example.test/pending/{i}')
+            store.finish(row, 'qb', f'{i:040x}')
+            rows.append(store.add_favorite(row)['id'])
+        calls = []
+        def fetch(item):
+            calls.append(item['id'])
+            if item['id'] == rows[0]:
+                raise OSError('fixture')
+            return b'cached'
+        with patch.object(self.plugin_module.DownloaderAdapter, 'favorite_metainfo', side_effect=fetch):
+            self.plugin.init_plugin({'feeds': self.feeds})
+            self.wait_for_cached(store, 2)
+        self.assertEqual(calls, rows)
+        self.assertIsNone(store.next_favorite_to_cache())
+        self.assertEqual({item['id']: item['source_mode'] for item in store.query_favorites()['items']},
+                         {rows[0]: 'link', rows[1]: 'cached', rows[2]: 'cached'})
+
+    def test_cache_recovers_bookmark_committed_by_a_stopped_instance(self):
+        self.plugin.init_plugin({'feeds': self.feeds})
+        old_store = self.plugin._store
+        row = old_store.prepare(self.plugin._feeds[0], {}, 'https://example.test/late')
+        old_store.finish(row, 'qb', 'd' * 40)
+        self.plugin.stop_service()
+        with patch.object(self.plugin_module.FavoriteCache, 'RESCAN_SECONDS', .05, create=True), patch.object(
+                self.plugin_module.DownloaderAdapter, 'favorite_metainfo', return_value=b'fixture'):
+            self.plugin.init_plugin({'feeds': self.feeds})
+            # An old request commits after the new worker checked its startup queue.
+            old_store.add_favorite(row)
+            self.wait_for_cached(old_store, 1)
+
+    def wait_for_cached(self, store, count):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if sum(row['has_metainfo'] for row in store.query_favorites()['items']) == count:
+                return
+            time.sleep(.01)
+        self.fail('favorite cache did not finish')
 
     def test_refresh_limit_blocks_whole_batch_and_notifies_once_until_recovered(self):
         config = {'enabled': True, 'notify': True, 'feeds': [dict(self.feeds[0], max_new_per_refresh=10)]}

@@ -96,7 +96,7 @@
 
 ## 收藏和重新下载
 
-在详情页的下载记录旁点击「收藏」。收藏会保存当时的下载器、目录、分类及标签。删除历史、移除下载任务或条目从 RSS 消失后，仍可在「收藏」中手动重新下载。插件优先保留哈希匹配的种子文件，无法缓存时沿用原始下载链接；链接已过期且无种子副本时会提示失败。重新下载会核对种子哈希，下载器中已存在相同任务时沿用原任务。取消收藏只移除该收藏。
+在详情页的下载记录旁点击「收藏」。收藏会保存当时的下载器、目录、分类及标签。删除历史、移除下载任务或条目从 RSS 消失后，仍可在「收藏」中手动重新下载。收藏写入后立即显示成功。插件在后台逐条缓存哈希匹配的种子文件，重新下载时优先使用已缓存的副本。缓存尚未完成或获取失败时使用原始下载链接。链接已过期且无种子副本时会提示失败。重新下载会核对种子哈希，下载器中已存在相同任务时沿用原任务。取消收藏只移除该收藏。
 
 ## 查询历史
 
@@ -104,7 +104,7 @@
 
 勾选条目可批量操作。「全选本页」勾选当前页，翻页会保留已选条目。更改筛选条件、每页条数或切换「运行历史」「收藏」会清空选择。
 
-运行历史可批量收藏、取消收藏或删除。批量删除默认仅删所选记录。同一种子还有其他提交记录时，后续订阅仍会去重。需要一并移除任务或文件时，请在确认窗口核对范围和旧任务的信息。收藏页可批量取消收藏或重新下载。操作结束后可查看每条结果，失败条目仍保持勾选。
+运行历史可批量收藏、取消收藏或删除。批量删除默认仅删所选记录。同一种子还有其他提交记录时，后续订阅仍会去重。需要一并移除任务或文件时，请在确认窗口核对范围和旧任务的信息。收藏页可批量取消收藏或重新下载。执行中会显示当前条目的名称。操作结束后可查看每条结果，失败条目仍保持勾选。展开运行历史中的一条记录，可以查看原下载器中对应任务的实际名称。
 
 有可识别的同站种子详情地址时，点击「种子详情」即可在新标签页打开 PT 站点。旧记录可从含种子编号的链接补全，只有签名或磁力地址的记录需等待 RSS 再次提供可识别的详情地址。
 
@@ -121,6 +121,7 @@ POST /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}/redownload
 DELETE /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}/selected?mode=record&generation={task_generation}
+GET /api/v1/plugin/CustomRssSubscribe/history/{record_id}/task-name?generation={task_generation}
 GET /api/v1/plugin/CustomRssSubscribe/history/{record_id}/task?generation={task_generation}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task&generation={task_generation}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task_files&generation={task_generation}

@@ -232,6 +232,13 @@ class FavoritesTests(unittest.TestCase):
         self.assertEqual(self.store.query(status='removed')['total'], 0)
         self.assertEqual(self.store.query(status='success')['total'], 1)
 
+    def test_old_inflight_cache_write_does_not_leave_a_bookmark_blocking_the_queue(self):
+        fid = self.bookmark()
+        # A request that started before upgrade used the previous UPDATE, which only wrote the bytes.
+        with self.store._connection() as db:
+            db.execute("UPDATE rss_favorites SET metainfo=? WHERE id=?", (b'old cache', fid))
+        self.assertIsNone(self.store.next_favorite_to_cache())
+
     def test_source_mode_identifies_cached_magnet_and_signed_link_without_urls(self):
         fid = self.bookmark()
         self.assertEqual(self.store.query_favorites()['items'][0]['source_mode'], 'link')

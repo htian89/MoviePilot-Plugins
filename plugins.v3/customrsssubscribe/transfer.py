@@ -93,7 +93,7 @@ class TransferClient:
         self.services = service_helper
 
     def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False, manual=False,
-                service_key=None):
+                service_key=None, name_only=False, client_type=None):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -111,27 +111,31 @@ class TransferClient:
                 if downloader_service_key(service) != service_key:
                     raise ManualRemovalConflict('历史记录中的下载器连接与当前配置不符')
             kind = service.type
+            if client_type is not None and kind != client_type:
+                raise ManualRemovalConflict('历史记录中的下载器类型与当前配置不符')
             if kind == 'qbittorrent':
                 client = service.instance.qbc
-                options = {'requests_args': {'timeout': 2}} if statistics or manual else {}
+                options = {'requests_args': {'timeout': 2}} if statistics or manual or name_only else {}
                 rows = client.torrents_info(torrent_hashes=query, **options)
             elif kind == 'transmission':
                 client = service.instance.trc
                 fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
                           else ['hashString', 'status', 'error', 'percentDone'])
+                if name_only:
+                    fields = ['hashString', 'name', 'addedDate']
                 if manual:
                     fields = ['hashString', 'addedDate', 'id', 'name', 'downloadDir']
                 if expiry:
                     fields.extend(['addedDate', 'doneDate'])
                 if content:
                     fields.extend(['addedDate', 'downloadDir', 'name'])
-                options = {'timeout': 2} if statistics or manual else {}
+                options = {'timeout': 2} if statistics or manual or name_only else {}
                 rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
                 raise ValueError
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
                 raise ValueError
-            if manual and len(rows) > 1:
+            if (manual or name_only) and len(rows) > 1:
                 raise ManualRemovalConflict('下载器返回了多个候选任务，无法确认要移除的任务')
             matched = {}
             for row in rows:
@@ -139,7 +143,7 @@ class TransferClient:
                     task_hash = row['hash'].lower()
                     v1, v2 = (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()
                     aliases = {task_hash, v1, v2}
-                    if manual:
+                    if manual or name_only:
                         # For pure v2 torrents qB's action key can be just a 40-character prefix.
                         declared = {alias for alias in (v1, v2) if alias.strip('0')}
                         if declared:
@@ -171,7 +175,7 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    if expiry or content:
+                    if expiry or content or name_only:
                         info = row
                     elif statistics:
                         info = _statistics(kind, row)
@@ -183,6 +187,41 @@ class TransferClient:
             raise
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+
+    def history_task_name(self, downloader, digest, *, added_at=None, client_type=None, service_key=None, submitted_at=None):
+        """Read the live display name without requiring a deletion receipt or a save path."""
+        digest = digest.strip().lower() if isinstance(digest, str) else ''
+        if not _HASH.fullmatch(digest) or not isinstance(downloader, str) or not downloader.strip():
+            return {'status': 'unavailable'}
+        try:
+            service, _, matched = self._lookup(downloader, [digest], name_only=True,
+                                               client_type=client_type, service_key=service_key)
+        except ManualRemovalConflict:
+            return {'status': 'unavailable'}
+        if digest not in matched:
+            return {'status': 'missing'}
+        _, row = matched[digest]
+        if row is None:
+            # A matching v2 prefix alone cannot identify a task.
+            return {'status': 'unavailable'}
+        if service.type == 'qbittorrent':
+            name, live_added = row.get('name'), row.get('added_on')
+        else:
+            name, live_added = row.fields.get('name'), row.fields.get('addedDate')
+        if added_at is not None:
+            if type(live_added) is not int or live_added <= 0:
+                return {'status': 'unavailable'}
+            if live_added != added_at:
+                return {'status': 'missing'}
+        elif submitted_at and type(live_added) is int and live_added > 0:
+            try:
+                if live_added > _submission_second(submitted_at):
+                    return {'status': 'missing'}
+            except ManualRemovalConflict:
+                pass  # Legacy records can lack a usable submission time.
+        if not isinstance(name, str) or not name.strip() or re.search(r'\w+://|magnet:\?|[?&][^\s&=]+=|[\r\n]', name, re.I):
+            return {'status': 'unavailable'}
+        return {'status': 'present', 'name': name}
 
     @staticmethod
     def _expiry_state(kind, row, expected_added, cutoff, client_type):

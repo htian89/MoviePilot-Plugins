@@ -110,3 +110,23 @@ test('bulk redownload skips unverifiable hashes, records uncertain results, and 
   assert.match(results[2].message, /复用/)
   assert.doesNotMatch(JSON.stringify(results), /LEAK/)
 })
+
+test('the running item follows the pending request and excludes skipped rows', async () => {
+  const items = [history(6), history(1, {task_generation: null}), history(4)]
+  const entries = plan(items, 'delete')
+  const events = []
+  let releaseFirst
+  const gate = new Promise(resolve => { releaseFirst = resolve })
+  const work = bulk.runBulkAction({
+    api: { async delete() { await gate; return { success: true, deleted: 1 } } },
+    pluginId: 'RSS', view: 'history', action: 'delete', mode: 'record', entries, stopped: () => false,
+    onStart: item => events.push(['start', item.id, item.title]),
+    onResult: row => events.push(['end', row.id, row.status]),
+  })
+  try { assert.deepEqual(events, [['start', 6, '节目 6']]) }
+  finally { releaseFirst(); await work }
+  assert.deepEqual(events, [
+    ['start', 6, '节目 6'], ['end', 6, 'success'], ['end', 1, 'skipped'],
+    ['start', 4, '节目 4'], ['end', 4, 'success'],
+  ])
+})

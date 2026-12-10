@@ -29,6 +29,64 @@ class TransferTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {'rss_transfer_test.engine': ENGINE}))
         self.client = module.TransferClient(SimpleNamespace(get_service=lambda name: services[name]))
 
+    def test_history_name_uses_the_original_client_and_full_hash_without_removal_evidence(self):
+        v2 = 'a' * 40 + 'b' * 24
+        self.qb.torrents_info.return_value = [
+            {'hash': v2[:40], 'infohash_v2': v2, 'name': '下载器已重命名'}]
+        read_name = getattr(self.client, 'history_task_name', None)
+        self.assertTrue(callable(read_name), 'missing read-only name lookup')
+        self.assertEqual(read_name('qb', v2.upper()), {'status': 'present', 'name': '下载器已重命名'})
+        self.qb.torrents_info.assert_called_once_with(torrent_hashes=[v2[:40]], requests_args={'timeout': 2})
+        self.assertNotEqual(read_name('qb', v2[:40]).get('status'), 'present')
+        self.qb.torrents_info.return_value[0]['infohash_v2'] = v2[:40] + 'c' * 24
+        self.assertNotEqual(read_name('qb', v2).get('status'), 'present')
+        # Transmission can reassign numeric IDs. The current row must match the complete hash.
+        task = SimpleNamespace(id=1, hash_string=v2.upper(), fields={'name': '当前任务'})
+        self.tr.get_torrents.return_value = [task]
+        self.assertEqual(read_name('tr', v2), {'status': 'present', 'name': '当前任务'})
+        self.assertEqual(self.tr.get_torrents.call_args.kwargs['ids'], [v2[:40]])
+        task.hash_string = v2[:40] + 'f' * 24
+        self.assertNotEqual(read_name('tr', v2)['status'], 'present')
+        self.tr.remove_torrent.assert_not_called()
+        self.qb._request.assert_not_called()
+
+    def test_history_name_distinguishes_a_later_replacement_from_an_old_task(self):
+        digest = 'b' * 40
+        row = {'hash': digest, 'added_on': 121, 'name': '正在下载'}
+        self.qb.torrents_info.return_value = [row]
+        # This record has no creation receipt. The recorded submission still predates a replacement.
+        saved = '1970-01-01T00:02:00.900000+00:00'
+        read_name = self.client.history_task_name
+        self.assertEqual(read_name('qb', digest, submitted_at=saved), {'status': 'missing'})
+        for birth in (119, 120, None):
+            row['added_on'] = birth
+            self.assertEqual(read_name('qb', digest, submitted_at=saved), {'status': 'present', 'name': '正在下载'})
+        # When a birth was recorded, only return a live name with matching evidence.
+        for birth in (None, 0, False):
+            row['added_on'] = birth
+            self.assertEqual(read_name('qb', digest, added_at=120), {'status': 'unavailable'})
+
+    def test_history_name_checks_available_identity_and_does_not_expose_private_text(self):
+        read_name = getattr(self.client, 'history_task_name', None)
+        self.assertTrue(callable(read_name), 'missing read-only name lookup')
+        digest = 'e' * 40
+        row = {'hash': digest, 'name': '电影', 'added_on': 123}
+        self.qb.torrents_info.return_value = [row]
+        self.assertEqual(read_name('qb', 'bad'), {'status': 'unavailable'})
+        self.assertEqual(read_name('qb', digest, service_key='other-daemon'), {'status': 'unavailable'})
+        self.assertEqual(read_name('qb', digest, client_type='transmission'), {'status': 'unavailable'})
+        self.qb.torrents_info.assert_not_called()
+        self.assertNotEqual(read_name('qb', digest, added_at=122)['status'], 'present')
+        for unsafe in ('', ' ', None, 'magnet:?xt=private', 'movie https://tracker.test/path?passkey=secret'):
+            row['name'] = unsafe
+            self.assertEqual(read_name('qb', digest), {'status': 'unavailable'})
+        self.qb.torrents_info.return_value = []
+        self.assertEqual(read_name('qb', digest), {'status': 'missing'})
+        self.qb.torrents_info.side_effect = OSError('https://private.test/?token=EXAMPLE')
+        with self.assertRaises(RuntimeError) as error:
+            read_name('qb', digest)
+        self.assertNotIn('EXAMPLE', str(error.exception))
+
     def test_preview_binds_the_preexisting_qb_task_the_admin_sees(self):
         digest = 'a' * 40
         evidence = dict(submitted_at='1970-01-01T00:10:00+00:00', started_at='1970-01-01T00:09:55+00:00')

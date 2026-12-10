@@ -1,9 +1,13 @@
+import asyncio
+from contextlib import asynccontextmanager
+import gzip
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import types
 import unittest
+import zlib
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -79,6 +83,134 @@ class Transmission:
         assert ids == 42
         self.rows[0].labels = labels
         self.changed.append(labels)
+
+
+class FavoriteStreamTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_downloader()
+        self.responses = []
+        self.requests = []
+        self.open_clients = 0
+        self.closed_streams = 0
+        self.site = types.SimpleNamespace(url='https://rss.example', cookie='sid=fixture', ua='fixture browser')
+        self.favorite = {'url': 'https://rss.example/a', 'feed_url': 'https://rss.example/feed',
+                         'proxy': True, 'torrent_hash': HASH}
+        case = self
+
+        class Network:
+            @staticmethod
+            @asynccontextmanager
+            async def create_sdk_client(**options):
+                case.open_clients += 1
+                try:
+                    yield options
+                finally:
+                    case.open_clients -= 1
+
+            def __init__(self, *, client, **options):
+                self.client = client
+                self.options = options
+
+            def update_headers(self, headers):
+                self.options.setdefault('headers', {}).update(headers)
+
+            @asynccontextmanager
+            async def get_stream(self, url, *, follow_redirects, raise_exception):
+                case.requests.append((url, self.client, self.options, follow_redirects))
+                response = case.responses.pop(0)
+                try:
+                    yield response
+                finally:
+                    case.closed_streams += 1
+
+        self.enterContext(patch.dict(sys.modules, {
+            'app.db.oper.site': types.SimpleNamespace(SiteOper=lambda: types.SimpleNamespace(
+                get_by_domain=lambda domain: self.site)),
+            'app.sdk.config': types.SimpleNamespace(settings=types.SimpleNamespace(
+                PROXY={'http': 'http://proxy.example', 'https': 'http://proxy.example'})),
+            'app.sdk.network': types.SimpleNamespace(AsyncRequestUtils=Network),
+        }))
+
+    def response(self, chunks=(), *, status=200, headers=None, delay=0):
+        response = types.SimpleNamespace(status_code=status, headers=headers or {}, reads=0)
+
+        async def aiter_raw(chunk_size):
+            for chunk in chunks:
+                if delay:
+                    await asyncio.sleep(delay)
+                response.reads += 1
+                yield chunk
+
+        response.aiter_raw = aiter_raw
+        self.responses.append(response)
+        return response
+
+    def fetch(self):
+        return self.module.DownloaderAdapter(None, hash_content=lambda content: HASH).favorite_metainfo(self.favorite)
+
+    def test_redirects_keep_credentials_only_on_initial_same_origin_chain(self):
+        self.response(status=302, headers={'Location': '/b'})
+        self.response(status=307, headers={'Location': 'https://cdn.example/c'})
+        self.response(status=303, headers={'Location': 'https://rss.example/back'})
+        self.response([b'torr', b'ent'])
+        self.assertEqual(self.fetch(), b'torrent')
+        self.assertEqual([r[0] for r in self.requests], ['https://rss.example/a', 'https://rss.example/b',
+                                                        'https://cdn.example/c', 'https://rss.example/back'])
+        self.assertEqual([r[2].get('cookies') for r in self.requests], ['sid=fixture', 'sid=fixture', None, None])
+        self.assertEqual([r[2].get('ua') for r in self.requests], ['fixture browser', 'fixture browser', None, None])
+        self.assertTrue(all(not r[3] for r in self.requests))
+        self.assertTrue(all(r[2]['headers'].get('Accept-Encoding') == 'identity' for r in self.requests))
+        self.assertTrue(all(r[1]['proxy'] == 'http://proxy.example' and r[1]['timeout'] == 30
+                            for r in self.requests))
+        self.assertEqual((self.closed_streams, self.open_clients), (4, 0))
+
+    def test_rejects_declared_or_streamed_oversize_without_reading_the_rest(self):
+        limit = 20 * 1024 * 1024
+        chunk = b'x' * 65536
+        advertised = self.response([chunk], headers={'Content-Length': str(limit + 1)})
+        streamed = self.response([chunk] * (limit // len(chunk)) + [b'x', b'unread'])
+        self.assertIsNone(self.fetch())
+        self.assertIsNone(self.fetch())
+        self.assertEqual(advertised.reads, 0)
+        self.assertEqual(streamed.reads, limit // len(chunk) + 1)
+        self.assertEqual((self.closed_streams, self.open_clients), (2, 0))
+
+    def test_total_deadline_cancels_a_continuously_active_stream_and_releases_connection(self):
+        with patch.object(self.module, '_FAVORITE_FETCH_TIMEOUT', 0.05, create=True):
+            slow = self.response([b'x'] * 100, delay=0.005)
+            self.assertIsNone(self.fetch())
+            self.assertGreater(slow.reads, 0)
+            self.assertLess(slow.reads, 100)
+        self.assertEqual((self.closed_streams, self.open_clients), (1, 0))
+        self.response([b'next torrent'])
+        self.assertEqual(self.fetch(), b'next torrent')
+
+    def test_reads_verified_gzip_and_deflate_streams(self):
+        for encoding, body in (('gzip', gzip.compress(b'tor') + gzip.compress(b'rent')),
+                               ('deflate', zlib.compress(b'torrent')),
+                               ('deflate', zlib.compress(b'torrent', wbits=-zlib.MAX_WBITS))):
+            with self.subTest(encoding=encoding, body=body):
+                self.response([body[:2], body[2:]], headers={'Content-Encoding': encoding})
+                self.assertEqual(self.fetch(), b'torrent')
+
+    def test_raw_deflate_flushes_final_bytes_buffered_by_the_decoder(self):
+        plain = b'x' * 65537
+        self.response([zlib.compress(plain, wbits=-zlib.MAX_WBITS)], headers={'Content-Encoding': 'deflate'})
+        self.assertEqual(self.fetch(), plain)
+
+    def test_rejects_compressed_expansion_before_fetching_more_bytes(self):
+        plain = b'x' * (20 * 1024 * 1024 + 1)
+        for encoding, body in [('gzip', gzip.compress(plain)), ('deflate', zlib.compress(plain))]:
+            with self.subTest(encoding=encoding):
+                response = self.response([body, b'unread'], headers={'Content-Encoding': encoding})
+                self.assertIsNone(self.fetch())
+                self.assertEqual(response.reads, 1)
+                self.assertEqual(self.open_clients, 0)
+
+    def test_truncated_compressed_file_is_not_cached(self):
+        self.response([gzip.compress(b'torrent')[:-4]], headers={'Content-Encoding': 'gzip'})
+        self.assertIsNone(self.fetch())
+        self.assertEqual(self.closed_streams, 1)
 
 
 class AdapterTests(unittest.TestCase):

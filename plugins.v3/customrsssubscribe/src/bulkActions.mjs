@@ -127,13 +127,14 @@ function failureMessage(error, action, mode) {
   return '操作未能确认，请刷新后重试。'
 }
 
-export async function runBulkAction({ api, pluginId, view, action, mode, entries, stopped, onResult }) {
+export async function runBulkAction({ api, pluginId, view, action, mode, entries, stopped, onStart, onResult }) {
   for (const entry of entries) {
     let result
     if (stopped()) result = skipped('已停止，未发送请求。')
     else if (entry.status === 'skipped') result = entry
     else if (entry.status === 'preview' || (entry.status === 'review' && !confirmed(entry))) result = skipped('尚未核对确认该任务。')
     else {
+      onStart?.(entry.item)
       try {
         result = await mutate(api, pluginId, view, action, mode, entry)
       } catch (error) {
