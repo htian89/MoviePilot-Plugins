@@ -26,7 +26,8 @@ class TransferMonitorTests(unittest.TestCase):
         self.state = 'error'
         self.repairs = []
         self.client = types.SimpleNamespace(inspect=self.inspect, recover=lambda n, h, **kwargs: self.repairs.append((n, h)))
-        self.monitor = TransferMonitor(self.store, self.client)
+        self.logs = []
+        self.monitor = TransferMonitor(self.store, self.client, log=lambda f, m, **kwargs: self.logs.append(m))
         self.monitor.configure([self.feed])
         row = self.store.prepare(self.feed, {'title': 'file'}, 'https://example.test/t.torrent')
         self.store.finish(row, 'Qb', H)
@@ -39,7 +40,8 @@ class TransferMonitorTests(unittest.TestCase):
         self.monitor.scan(self.feed)
 
     def issue(self):
-        return next(i for i in self.store.query()['items'] if i['kind'] == 'transfer')
+        with self.store._connection() as db:
+            return db.execute("SELECT * FROM downloads WHERE kind='transfer'").fetchone()
 
     def due(self):
         with self.store._connection() as db:
@@ -83,8 +85,8 @@ class TransferMonitorTests(unittest.TestCase):
         self.client.remove_missing.assert_called_once()
         record = next(r for r in self.store.query()['items'] if r['title']=='owned')
         self.assertEqual(record['status'], 'success')
-        self.assertIn('移除', record['message'])
-        self.assertEqual(self.store.query(status='removed')['items'][0]['id'], record['id'])
+        self.assertTrue(any('移除下载任务' in m for m in self.logs))
+
         self.assertEqual(engine.refresh(feed)['duplicate'], 1)
 
     def test_lost_cleanup_response_keeps_history_and_records_uncertainty(self):
@@ -107,7 +109,7 @@ class TransferMonitorTests(unittest.TestCase):
             self.monitor.clean_missing(feed, now=220)
         self.monitor.clean_missing(feed, now=280)
         record = next(r for r in self.store.query()['items'] if r['title']=='lost reply')
-        self.assertIn('自动移除结果待确认',record['message'])
+        self.assertTrue(any('自动移除结果待确认' in m for m in self.logs))
         self.assertIsNone(record['task_removed_at'])
         self.assertEqual(engine.refresh(feed)['duplicate'],1)
 
@@ -139,7 +141,7 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertEqual(args[:3], ('Qb', 'b'*40, 100))
         owned = next(r for r in self.store.query()['items'] if r['title'] == 'owned')
         self.assertEqual(owned['status'], 'success')
-        self.assertIn('保留', owned['message'])
+        self.assertTrue(any('下载文件已保留' in m for m in self.logs))
         self.assertIsNone(self.store.prepare(feed, item, url))
 
     def test_disabling_expiry_while_submitting_does_not_enroll_the_receipt(self):
@@ -161,7 +163,6 @@ class TransferMonitorTests(unittest.TestCase):
         issue = self.issue()
         self.assertEqual((issue['status'], issue['attempts'], issue['retry_count']), ('failed', 1, 1))
         self.assertTrue(issue['next_retry_at'])
-        self.assertEqual(len(issue['attempt_log']), 1)
         self.assertEqual(self.repairs, [])
         self.due()
         with ThreadPoolExecutor(4) as workers:
@@ -171,25 +172,27 @@ class TransferMonitorTests(unittest.TestCase):
         self.scan()
         self.state = 'active'
         self.scan()
-        recovered = self.issue()
-        self.assertEqual((recovered['status'], recovered['attempts']), ('success', 2))
-        self.assertFalse(recovered['next_retry_at'])
-        self.assertEqual(len(recovered['attempt_log']), 1)
+        self.assertIsNone(self.issue())
+        for expected in ('出错', '校验', '恢复'):
+            self.assertTrue(any(expected in m for m in self.logs), (expected, self.logs))
         self.assertIsNone(self.store.prepare(self.feed, {'title':'again'}, 'https://example.test/t.torrent'))
-        self.assertEqual(self.store.query()['total'], 2)
+        self.assertEqual(self.store.query()['total'], 1)
 
-    def test_delete_from_transfer_history_removes_closed_open_and_completed_state(self):
+    def test_delete_from_submission_history_removes_working_and_completed_state(self):
         self.scan()
         self.state = 'active'
         self.scan()
-        closed = self.issue()
+        submission, = self.store.query()['items']
+        self.assertIsNone(self.issue())
         self.state = 'error'
         self.scan()
         self.state = 'done'
         self.scan()
-        self.assertEqual(self.store.delete_history(closed['id']), 3)
+        self.assertIsNone(self.issue())
+        self.assertTrue(any('完成' in message for message in self.logs))
+        self.assertEqual(self.store.delete_history(submission['id']), 1)
         with self.store._connection() as db:
-            for table in ('downloads', 'completed_transfers', 'download_failures'):
+            for table in ('downloads', 'completed_transfers'):
                 self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         self.assertEqual(self.repairs, [])
 
@@ -199,7 +202,7 @@ class TransferMonitorTests(unittest.TestCase):
         task, = self.store.query()['items']
         def stale_result(name, hashes):
             self.store.delete_history(task['id'])
-            new = self.store.prepare(self.feed, {'title': 'Again'}, task['url'])
+            new = self.store.prepare(self.feed, {'title': 'Again'}, 'https://example.test/t.torrent')
             self.store.finish(new, name, H)
             return {H: ('error', 'Old snapshot')}
         self.client.inspect = stale_result
@@ -208,27 +211,30 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertEqual(new['title'], 'Again')
         self.assertFalse(self.repairs)
 
-    def test_delete_is_busy_only_during_recovery_rpc(self):
+    def test_delete_is_busy_during_recovery_rpc_even_after_issue_resolves(self):
         from _rss_monitor_test.engine import HistoryBusy
         self.scan()
-        issue = self.issue()
+        task, = self.store.query()['items']
         self.due()
         busy = []
         def recover(*args, **kwargs):
+            self.state = 'active'
+            self.scan()
+            self.assertIsNone(self.issue())
             try:
-                self.store.delete_history(issue['id'])
+                self.store.delete_history(task['id'])
             except HistoryBusy:
                 busy.append(True)
         self.client.recover = recover
         self.scan()
         self.assertEqual(busy, [True])
-        self.assertEqual(self.store.delete_history(issue['id']), 2)
+        self.assertEqual(self.store.delete_history(task['id']), 1)
 
     def test_exhausted_error_is_not_reopened_or_reissued(self):
         events = []
 
         def on_event(feed, event, title, detail, downloader, *, record_id):
-            events.append((feed, event, title, detail, downloader, len(self.issue()['attempt_log'])))
+            events.append((feed, event, title, detail, downloader, self.issue()['attempts']))
 
         self.monitor = type(self.monitor)(self.store, self.client, on_event=on_event)
         self.feed = dict(self.feed, downloader='Replacement')
@@ -244,7 +250,6 @@ class TransferMonitorTests(unittest.TestCase):
         entry = self.issue()
         self.assertEqual((entry['attempts'], entry['status']), (2, 'failed'))
         self.assertFalse(entry['next_retry_at'])
-        self.assertEqual(len(entry['attempt_log']), 2)
         self.assertEqual(len(self.repairs), 1)
         self.assertEqual(events, [
             (self.feed, '下载任务出错', 'file', '下载器报告本地文件错误', 'Qb', 1),
@@ -258,12 +263,13 @@ class TransferMonitorTests(unittest.TestCase):
         self.assertFalse(self.issue()['next_retry_at'])
         self.state = 'paused'
         self.scan()
-        self.assertIn('暂停', self.issue()['message'])
+        self.assertIsNone(self.issue())
+        self.assertTrue(any('暂停' in message for message in self.logs))
         self.state = 'missing'
         self.scan()
         self.state = 'error'
         self.scan()
-        self.assertEqual(self.store.query()['total'], 2)
+        self.assertEqual(self.store.query()['total'], 1)
         self.assertFalse(self.repairs)
 
     def test_disabling_or_changing_source_cancels_due_repair(self):

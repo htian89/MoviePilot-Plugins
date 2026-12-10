@@ -162,7 +162,7 @@ class PluginTests(unittest.TestCase):
         self.plugin._fetch = lambda _: [{'title':'Reused','link':'https://site.test/reuse'}]
         engine = sys.modules[self.plugin_module.__name__ + '.engine']
         self.plugin._submit = lambda *a: engine.ExistingTask('tr', '4' * 40)
-        self.assertEqual(self.plugin.refresh_feed('third')['downloaded'], 1)
+        self.assertEqual(self.plugin.refresh_feed('third')['duplicate'], 1)
         self.assertEqual(self.plugin.post_message.call_count, 1)
         self.plugin._fetch = lambda _: [{'title':'Ambiguous','link':'https://site.test/uncertain'}]
         self.plugin._submit = Mock(side_effect=RuntimeError('arbitrary private text'))
@@ -184,7 +184,9 @@ class PluginTests(unittest.TestCase):
         self.plugin.retry_pending()
         self.assertEqual(self.plugin.refresh_feed('first')['duplicate'], 1)
         item, = self.plugin.history()['items']
-        self.assertEqual((item['status'], item['attempts']), ('success', 2))
+        self.assertEqual(item['status'], 'success')
+        with self.plugin._store._connection() as db:
+            self.assertEqual(db.execute('SELECT attempts FROM downloads WHERE id=?', (item['id'],)).fetchone()[0], 2)
         self.assertEqual(self.plugin._submit.call_count, 2)
         self.wait_for_messages(2)
         self.assertIn('新增下载', self.plugin.post_message.call_args.kwargs['title'])
@@ -421,6 +423,39 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result['seen'],0)
         self.assertEqual(seen,['second'])
 
+    def test_scheduler_logs_failures_skips_and_reuse_without_exposing_feed_secrets(self):
+        feed = dict(self.feeds[0], id='Cookie: session=private', name='Authorization: Bearer private',
+                    url='https://example.test/?passkey=private', blacklist=['blocked'], retry_count=0)
+        self.plugin.post_message = Mock()
+        self.plugin.init_plugin({'enabled': True, 'notify': False, 'feeds': [feed]})
+        log = Mock()
+        self.plugin._fetch = lambda _: None
+        def run():
+            return self.plugin.refresh_feed(feed['id'])
+        from _customrss_plugin_test.engine import ExistingTask
+        with patch.object(self.plugin_module, 'logger', log):
+            self.assertEqual(run()['fetch_failed'], 1)
+            self.plugin._fetch = lambda _: [
+                {'title': f'{title} private', 'link': f'https://site.test/{title}?token=private'}
+                for title in ('existing', 'refused', 'unknown', 'blocked')
+            ] + [None]
+            self.plugin._submit = Mock(side_effect=[ExistingTask('qb', '1'*40),
+                self.plugin_module.SubmissionRejected('private'), TimeoutError('private')])
+            result = run()
+            self.assertEqual((result['duplicate'], result['failed'], result['uncertain'],
+                              result['filtered'], result['invalid']), (1, 1, 1, 1, 1))
+            self.assertEqual(result['downloaded'], 0)
+            feed['max_new_per_refresh'] = 1
+            self.plugin.init_plugin({'enabled': True, 'notify': False, 'feeds': [feed]})
+            self.plugin._fetch = lambda _: [{'title': 'private', 'link': f'https://site.test/new{i}'} for i in range(2)]
+            self.assertEqual(run()['held'], 2)
+        self.plugin.post_message.assert_not_called()
+        output = str(log.method_calls)
+        for event in ('过期', '读取已恢复', '复用', '下载提交失败', '提交结果待确认', '过滤=1', '无效=1', '整批暂缓'):
+            self.assertIn(event, output)
+        for secret in ('private', 'site.test', 'example.test', 'Authorization', 'Cookie:'):
+            self.assertNotIn(secret, output)
+
     def test_host_rss_error_is_reported_as_fetch_failure(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         helper = types.SimpleNamespace(parse=lambda *args, **kwargs: False)
@@ -438,21 +473,21 @@ class PluginTests(unittest.TestCase):
         self.plugin._fetch = read
         self.plugin._submit = lambda *args: ('qb', 'a' * 40)
         self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
-        entry, = self.plugin.history(status='failed')['items']
-        self.assertEqual((entry['kind'], entry['attempts'], entry['retry_count']), ('feed', 1, 1))
-        self.assertTrue(entry['next_retry_at'])
-        self.assertNotIn('private signed URL', str(entry))
+        self.assertEqual(self.plugin.history(status='failed')['total'], 0)
+        with self.plugin._store._connection() as db:
+            entry = db.execute("SELECT * FROM rss_reads WHERE feed_id='first'").fetchone()
+            self.assertEqual((entry['attempts'], entry['retry_count']), (1, 1))
+            self.assertTrue(entry['next_retry_at'])
         self.plugin.refresh_feed('first')
         self.plugin.retry_pending()
         self.assertEqual(fetched, ['first'])
         with closing(sqlite3.connect(self.plugin._store.path)) as db, db:
-            db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE id=?", (entry['id'],))
+            db.execute("UPDATE rss_reads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE feed_id='first'")
         self.plugin.retry_pending()
         history = self.plugin.history()['items']
-        self.assertEqual([(r['kind'], r['status']) for r in history], [('download', 'success'), ('feed', 'success')])
-        recovered = history[1]
-        self.assertEqual((recovered['attempts'], len(recovered['attempt_log'])), (2, 1))
-        self.assertIsNone(recovered['next_retry_at'])
+        self.assertEqual([(r['kind'], r['status']) for r in history], [('download', 'success')])
+        with self.plugin._store._connection() as db:
+            self.assertEqual(tuple(db.execute("SELECT attempts,failure_streak,next_retry_at FROM rss_reads WHERE feed_id='first'").fetchone()), (0, 0, None))
         self.plugin.retry_pending()
         self.assertEqual(fetched, ['first', 'first'])
 
@@ -460,30 +495,30 @@ class PluginTests(unittest.TestCase):
         self.plugin.init_plugin({'enabled': True, 'feeds': [dict(self.feeds[0], retry_count=0)]})
         self.plugin._fetch = lambda feed: None
         self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
-        item, = self.plugin.history()['items']
-        self.assertIn('过期', item['message'])
-        self.assertFalse(item['next_retry_at'])
+        self.assertEqual(self.plugin.history()['total'], 0)
+        with self.plugin._store._connection() as db:
+            self.assertIsNone(db.execute("SELECT next_retry_at FROM rss_reads WHERE feed_id='first'").fetchone()[0])
         self.assertEqual(len(self.plugin.get_service()), 2)
         self.plugin._fetch = lambda feed: []
         self.plugin.retry_pending()
-        self.assertEqual(self.plugin.history()['total'], 1)
+        self.assertEqual(self.plugin.history()['total'], 0)
         result = self.plugin.refresh_feed('first')
         self.assertEqual(result['fetch_failed'], 0)
-        self.assertEqual(self.plugin.history()['total'], 1)
+        self.assertEqual(self.plugin.history()['total'], 0)
 
     def test_changing_rss_source_cancels_its_pending_read_retry(self):
         config = dict(self.feeds[0], retry_count=3, retry_interval_minutes=12)
         self.plugin.init_plugin({'enabled': True, 'feeds': [config]})
         self.plugin._fetch = lambda feed: False
         self.plugin.refresh_feed('first')
-        entry, = self.plugin.history()['items']
-        self.assertTrue(entry['next_retry_at'])
+        with self.plugin._store._connection() as db:
+            self.assertTrue(db.execute("SELECT next_retry_at FROM rss_reads WHERE feed_id='first'").fetchone()[0])
         self.plugin.init_plugin({'enabled': True, 'feeds': [dict(config, url='https://example.test/new')]})
-        current, = self.plugin.history()['items']
-        self.assertIsNone(current['next_retry_at'])
+        with self.plugin._store._connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM rss_reads WHERE next_retry_at IS NOT NULL").fetchone())
         self.plugin._fetch = lambda feed: self.fail('new source was never scheduled for retry')
         self.plugin.retry_pending()
-        self.assertEqual(self.plugin.history()['total'], 1)
+        self.assertEqual(self.plugin.history()['total'], 0)
 
     def test_default_tags_only_for_identified_qbittorrent_and_missing_tags(self):
         feeds = [
@@ -560,10 +595,14 @@ class PluginTests(unittest.TestCase):
                 url = 'https://example.test/' + str(config['enabled'])
                 pending = self.plugin._store.prepare(feed, {'title': 'failed'}, url)
                 self.plugin._store.fail(pending, '拒绝')
-                self.assertGreaterEqual(sum(bool(i['next_retry_at']) for i in self.plugin.history()['items']), 2)
+                due = """SELECT next_retry_at FROM downloads WHERE next_retry_at IS NOT NULL
+                         UNION ALL SELECT next_retry_at FROM rss_reads WHERE next_retry_at IS NOT NULL"""
+                with self.plugin._store._connection() as db:
+                    self.assertGreaterEqual(len(db.execute(due).fetchall()), 2)
                 self.plugin.init_plugin(config)
                 self.assertFalse(self.plugin.get_state())
-                self.assertFalse(any(i['next_retry_at'] for i in self.plugin.history()['items']))
+                with self.plugin._store._connection() as db:
+                    self.assertFalse(db.execute(due).fetchall())
 
     def test_disabled_feed_has_no_job_and_cannot_run_manually(self):
         self.feeds[0]['enabled']=False
@@ -594,7 +633,8 @@ class PluginTests(unittest.TestCase):
         self.plugin.refresh_feed('first')
         result=self.plugin.history(search='Example',page=1,page_size=25)
         self.assertEqual(result['total'],1)
-        self.assertEqual(result['items'][0]['url'],'https://site.test/torrent')
+        self.assertNotIn('url', result['items'][0])
+        self.assertEqual(result['items'][0]['detail_url'], '')
         rebuilt=type(self.plugin)()
         rebuilt.init_plugin({'enabled':False,'feeds':'[]'})
         self.assertEqual(rebuilt.history(status='success')['total'],1)
@@ -666,7 +706,8 @@ class PluginTests(unittest.TestCase):
     def test_removed_subscription_remains_in_history_filter(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         feed = self.plugin._feeds[0]
-        self.plugin._store.prepare(feed, {'title': 'previous'}, 'https://example.test/old')
+        old = self.plugin._store.prepare(feed, {'title': 'previous'}, 'https://example.test/old')
+        self.plugin._store.finish(old, 'qb', 'a'*40)
         self.plugin.init_plugin({'feeds': self.feeds[1:]})
         self.assertEqual(self.plugin.history_options()['feeds'],
                          [{'id': 'second', 'name': 'B'}, {'id': 'first', 'name': 'A'}])

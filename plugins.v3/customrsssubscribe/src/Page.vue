@@ -6,21 +6,21 @@ const emit = defineEmits(['close'])
 const labels = {
   success: '成功', failed: '失败', uncertain: '待确认', submitting: '处理中',
 }
-const states = [{ value: '', title: '全部状态' }, ...Object.entries(labels).map(([value, title]) => ({ value, title }))]
+const allStates = { value: '', title: '全部状态' }
+const favoriteStates = [allStates, ...Object.entries(labels).map(([value, title]) => ({ value, title }))]
 const removed = { value: 'removed', title: '任务已自动移除' }
 const replaySources = { cached: '已保存种子文件', magnet: '已保存磁力链接', link: '原下载链接（需仍然有效）' }
-const kinds = [
-  { value: '', title: '全部类型' }, { value: 'download', title: '种子提交' },
-  { value: 'feed', title: 'RSS 读取' }, { value: 'transfer', title: '下载器任务' },
-]
-const defaults = { search: '', status: '', feed_id: '', page: 1, page_size: 50 }
+const historyStates = [allStates, { value: 'success', title: '已提交' }, removed]
+const defaults = { search: '', status: '', feed_id: '', tag: '', category: '', page: 1, page_size: 50 }
 const view = ref('history')
 const isHistory = computed(() => view.value === 'history')
-const statusOptions = computed(() => isHistory.value ? [...states, removed] : states)
+const statusOptions = computed(() => isHistory.value ? historyStates : favoriteStates)
 const statusLabel = computed(() => isHistory.value ? '运行状态' : '收藏时的下载状态')
 const queries = ref({})
 const filters = computed(() => queries.value[view.value])
 const feeds = ref([])
+const tags = ref([])
+const categories = ref([])
 const rows = ref([])
 const total = ref(0)
 const ready = ref(false)
@@ -34,7 +34,7 @@ const notice = ref('')
 const actionError = ref('')
 const pendingAction = shallowRef(null)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / filters.value.page_size)))
-const hasFilters = computed(() => Boolean(filters.value.search || filters.value.status || filters.value.feed_id || filters.value.kind))
+const hasFilters = computed(() => Boolean(filters.value.search || filters.value.status || filters.value.feed_id || filters.value.tag || filters.value.category))
 let request = 0
 let searchTimer
 
@@ -64,7 +64,7 @@ async function load(page = filters.value.page) {
     if (page > 1 && !data.items.length) {
       return load(Math.min(page - 1, Math.max(1, Math.ceil(data.total / query.page_size))))
     }
-    rows.value = data.items
+    rows.value = data.items.map(item => ({ ...item, detail_url: detailLink(item.detail_url) }))
     total.value = data.total
   } catch {
     if (ticket === request) error.value = isHistory.value ? '历史读取失败，请重试。' : '收藏读取失败，请重试。'
@@ -86,16 +86,21 @@ async function initialize() {
   notice.value = ''
   actionError.value = ''
   pendingAction.value = null
-  queries.value = { history: { ...defaults, kind: '' }, favorites: { ...defaults } }
+  queries.value = { history: { ...defaults }, favorites: { ...defaults } }
   view.value = 'history'
   rows.value = []
   total.value = 0
   feeds.value = []
+  tags.value = []
+  categories.value = []
   try {
     const options = await read('history-options')
     if (ticket !== request) return
     feeds.value = options.feeds || []
+    tags.value = options.tags || []
+    categories.value = options.categories || []
     Object.assign(filters.value, options.query)
+    if (!historyStates.some(state => state.value === filters.value.status)) filters.value.status = ''
     if (filters.value.feed_id && !feeds.value.some(f => f.id === filters.value.feed_id)) {
       feeds.value.push({ id: filters.value.feed_id, name: filters.value.feed_id })
     }
@@ -135,7 +140,6 @@ function changeFilter(key, value) {
 
 function resetFilters() {
   Object.assign(filters.value, defaults, { page_size: filters.value.page_size })
-  if (isHistory.value) filters.value.kind = ''
   notice.value = ''
   actionError.value = ''
   load(1)
@@ -173,7 +177,7 @@ async function favoriteAction(item, action) {
       throw new Error('操作响应无效')
     }
     const result = action === 'save' ? '已收藏' : action === 'remove' ? '已取消收藏' : data.message || '已提交重新下载'
-    notice.value = `「${itemName(item)}」${result}。`
+    notice.value = `「${item.title}」${result}。`
   } catch (reason) {
     if (pendingAction.value !== pending) return
     const detail = reason?.response?.data?.detail
@@ -187,8 +191,15 @@ async function favoriteAction(item, action) {
   }
 }
 
-function itemName(item) {
-  return item.kind === 'feed' ? item.feed_name : item.title
+function detailLink(value) {
+  if (!value) return ''
+  try {
+    const url = new URL(value)
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href
+  } catch {
+    // Older records can contain a malformed or relative URL.
+  }
+  return ''
 }
 
 function askDelete(item, button) {
@@ -228,33 +239,8 @@ function timestamp(value) {
   const date = new Date(value)
   return Number.isNaN(date.valueOf()) ? value : date.toLocaleString()
 }
-function statusText(item) {
-  if (item.task_removed_at) return removed.title
-  const transfer = item.kind === 'transfer'
-  if (item.status === 'success') {
-    if (transfer) return '下载任务已恢复或已完成'
-    return item.kind === 'feed' ? 'RSS 读取已恢复' : '已提交'
-  }
-  if (transfer && item.status === 'uncertain') return '恢复结果待确认'
-  if (item.status !== 'failed') return labels[item.status] || item.status
-  const failure = { transfer: '下载器任务出错', feed: 'RSS 读取失败' }[item.kind] || '下载失败'
-  if (item.next_retry_at) return failure + (transfer ? ' · 等待恢复' : ' · 待重试')
-  if (Number.isInteger(item.retry_count)) return failure + (transfer ? ' · 已停止自动恢复' : ' · 已停止重试')
-  return failure
-}
-function transferStopped(item) {
-  return item.kind === 'transfer' && item.status === 'failed' && !item.next_retry_at && /暂停|移除/.test(item.message || '')
-}
-function retryNote(item) {
-  if (item.status === 'uncertain') return item.kind === 'transfer'
-    ? '请在下载器中核对原任务的状态。' : '请先核对下载器中的任务，插件不会自动重发。'
-  if (item.status === 'submitting') return '若长时间停留在处理中，请核对下载器中的任务。'
-  if (item.status !== 'failed' || item.next_retry_at) return ''
-  if (transferStopped(item)) return ''
-  if (!Number.isInteger(item.retry_count)) return '此记录未保存重试计划。'
-  if (item.retry_count === 0) return '已关闭自动重试。'
-  if (item.attempts > item.retry_count) return '重试次数已用尽。'
-  return '已停止自动重试。'
+function recordTime(item) {
+  return isHistory.value ? item.submitted_at || item.updated_at : item.updated_at
 }
 watch(() => props.pluginId, initialize, { immediate: true })
 onBeforeUnmount(() => {
@@ -283,8 +269,10 @@ onBeforeUnmount(() => {
       <VSelect :model-value="filters.status" :label="statusLabel" :menu-props="selectMenu(statusLabel)"
         :items="statusOptions" hide-details density="compact" :disabled="!ready"
         @update:model-value="changeFilter('status', $event)" />
-      <VSelect v-if="isHistory" :model-value="filters.kind" label="记录类型" :menu-props="selectMenu('记录类型')" :items="kinds" hide-details density="compact"
-        :disabled="!ready" @update:model-value="changeFilter('kind', $event)" />
+      <VSelect :model-value="filters.tag || null" label="标签" :menu-props="selectMenu('标签')" :items="tags"
+        clearable hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('tag', $event)" />
+      <VSelect :model-value="filters.category || null" label="分类" :menu-props="selectMenu('分类')" :items="categories"
+        clearable hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('category', $event)" />
       <VBtn type="button" variant="text" :disabled="!ready || !hasFilters" @click="resetFilters">重置筛选</VBtn>
     </form>
     <VAlert v-if="error" type="error" variant="tonal" role="alert">
@@ -292,74 +280,51 @@ onBeforeUnmount(() => {
     </VAlert>
     <p v-else-if="busy" role="status">{{ isHistory ? '正在读取历史…' : '正在读取收藏…' }}</p>
     <p v-else-if="!rows.length" role="status">
-      {{ hasFilters ? '没有符合条件的记录。' : isHistory ? '暂无运行记录。' : '暂无收藏。可在运行历史中收藏种子提交记录。' }}
+      {{ hasFilters ? '没有符合条件的记录。' : isHistory ? '暂无已提交的下载。' : '暂无收藏。可在运行历史中收藏种子提交记录。' }}
     </p>
     <VAlert v-if="actionError" type="error" variant="tonal" role="alert">{{ actionError }}</VAlert>
     <p v-if="notice" role="status">{{ notice }}</p>
     <div v-if="rows.length && !error" class="entries">
-      <div v-for="item in rows" :key="`${item.kind || 'download'}-${item.id}`" class="entry">
+      <div v-for="item in rows" :key="item.id" class="entry">
         <details>
           <summary>
-            <strong>{{ itemName(item) }}</strong>
+            <strong>{{ item.title }}</strong>
             <span v-if="!isHistory">{{ item.feed_name }} · 收藏时{{ labels[item.status] || item.status }}</span>
-            <span v-else><template v-if="item.kind !== 'feed'">{{ item.feed_name }} · </template>{{ statusText(item) }}</span>
-            <time :datetime="item.updated_at">{{ timestamp(item.updated_at) }}</time>
+            <span v-else>{{ item.feed_name }} · {{ item.task_removed_at ? removed.title : '已提交' }}</span>
+            <time :datetime="recordTime(item)">{{ timestamp(recordTime(item)) }}</time>
           </summary>
           <dl>
-            <template v-if="item.kind !== 'feed'">
-              <dt>下载器</dt><dd>{{ item.downloader || '—' }}</dd>
-              <dt>配置目录</dt><dd>{{ item.save_path || '由下载器决定' }}</dd>
-              <dt>标签 / 分类</dt><dd>{{ item.tags || '—' }} / {{ item.category || '—' }}</dd>
-              <dt>种子哈希</dt><dd>{{ item.torrent_hash || '—' }}</dd>
-              <template v-if="isHistory"><dt>下载链接</dt><dd>{{ item.url || '—' }}</dd></template>
-              <template v-if="!isHistory">
-                <dt>重新下载来源</dt><dd>{{ replaySources[item.source_mode] || '来源待确认' }}</dd>
-              </template>
-              <template v-if="!isHistory && item.created_at"><dt>收藏时间</dt><dd>{{ timestamp(item.created_at) }}</dd></template>
-              <template v-if="!isHistory && item.replay_status">
-                <dt>上次重新下载</dt><dd>{{ item.replay_message || labels[item.replay_status] || item.replay_status }}</dd>
-              </template>
-            </template>
-            <template v-else-if="item.url"><dt>RSS 地址</dt><dd>{{ item.url }}</dd></template>
+            <dt>下载器</dt><dd>{{ item.downloader || '—' }}</dd>
+            <dt>配置目录</dt><dd>{{ item.save_path || '由下载器决定' }}</dd>
+            <dt>标签 / 分类</dt><dd>{{ item.tags || '—' }} / {{ item.category || '—' }}</dd>
+            <dt>种子哈希</dt><dd>{{ item.torrent_hash || '—' }}</dd>
             <template v-if="isHistory && item.task_removed_at">
               <dt>自动移除时间</dt><dd><time :datetime="item.task_removed_at">{{ timestamp(item.task_removed_at) }}</time></dd>
             </template>
-            <template v-if="Number.isInteger(item.attempts)"><dt>尝试次数</dt><dd>{{ item.attempts }} 次（含首次）</dd></template>
-            <template v-if="Number.isInteger(item.retry_count)"><dt>重试上限</dt><dd>{{ item.retry_count }} 次</dd></template>
-            <template v-if="item.status === 'failed' && item.next_retry_at">
-              <dt>{{ item.kind === 'transfer' ? '下次恢复' : '下次重试' }}</dt><dd><time :datetime="item.next_retry_at">{{ timestamp(item.next_retry_at) }}</time></dd>
-            </template>
-            <template v-else-if="isHistory && retryNote(item)"><dt>重试说明</dt><dd>{{ retryNote(item) }}</dd></template>
-            <template v-if="item.message">
-              <dt>{{ transferStopped(item) ? '停止原因' : '说明' }}</dt>
-              <dd>{{ item.message }}</dd>
-            </template>
-            <template v-if="item.attempt_log?.length">
-              <dt>尝试记录</dt>
-              <dd>
-                <ol class="attempt-log">
-                  <li v-for="entry in item.attempt_log" :key="entry.attempt">
-                    第 {{ entry.attempt }} 次 · <time :datetime="entry.at">{{ timestamp(entry.at) }}</time>
-                    <div>{{ entry.message }}</div>
-                  </li>
-                </ol>
-              </dd>
+            <template v-if="!isHistory">
+              <dt>重新下载来源</dt><dd>{{ replaySources[item.source_mode] || '来源待确认' }}</dd>
+              <template v-if="item.created_at"><dt>收藏时间</dt><dd>{{ timestamp(item.created_at) }}</dd></template>
+              <template v-if="item.replay_status">
+                <dt>上次重新下载</dt><dd>{{ item.replay_message || labels[item.replay_status] || item.replay_status }}</dd>
+              </template>
             </template>
           </dl>
         </details>
         <div class="entry-actions">
-          <VBtn v-if="isHistory && (item.kind || 'download') === 'download' && !item.favorite_id"
+          <VBtn v-if="item.detail_url" :href="item.detail_url" target="_blank" rel="noopener noreferrer"
+            variant="text" color="primary" size="small">种子详情</VBtn>
+          <VBtn v-if="isHistory && !item.favorite_id"
             variant="text" color="primary" size="small" :loading="favoriteActionRunning(item, 'save')"
-            :disabled="busy || !!pendingAction || deleting" :aria-label="`收藏「${itemName(item)}」`"
+            :disabled="busy || !!pendingAction || deleting" :aria-label="`收藏「${item.title}」`"
             @click="favoriteAction(item, 'save')">收藏</VBtn>
           <VBtn v-if="!isHistory" variant="tonal" color="primary" size="small"
             :disabled="busy || !!pendingAction || !item.torrent_hash" :loading="favoriteActionRunning(item, 'redownload')"
-            :aria-label="`重新下载「${itemName(item)}」`" @click="favoriteAction(item, 'redownload')">重新下载</VBtn>
+            :aria-label="`重新下载「${item.title}」`" @click="favoriteAction(item, 'redownload')">重新下载</VBtn>
           <VBtn v-if="!isHistory || item.favorite_id" variant="text" size="small" :loading="favoriteActionRunning(item, 'remove')"
-            :disabled="busy || !!pendingAction || deleting" :aria-label="`取消收藏「${itemName(item)}」`"
+            :disabled="busy || !!pendingAction || deleting" :aria-label="`取消收藏「${item.title}」`"
             @click="favoriteAction(item, 'remove')">取消收藏</VBtn>
           <VBtn v-if="isHistory" variant="text" color="error" size="small" :disabled="busy || !!pendingAction || deleting" aria-haspopup="dialog"
-            :aria-label="`删除「${itemName(item)}」的历史记录`" @click="askDelete(item, $event.currentTarget)">删除</VBtn>
+            :aria-label="`删除「${item.title}」的历史记录`" @click="askDelete(item, $event.currentTarget)">删除</VBtn>
         </div>
         <small v-if="!isHistory && !item.torrent_hash" class="hash-note">缺少种子哈希，无法校验并重新下载。</small>
       </div>
@@ -368,9 +333,8 @@ onBeforeUnmount(() => {
       :persistent="deleting" transition="fade-transition" max-width="440" aria-label="删除历史记录"
       @update:model-value="!$event && !deleting && (deleteItem = null)">
       <VCard v-if="deleteItem" class="delete-confirm">
-        <h3>删除「{{ itemName(deleteItem) }}」的历史记录？</h3>
-        <p v-if="deleteItem.kind === 'feed'">将删除这一次 RSS 读取记录，并取消对应的待重试计划。</p>
-        <p v-else>将清除该种子在本插件中的历史和去重记录，包括其他 RSS 订阅中的关联记录。下次订阅匹配时可再次下载。下载器中已有的任务和文件会保留。</p>
+        <h3>删除「{{ deleteItem.title }}」的历史记录？</h3>
+        <p>将清除该种子在本插件中的历史和去重记录，包括其他 RSS 订阅中的关联记录。下次订阅匹配时可再次下载。下载器中已有的任务和文件会保留。</p>
         <VAlert v-if="deleteError" type="error" variant="tonal" role="alert">{{ deleteError }}</VAlert>
         <VCardActions>
           <VBtn variant="text" :disabled="deleting" @click="deleteItem = null">取消</VBtn>
@@ -408,8 +372,6 @@ summary { cursor: pointer; padding: 10px 0; overflow-wrap: anywhere; }
 summary span, summary time { margin-inline-start: .7rem; font-size: .85rem; opacity: .8; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; }
 dd { margin: 0; overflow-wrap: anywhere; }
-.attempt-log { list-style: none; padding: 0; }
-.attempt-log li + li { margin-top: .5rem; }
 @media (max-width: 800px) {
   .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .filters > :first-child { grid-column: 1 / -1; }

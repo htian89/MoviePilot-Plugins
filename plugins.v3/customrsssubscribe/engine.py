@@ -10,13 +10,14 @@ import base64
 import hashlib
 import html
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import time
 from typing import NamedTuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 
 SKIPPED_READ = object()
@@ -216,6 +217,71 @@ def _detail_key(feed_url, item, enclosure):
     return None
 
 
+def _web_origin(url):
+    if not isinstance(url, str) or re.search(r'[\\\x00-\x20\x7f]', url):
+        return ''
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        if parts.scheme not in ('http', 'https') or parts.username is not None:
+            return ''
+        if ':' in host and '%' not in host:
+            host = '[' + host + ']'
+        elif not re.fullmatch(r'[a-z0-9.-]+', host):
+            return ''
+        port = parts.port
+        suffix = f':{port}' if port is not None and port != {'http': 80, 'https': 443}[parts.scheme] else ''
+        return f'{parts.scheme}://{host}{suffix}'
+    except ValueError:
+        return ''
+
+
+def _detail_page(source, candidate, *, enclosure=False):
+    """Build a public page from a recognized route and numeric identity only."""
+    origin = _web_origin(source)
+    if not origin or not isinstance(candidate, str) or not candidate or re.search(r'[\\\x00-\x20\x7f]', candidate):
+        return ''
+    try:
+        address = urljoin(source, candidate)
+        if _web_origin(address) != origin:
+            return ''
+        page = urlsplit(address)
+        query = parse_qs(page.query, keep_blank_values=True, max_num_fields=128)
+    except ValueError:
+        return ''
+    numeric = r'[1-9][0-9]{0,18}'
+    if re.fullmatch(rf'/(?:torrents?|details?)/{numeric}/?', page.path):
+        return origin + page.path
+    if page.path not in ('/details.php', '/torrents.php', '/download.php') or 'action' in query:
+        return ''
+    if page.path == '/download.php' and not enclosure:
+        return ''
+    keys = ('id', 'torrentid') if page.path == '/torrents.php' else ('id',)
+    identity = []
+    for key in keys:
+        if key in query:
+            values = query[key]
+            if len(values) != 1 or not re.fullmatch(numeric, values[0]):
+                return ''
+            identity.append(key + '=' + values[0])
+    if not identity:
+        return ''
+    path = '/details.php' if page.path == '/download.php' else page.path
+    return origin + path + '?' + '&'.join(identity)
+
+
+def _legacy_detail_url(source, url):
+    return _detail_page(source, url, enclosure=True)
+
+
+def _saved_origin(settings):
+    try:
+        parsed = json.loads(settings) if settings else None
+    except (ValueError, TypeError):
+        return ''
+    return _web_origin(parsed.get('feed_url')) if isinstance(parsed, dict) else ''
+
+
 def _bookmark_row_limit(url):
     query = parse_qs(urlsplit(url).query, keep_blank_values=True)
     rows = query.get('rows', [])
@@ -259,18 +325,22 @@ def _favorite_settings(feed):
     return {'feed_url': origin, 'proxy': bool(feed.get('proxy')), 'tags': feed.get('tags')}
 
 
-_FAVORITE_PUBLIC = """id, history_id, feed_name, feed_id, title, downloader, save_path,
+_FAVORITE_PUBLIC = """id, history_id, feed_name, feed_id, title, downloader, save_path, detail_url,
     tags, category, torrent_hash, status, size, seeders, leechers, created_at, updated_at,
     replay_status, replay_message, (metainfo IS NOT NULL) AS has_metainfo,
     CASE WHEN metainfo IS NOT NULL THEN 'cached' WHEN lower(substr(url,1,7))='magnet:' THEN 'magnet'
          ELSE 'link' END AS source_mode"""
 
 
+def _tag_values(tags):
+    return [tag.strip() for tag in (tags or '').split(',') if tag.strip()]
+
+
 class HistoryStore:
     """SQLite history shared by refresh jobs, reloads, and future host processes."""
     STATUSES = ('submitting', 'success', 'failed', 'uncertain')
 
-    def __init__(self, path):
+    def __init__(self, path, *, log=None):
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         new = not self.path.exists()
@@ -279,7 +349,7 @@ class HistoryStore:
         deadline = time.monotonic() + 10
         while True:
             try:
-                self._initialize_schema()
+                self._initialize_schema(log)
                 break
             except sqlite3.OperationalError as error:
                 if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
@@ -288,7 +358,7 @@ class HistoryStore:
         if new:
             os.chmod(str(self.path), 0o600)
 
-    def _initialize_schema(self):
+    def _initialize_schema(self, log):
         with self._connection() as connection, connection:
             connection.execute('PRAGMA journal_mode=WAL')
             connection.execute('BEGIN IMMEDIATE')
@@ -310,10 +380,6 @@ class HistoryStore:
                 message TEXT NOT NULL DEFAULT '',
                 attempts INTEGER NOT NULL DEFAULT 1
             )''')
-            connection.execute("""CREATE TABLE IF NOT EXISTS download_failures (
-                download_id INTEGER NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL,
-                message TEXT NOT NULL, PRIMARY KEY(download_id, attempt)
-            )""")
             columns = {row['name'] for row in connection.execute('PRAGMA table_info(downloads)')}
             for name, definition in (
                 ('kind', "TEXT NOT NULL DEFAULT 'download'"), ('hash_claimed', 'INTEGER NOT NULL DEFAULT 0'),
@@ -324,6 +390,7 @@ class HistoryStore:
                 ('size', 'INTEGER'), ('seeders', 'INTEGER'), ('leechers', 'INTEGER'),
                 ('favorite_settings', 'TEXT'), ('replay_guard', "TEXT NOT NULL DEFAULT ''"),
                 ('feed_url_hash', "TEXT NOT NULL DEFAULT ''"), ('retry_policy', "TEXT NOT NULL DEFAULT ''"),
+                ('detail_url', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE downloads ADD COLUMN {name} {definition}')
@@ -335,12 +402,6 @@ class HistoryStore:
             connection.execute("""CREATE TABLE IF NOT EXISTS download_policies (
                 feed_id TEXT PRIMARY KEY, policy TEXT NOT NULL
             )""")
-            if 'retry_interval_minutes' not in columns:
-                # Old versions kept only the last outcome. Keep its real attempt
-                # number and timestamp, and leave old failures off the new queue.
-                connection.execute("""INSERT INTO download_failures(download_id,attempt,at,message)
-                    SELECT id,attempts,updated_at,message FROM downloads
-                    WHERE status IN ('failed','uncertain') AND message != ''""")
             connection.execute("""CREATE INDEX IF NOT EXISTS ix_downloads_due ON downloads(feed_id,next_retry_at)
                 WHERE kind='download' AND status='failed' AND next_retry_at IS NOT NULL""")
             connection.execute("""CREATE TABLE IF NOT EXISTS missing_policies (
@@ -372,6 +433,16 @@ class HistoryStore:
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metainfo BLOB,
                 replay_status TEXT NOT NULL DEFAULT '', replay_message TEXT NOT NULL DEFAULT ''
             )""")
+            favorites_columns = {r['name'] for r in connection.execute('PRAGMA table_info(rss_favorites)')}
+            if 'detail_url' not in favorites_columns:
+                connection.execute("ALTER TABLE rss_favorites ADD COLUMN detail_url TEXT NOT NULL DEFAULT ''")
+            if 'detail_url' not in columns or 'detail_url' not in favorites_columns:
+                connection.create_function('rss_legacy_page', 2, _legacy_detail_url)
+                connection.create_function('rss_saved_origin', 1, _saved_origin)
+                connection.execute("""UPDATE downloads SET detail_url=rss_legacy_page(rss_saved_origin(favorite_settings),url)
+                    WHERE kind='download' AND detail_url='' AND favorite_settings IS NOT NULL""")
+                connection.execute("""UPDATE rss_favorites SET detail_url=rss_legacy_page(feed_url,url)
+                    WHERE detail_url='' AND feed_url!=''""")
             connection.execute('''CREATE TRIGGER IF NOT EXISTS detach_rss_favorite AFTER DELETE ON downloads
                 BEGIN UPDATE rss_favorites SET current_history_id=NULL WHERE current_history_id=OLD.id; END''')
             connection.execute('DROP INDEX IF EXISTS ix_downloads_active_hash')
@@ -390,23 +461,109 @@ class HistoryStore:
                 retry_count INTEGER NOT NULL, interval_minutes INTEGER NOT NULL,
                 history_id INTEGER, token TEXT, lease_until TEXT, PRIMARY KEY(feed_id,source)
             )""")
-            if 'failure_streak' not in {row['name'] for row in connection.execute('PRAGMA table_info(rss_reads)')}:
-                connection.execute('ALTER TABLE rss_reads ADD COLUMN failure_streak INTEGER NOT NULL DEFAULT 0')
+            read_columns = {r['name'] for r in connection.execute('PRAGMA table_info(rss_reads)')}
+            for name, definition in (('failure_streak', 'INTEGER NOT NULL DEFAULT 0'),
+                                     ('attempts', 'INTEGER NOT NULL DEFAULT 0'),
+                                     ('failed_at', 'TEXT'), ('next_retry_at', 'TEXT')):
+                if name not in read_columns:
+                    connection.execute(f'ALTER TABLE rss_reads ADD COLUMN {name} {definition}')
             connection.execute('''CREATE TABLE IF NOT EXISTS rss_batch_holds (
                 feed_id TEXT PRIMARY KEY, source TEXT NOT NULL, batch_limit INTEGER NOT NULL
             )''')
             connection.execute('CREATE TABLE IF NOT EXISTS completed_transfers (download_id INTEGER PRIMARY KEY)')
+
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rss_submissions'").fetchone():
+                self._migrate_submissions(connection, log)
+            connection.execute("""CREATE VIEW IF NOT EXISTS submitted_downloads AS
+                SELECT d.*, s.submitted_at FROM downloads d JOIN rss_submissions s ON s.download_id=d.id
+                WHERE d.kind='download' AND d.status='success'""")
+
+    @staticmethod
+    def _migrate_submissions(db, log):
+        # The marker and all migrated state commit together, including when two workers start at once.
+        db.execute('CREATE TABLE rss_submissions(download_id INTEGER PRIMARY KEY, submitted_at TEXT NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS ix_rss_submitted_at ON rss_submissions(submitted_at,download_id)')
+        db.execute("""CREATE TRIGGER IF NOT EXISTS forget_rss_submission AFTER DELETE ON downloads
+            BEGIN DELETE FROM rss_submissions WHERE download_id=OLD.id; END""")
+        db.execute("""INSERT INTO rss_submissions SELECT id,
+            CASE WHEN message='' OR message='已重新添加下载任务' THEN updated_at ELSE created_at END
+            FROM downloads d WHERE kind='download' AND status='success'
+            AND NOT (message='已复用下载器中的现有任务' AND task_generation=0 AND EXISTS (
+                SELECT 1 FROM rss_favorites f WHERE f.current_history_id=d.id AND f.history_id!=d.id
+                AND f.created_at<=d.created_at))""")
+
+        # Old rows may contain exception strings or signed URLs. Only relay known plugin text.
+        known_messages = {
+            'RSS 读取已恢复', 'RSS 链接可能已过期，请检查订阅源', 'RSS 读取失败，请检查订阅源及网络连接',
+            '下载已完成', '原任务已恢复', '原任务已移除，已停止自动恢复', '原任务已暂停，已停止自动恢复',
+            '已复用下载器中的现有任务', '已重新添加下载任务', '下载内容已恢复，原任务仍在下载器中',
+            '下载内容已删除，正在等待下载器确认移除任务', '下载内容已删除，已移除下载任务并保留历史',
+            '原任务已消失或被替换，自动移除结果待确认，历史已保留', '已按订阅设置自动删种，下载文件已保留',
+            '原下载任务已移除或身份已变更，已结束自动删种跟踪', '获取种子失败，未提交下载请求',
+            '下载器明确拒绝或提交前检查失败', '正在恢复原下载任务，等待下载器确认',
+        }
+
+        def emit(identifier, event, stamp, error, detail):
+            if isinstance(detail, str) and (detail in known_messages or re.fullmatch(
+                r'RSS 读取失败，服务器返回 HTTP [1-5][0-9]{2}|种子链接返回 HTTP [1-5][0-9]{2}，未提交下载请求', detail
+            )):
+                event += '。' + detail
+            try:
+                event += '（' + datetime.fromisoformat(stamp).isoformat(timespec='seconds') + '）'
+            except (TypeError, ValueError):
+                pass
+            if log is not None:
+                log(None, event, record_id=identifier, error=error)
+            else:
+                logging.getLogger(__name__).log(logging.WARNING if error else logging.INFO,
+                                                '记录 #%d %s', identifier, event)
+
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_failures'").fetchone():
+            for row in db.execute('SELECT download_id,attempt,at,message FROM download_failures ORDER BY download_id,attempt'):
+                attempt = row['attempt']
+                if type(attempt) is int and type(row['download_id']) is int:
+                    emit(row['download_id'], f'旧记录：第 {attempt} 次尝试失败', row['at'], True, row['message'])
+            db.execute('DROP TABLE download_failures')
+        labels = {'feed': 'RSS 读取', 'transfer': '下载器任务', 'download': '下载提交'}
+        outcomes = {'success': '已恢复', 'failed': '失败', 'uncertain': '结果待确认', 'submitting': '处理中'}
+        for row in db.execute("""SELECT id,kind,status,updated_at,message FROM downloads
+            WHERE kind!='download' OR status!='success' OR message!=''"""):
+            event = labels.get(row['kind'], '操作') + outcomes.get(row['status'], '已记录')
+            if row['kind'] == 'download' and row['status'] == 'success':
+                event = '下载任务状态更新'
+            emit(row['id'], '旧记录：' + event, row['updated_at'], row['status'] in ('failed', 'uncertain'), row['message'])
+        db.execute("""UPDATE rss_reads SET (attempts,failed_at,next_retry_at)=(
+            SELECT attempts,updated_at,next_retry_at FROM downloads WHERE id=rss_reads.history_id)
+            WHERE history_id IN (SELECT id FROM downloads WHERE kind='feed' AND status='failed')""")
+        db.execute('UPDATE rss_reads SET history_id=NULL WHERE history_id IS NOT NULL')
+        db.execute("""DELETE FROM downloads WHERE kind='feed'
+            OR (kind='transfer' AND url_hash NOT LIKE 'transfer:%')""")
 
     @contextmanager
     def _connection(self):
         connection = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         try:
             connection.row_factory = sqlite3.Row
+            connection.create_function('has_tag', 2, lambda tags, tag: tag in _tag_values(tags), deterministic=True)
             connection.execute('PRAGMA busy_timeout=10000')
             connection.execute('PRAGMA synchronous=FULL')
             yield connection
         finally:
             connection.close()
+
+    def backfill_detail_urls(self, feeds):
+        """Old records without a saved site may use an exactly matching configured feed."""
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.create_function('rss_legacy_page', 2, _legacy_detail_url)
+            db.create_function('rss_saved_origin', 1, _saved_origin)
+            for feed in feeds:
+                args = (feed['url'], feed['id'], _digest(feed['url']))
+                db.execute("""UPDATE downloads SET detail_url=rss_legacy_page(?,url)
+                    WHERE kind='download' AND detail_url='' AND feed_id=? AND feed_url_hash=?
+                    AND rss_saved_origin(favorite_settings)=''""", args)
+                db.execute("""UPDATE rss_favorites SET detail_url=rss_legacy_page(?,url)
+                    WHERE detail_url='' AND feed_id=? AND feed_url_hash=? AND feed_url=''""", args)
 
     @staticmethod
     def _configure_row(connection, row, feed, item, source, policy):
@@ -541,10 +698,29 @@ class HistoryStore:
                 return None
             return self._reserve(db, feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
 
+    @staticmethod
+    def _remember_detail(db, row, feed_id, source, url, detail_url):
+        """A global enclosure or hash match can belong to a different tracker."""
+        origin = _web_origin(detail_url)
+        record_id = None
+        if row and row['kind'] == 'download' and row['feed_id'] == feed_id:
+            if ((source and row['feed_url_hash'] == source) or _saved_origin(row['favorite_settings']) == origin
+                    or (not row['feed_url_hash'] and row['url'] == url and _web_origin(url) == origin)):
+                record_id = row['id']
+                if not row['detail_url']:
+                    db.execute('UPDATE downloads SET detail_url=? WHERE id=?', (detail_url, record_id))
+        db.execute("""UPDATE rss_favorites SET detail_url=? WHERE detail_url='' AND feed_id=?
+            AND ((feed_url_hash=? AND feed_url_hash!='') OR feed_url=?) AND (url=? OR current_history_id=?)""",
+                   (detail_url, feed_id, source, origin, url, record_id))
+
     def _reserve(self, connection, feed, item, url, *, rediscovered, may_submit):
         url = url.strip()
         key = _digest(url)
         detail_key = _detail_key(feed['url'], item, url) if rediscovered else None
+        detail_url = ''
+        if rediscovered:
+            detail_url = (_detail_page(feed['url'], item.get('link')) or _detail_page(feed['url'], item.get('guid'))
+                          or _legacy_detail_url(feed['url'], url))
         source = _digest(feed['url'])
         policy = _policy_key(feed)
         values = (str(feed['name']), str(item.get('title') or ''), str(item.get('description') or ''),
@@ -567,15 +743,16 @@ class HistoryStore:
         alias = connection.execute('SELECT torrent_hash,retired FROM duplicate_urls WHERE url_hash=?',
                                    (key,)).fetchone()
         owner = self._hash_owner(connection, alias['torrent_hash']) if alias else None
-        if detail_key:
-            known = owner or row
-            detail_owner = self._detail_owner(connection, detail_key, known)
-            if detail_owner and (not known or detail_owner['id'] != known['id']):
-                if detail_owner['status'] != 'failed' or detail_owner['feed_id'] != feed['id']:
-                    return None
-                if not known:
-                    self._replace_url(connection, detail_owner, key, url)
-                    row = detail_owner
+        known = owner or row
+        detail_owner = self._detail_owner(connection, detail_key, known) if detail_key else None
+        if detail_url:
+            self._remember_detail(connection, detail_owner or known, feed['id'], source, url, detail_url)
+        if detail_owner and (not known or detail_owner['id'] != known['id']):
+            if detail_owner['status'] != 'failed' or detail_owner['feed_id'] != feed['id']:
+                return None
+            if not known:
+                self._replace_url(connection, detail_owner, key, url)
+                row = detail_owner
         if row and (row['kind'] != 'download' or row['status'] != 'failed' or row['feed_id'] != feed['id']):
             return None
         if alias:
@@ -594,6 +771,12 @@ class HistoryStore:
             due = row['next_retry_at']
             # A legacy failure (or an item from an edited source) can
             # join the queue only after it appears again in a matching feed.
+            if rediscovered and row['feed_url_hash'] != source:
+                # A feed ID can be reassigned to another site while a failed download is waiting.
+                # Update the page before scheduling: a timed retry has no RSS item of its own.
+                page = detail_url or (row['detail_url'] if _web_origin(row['detail_url']) == _web_origin(feed['url']) else '')
+                connection.execute('UPDATE downloads SET detail_url=?,favorite_settings=? WHERE id=?',
+                                   (page, json.dumps(_favorite_settings(feed)), row['id']))
             if rediscovered and (row['retry_policy'] != policy or row['feed_url_hash'] != source
                                  or row['title'] != values[1] or row['description'] != values[2] or alias):
                 due = self._configure_row(connection, row, feed, item, source, policy)
@@ -617,9 +800,10 @@ class HistoryStore:
         cursor = connection.execute("""INSERT INTO downloads
             (feed_name,title,description,downloader,save_path,tags,category,size,seeders,leechers,status,
              url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy,torrent_hash,
-             favorite_settings) VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?,?,?)""",
+             favorite_settings,detail_url) VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?,?,?,?)""",
             values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
-                      feed.get('retry_interval_minutes', 10), source, policy, magnet_hash or '', json.dumps(_favorite_settings(feed))))
+                      feed.get('retry_interval_minutes', 10), source, policy, magnet_hash or '',
+                      json.dumps(_favorite_settings(feed)), detail_url))
         if detail_key:
             connection.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, cursor.lastrowid))
         return cursor.lastrowid
@@ -662,7 +846,14 @@ class HistoryStore:
                 connection.execute('''UPDATE rss_favorites SET torrent_hash=? WHERE current_history_id=?
                     AND torrent_hash='' AND url=? AND feed_url_hash=?''',
                     (torrent_hash, row['id'], row['url'], row['feed_url_hash']))
+                if row['detail_url']:
+                    connection.execute('''UPDATE rss_favorites SET detail_url=?
+                        WHERE detail_url='' AND feed_id=? AND torrent_hash=?
+                        AND (feed_url_hash=? OR feed_url=?)''', (row['detail_url'], row['feed_id'], torrent_hash,
+                                row['feed_url_hash'], _web_origin(row['detail_url'])))
                 owner = self._hash_owner(connection, torrent_hash, exclude_id=row['id'])
+                if owner and row['detail_url']:
+                    self._remember_detail(connection, owner, row['feed_id'], row['feed_url_hash'], url, row['detail_url'])
                 if owner is None or (row['torrent_hash'] and owner['status'] == 'failed'):
                     connection.execute('UPDATE downloads SET torrent_hash=?,hash_claimed=1,updated_at=? WHERE id=?',
                                        (torrent_hash, _now(), row['id']))
@@ -683,11 +874,13 @@ class HistoryStore:
                                       row['retry_interval_minutes'], row['retry_enabled'])
                     connection.execute("""UPDATE downloads SET title=?,description=?,size=coalesce(?,size),
                         seeders=coalesce(?,seeders),leechers=coalesce(?,leechers),retry_count=?,
-                        retry_interval_minutes=?,retry_enabled=?,retry_policy=?,feed_url_hash=?,next_retry_at=?
-                        WHERE id=?""", (row['title'], row['description'], row['size'], row['seeders'],
+                        retry_interval_minutes=?,retry_enabled=?,retry_policy=?,
+                        detail_url=CASE WHEN feed_url_hash!=? THEN ? ELSE detail_url END,
+                        feed_url_hash=?,favorite_settings=?,next_retry_at=? WHERE id=?""", (row['title'], row['description'], row['size'], row['seeders'],
                                         row['leechers'], row['retry_count'],
                                         row['retry_interval_minutes'], row['retry_enabled'], row['retry_policy'],
-                                        row['feed_url_hash'], due, owner['id']))
+                                        row['feed_url_hash'], row['detail_url'], row['feed_url_hash'],
+                                        row['favorite_settings'], due, owner['id']))
                 else:
                     connection.execute('INSERT OR REPLACE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
                                        (key, torrent_hash))
@@ -710,18 +903,21 @@ class HistoryStore:
                 ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=?""",
                        (added_at, client_type, identifier))
 
-    def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None):
+    def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True):
         if not isinstance(downloader, str) or not downloader.strip() or not isinstance(torrent_hash, str) or not torrent_hash.strip():
             raise ValueError('下载器名称及任务哈希不能为空')
         with self._connection() as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
+            now = _now()
             cursor = connection.execute("""UPDATE downloads SET status='success',downloader=?,
                 torrent_hash=coalesce(nullif(torrent_hash,''),?),updated_at=?,message=''
                 WHERE id=? AND kind='download' AND status='submitting'""",
-                                        (downloader, torrent_hash, _now(), identifier))
+                                        (downloader, torrent_hash, now, identifier))
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
-            self.track_created(connection, identifier, added_at, client_type)
+            if submitted:
+                connection.execute('INSERT INTO rss_submissions(download_id,submitted_at) VALUES (?,?)', (identifier, now))
+                self.track_created(connection, identifier, added_at, client_type)
 
     def fail(self, identifier, message, uncertain=False):
         status = 'uncertain' if uncertain else 'failed'
@@ -736,8 +932,7 @@ class HistoryStore:
                               row['retry_enabled'] and not uncertain)
             connection.execute("UPDATE downloads SET status=?,updated_at=?,message=?,next_retry_at=? WHERE id=?",
                                (status, now, message, due, identifier))
-            connection.execute('INSERT INTO download_failures(download_id,attempt,at,message) VALUES (?,?,?,?)',
-                               (identifier, row['attempts'], now, message))
+            return row['attempts'], due
 
     def _activity_path(self, identifier):
         return self.path.with_name(f'.{self.path.name}.{identifier}.lock')
@@ -757,7 +952,7 @@ class HistoryStore:
         return guard
 
     @contextmanager
-    def processing(self, identifier, *, for_expiry=False, for_missing=False):
+    def processing(self, identifier, *, for_expiry=False, for_missing=False, transfer_id=None):
         """Protect a live request; a deleted or superseded reservation must skip I/O."""
         path = self._activity_path(identifier)
         guard = None
@@ -767,8 +962,15 @@ class HistoryStore:
                 condition = "status='success' AND expiry_added_at IS NOT NULL" if for_expiry else "status='submitting'"
                 if for_missing:
                     condition = "status='success' AND EXISTS (SELECT 1 FROM missing_downloads WHERE download_id=downloads.id)"
-                row = db.execute(f"SELECT 1 FROM downloads WHERE id=? AND {condition}",
-                                 (identifier,)).fetchone()
+                params = (identifier,)
+                if transfer_id is not None:
+                    # The temporary issue can resolve during the RPC. Its parent
+                    # stays guarded until the daemon returns, even if that row disappears.
+                    condition = """kind='download' AND status='success' AND EXISTS (
+                        SELECT 1 FROM downloads r WHERE r.id=? AND r.kind='transfer' AND r.status='submitting'
+                        AND r.torrent_hash=lower(trim(downloads.torrent_hash)) AND r.downloader=downloads.downloader)"""
+                    params = (identifier, transfer_id)
+                row = db.execute(f"SELECT 1 FROM downloads WHERE id=? AND {condition}", params).fetchone()
                 if row:
                     guard = self._lock_activity(path)
             yield guard is not None
@@ -825,7 +1027,6 @@ class HistoryStore:
             ids = [(r['id'],) for r in related]
             db.executemany('DELETE FROM rss_detail_ids WHERE download_id=?', ids)
             db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
-            db.executemany('DELETE FROM download_failures WHERE download_id=?', ids)
             return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
 
     def add_favorite(self, record_id, feeds=()):
@@ -849,7 +1050,7 @@ class HistoryStore:
                 settings = _favorite_settings(match) if match else {'feed_url': '', 'proxy': False}
                 settings['tags'] = row['tags']
             now = _now()
-            fields = ('url', 'torrent_hash', 'feed_id', 'feed_name', 'feed_url_hash', 'title',
+            fields = ('url', 'detail_url', 'torrent_hash', 'feed_id', 'feed_name', 'feed_url_hash', 'title',
                       'downloader', 'save_path', 'category', 'status', 'size', 'seeders', 'leechers')
             cursor = db.execute(f"""INSERT INTO rss_favorites
                 ({','.join(fields)},history_id,current_history_id,created_at,updated_at,feed_url,proxy,tags)
@@ -925,7 +1126,8 @@ class HistoryStore:
                     identifier = row['id']
                     db.execute("""UPDATE downloads SET replay_guard='submitting', attempts=attempts+1,
                         status=CASE WHEN status='success' THEN status ELSE 'submitting' END,
-                        next_retry_at=NULL WHERE id=?""", (identifier,))
+                        detail_url=coalesce(nullif(detail_url,''),?),next_retry_at=NULL WHERE id=?""",
+                               (favorite['detail_url'], identifier))
                 else:
                     if any(r['url_hash'] == key for r in rows):
                         key = 'favorite:' + str(favorite_id)
@@ -933,12 +1135,12 @@ class HistoryStore:
                     identifier = db.execute("""INSERT INTO downloads
                         (url_hash, url, feed_id, feed_name, title, downloader, save_path, tags, category,
                          torrent_hash, feed_url_hash, size, seeders, leechers, favorite_settings, created_at,
-                         updated_at, status, replay_guard, retry_enabled)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'submitting','submitting',0)""",
+                         updated_at, detail_url, status, replay_guard, retry_enabled)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'submitting','submitting',0)""",
                         (key, favorite['url'], favorite['feed_id'], favorite['feed_name'], favorite['title'],
                          favorite['downloader'], favorite['save_path'], favorite['tags'] or '', favorite['category'],
                          digest, favorite['feed_url_hash'], favorite['size'], favorite['seeders'], favorite['leechers'],
-                         settings, now, now)).lastrowid
+                         settings, now, now, favorite['detail_url'])).lastrowid
                 path = self._activity_path(identifier)
                 guard = self._lock_activity(path)
                 db.execute("""UPDATE rss_favorites SET replay_status='submitting', replay_message='', updated_at=?
@@ -1000,18 +1202,17 @@ class HistoryStore:
                     client = task.client_type if isinstance(task, CreatedTask) else None
                     self.track_created(db, identifier, birth, client)
                     db.execute('DELETE FROM completed_transfers WHERE download_id=?', (identifier,))
-                if status != 'success':
-                    db.execute("""INSERT INTO download_failures(download_id,attempt,at,message)
-                        SELECT id,attempts,?,? FROM downloads WHERE id=?""", (now, message, identifier))
+                    db.execute('''INSERT INTO rss_submissions(download_id,submitted_at) VALUES (?,?)
+                        ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at''', (identifier, now))
                 db.execute("""UPDATE rss_favorites SET replay_status=?,replay_message=?,updated_at=? WHERE id=?""",
                            (status, message, now, favorite_id))
             return {'success': status == 'success', 'status': status, 'reused': reused, 'message': message,
                     'record_id': identifier}
 
-    def _page_filter(self, search, status, feed_id, page, page_size, *, history=False, kind=''):
+    def _page_filter(self, search, status, feed_id, page, page_size, *, history=False, kind='', tag='', category=''):
         if type(page) is not int or not 1 <= page <= 1000000 or type(page_size) is not int or not 1 <= page_size <= 200:
             raise ValueError('页码必须为 1 至 1000000，每页数量为 1 至 200')
-        if not all(isinstance(value, str) for value in (search, status, feed_id, kind)):
+        if not all(isinstance(value, str) for value in (search, status, feed_id, kind, tag, category)):
             raise ValueError('筛选参数必须为文本')
         if status and status not in self.STATUSES and not (history and status == 'removed'):
             raise ValueError('历史状态无效')
@@ -1029,14 +1230,17 @@ class HistoryStore:
             parameters.append(status)
             if history and status == 'success':
                 clauses.append('task_removed_at IS NULL')
-        for field, value in (('feed_id', feed_id), ('kind', kind)):
+        if tag:
+            clauses.append('has_tag(tags, ?)')
+            parameters.append(tag)
+        for field, value in (('feed_id', feed_id), ('kind', kind), ('category', category)):
             if value:
                 clauses.append(field + '=?')
                 parameters.append(value)
         return (' WHERE ' + ' AND '.join(clauses) if clauses else ''), parameters
 
-    def query_favorites(self, search='', status='', feed_id='', page=1, page_size=50):
-        where, parameters = self._page_filter(search, status, feed_id, page, page_size)
+    def query_favorites(self, search='', status='', feed_id='', page=1, page_size=50, tag='', category=''):
+        where, parameters = self._page_filter(search, status, feed_id, page, page_size, tag=tag, category=category)
         with self._connection() as db:
             db.execute('BEGIN')
             total = db.execute('SELECT count(*) FROM rss_favorites' + where, parameters).fetchone()[0]
@@ -1044,32 +1248,36 @@ class HistoryStore:
                               ' ORDER BY id DESC LIMIT ? OFFSET ?', parameters + [page_size, (page - 1) * page_size])
             return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
 
-    def query(self, search='', status='', feed_id='', page=1, page_size=50, kind=''):
-        where, parameters = self._page_filter(search, status, feed_id, page, page_size, history=True, kind=kind)
-        with self._connection() as connection:
-            connection.execute('BEGIN')
-            total = connection.execute('SELECT count(*) FROM downloads' + where, parameters).fetchone()[0]
-            rows = connection.execute("""SELECT *, (SELECT f.id FROM rss_favorites f
-                WHERE f.current_history_id=downloads.id) AS favorite_id FROM downloads""" + where +
-                                      ' ORDER BY id DESC LIMIT ? OFFSET ?',
-                                      parameters + [page_size, (page - 1) * page_size]).fetchall()
-            items = {row['id']: dict(row, attempt_log=[]) for row in rows}
-            if items:
-                placeholders = ','.join('?' for _ in items)
-                events = connection.execute(f"""SELECT download_id,attempt,at,message FROM download_failures
-                    WHERE download_id IN ({placeholders}) ORDER BY download_id,attempt""", tuple(items))
-                for event in events:
-                    items[event['download_id']]['attempt_log'].append(
-                        {key: event[key] for key in ('attempt', 'at', 'message')})
-            for item in items.values():
-                for field in ('task_generation', 'description', 'feed_url_hash', 'favorite_settings', 'replay_guard', 'retry_policy', 'retry_enabled', 'hash_claimed', 'expiry_added_at', 'expiry_client_type'):
-                    item.pop(field)
-        return {'items': list(items.values()), 'total': total, 'page': page, 'page_size': page_size}
+    def query(self, search='', status='', feed_id='', page=1, page_size=50, kind='', tag='', category=''):
+        where, parameters = self._page_filter(search, status, feed_id, page, page_size,
+                                              history=True, kind=kind, tag=tag, category=category)
+        with self._connection() as db:
+            db.execute('BEGIN')
+            total = db.execute('SELECT count(*) FROM submitted_downloads' + where, parameters).fetchone()[0]
+            rows = db.execute("""SELECT id,title,feed_id,feed_name,downloader,save_path,tags,category,
+                torrent_hash,kind,status,created_at,updated_at,submitted_at,task_removed_at,size,seeders,leechers,
+                detail_url,(SELECT f.id FROM rss_favorites f WHERE f.current_history_id=d.id) AS favorite_id
+                FROM submitted_downloads d""" + where + ' ORDER BY submitted_at DESC,id DESC LIMIT ? OFFSET ?',
+                              parameters + [page_size, (page - 1) * page_size])
+            return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
+
+    def filter_options(self):
+        with self._connection() as db:
+            rows = db.execute("""SELECT DISTINCT tags,category FROM submitted_downloads
+                UNION SELECT tags,category FROM rss_favorites""")
+            tags, categories = set(), set()
+            for row in rows:
+                tags.update(_tag_values(row['tags']))
+                if row['category']:
+                    categories.add(row['category'])
+        def ordered(values):
+            return sorted(values, key=lambda v: (v.casefold(), v))
+        return {'tags': ordered(tags), 'categories': ordered(categories)}
 
     def historical_feeds(self):
         with self._connection() as connection:
-            rows = connection.execute("""SELECT feed_id, feed_name FROM downloads
-                WHERE id IN (SELECT max(id) FROM downloads GROUP BY feed_id)
+            rows = connection.execute("""SELECT feed_id, feed_name FROM submitted_downloads
+                WHERE id IN (SELECT max(id) FROM submitted_downloads GROUP BY feed_id)
                 ORDER BY id DESC""")
             names = {row['feed_id']: row['feed_name'] for row in rows}
             for row in connection.execute('''SELECT feed_id,feed_name FROM rss_favorites
@@ -1112,10 +1320,11 @@ def _download_url(item):
 
 
 class RssEngine:
-    def __init__(self, store, fetch, submit, *, current=lambda: True, on_event=None):
+    def __init__(self, store, fetch, submit, *, current=lambda: True, on_event=None, log=lambda *args, **kwargs: None):
         self.store, self.fetch, self.submit = store, fetch, submit
         self.current = current
         self.on_event = on_event
+        self.log = log
 
     @staticmethod
     def _counters():
@@ -1171,6 +1380,7 @@ class RssEngine:
             permitted, held, notice = self.store.batch_plan(feed, batch, len(items))
             if held:
                 counters['held'] = held
+                self.log(feed, '整批暂缓。' + (notice or f'本次暂缓 {held} 条'))
                 if notice and self.on_event and self.current():
                     self.on_event(feed, '整批暂缓', '', notice, '')
                 return counters
@@ -1185,6 +1395,7 @@ class RssEngine:
             identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
         except Exception:
             # Without a durable claim, never send a request to a downloader.
+            self.log(feed, '下载提交失败，无法保存提交前的去重记录', error=True)
             counters['failed'] += 1
             return
         if identifier is None:
@@ -1199,6 +1410,7 @@ class RssEngine:
                     counters['duplicate'] += 1
         except (sqlite3.Error, OSError, HistoryBusy):
             counters['failed'] += 1
+            self.log(feed, '未能处理下载任务，请检查数据库或等待当前请求完成', record_id=identifier, error=True)
         if event and self.on_event:
             action, detail, downloader = event
             self.on_event(feed, action, item['title'], detail, downloader, record_id=identifier)
@@ -1206,6 +1418,7 @@ class RssEngine:
     def _submit_reserved(self, feed, item, url, identifier, counters):
         try:
             result = self.submit(feed, item, url)
+            submitted = not isinstance(result, ExistingTask)
             added_at = client_type = None
             if isinstance(result, CreatedTask):
                 if (feed.get('auto_remove_hours') or feed.get('remove_missing_content')) and type(result.added_at) is int and result.added_at > 0:
@@ -1215,6 +1428,7 @@ class RssEngine:
                     or not all(isinstance(value, str) and value.strip() for value in result)):
                 raise RuntimeError('下载器没有返回可确认的任务标识')
         except DuplicateTorrent:
+            self.log(feed, '已跳过哈希相同的种子', record_id=identifier)
             counters['duplicate'] += 1
         except SubmissionRejected as error:
             counters['failed'] += 1
@@ -1224,23 +1438,30 @@ class RssEngine:
             return self._record_failure(identifier, feed, uncertain=True)
         else:
             try:
-                self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type)
+                self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type,
+                                  submitted=submitted)
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.
                 counters['uncertain'] += 1
                 return self._record_failure(identifier, feed, uncertain=True)
             else:
-                counters['downloaded'] += 1
-                if not isinstance(result, ExistingTask):
+                if submitted:
+                    counters['downloaded'] += 1
                     return '新增下载', '', result[0]
+                counters['duplicate'] += 1
+                self.log(feed, '复用下载器已有任务，已跳过新增下载', record_id=identifier)
 
     def _record_failure(self, identifier, feed, uncertain, message=None):
         message = message or ('下载提交结果待确认；为避免重复下载，不会自动重发'
                               if uncertain else '下载器明确拒绝或提交前检查失败')
         try:
-            self.store.fail(identifier, message, uncertain=uncertain)
+            attempt, due = self.store.fail(identifier, message, uncertain=uncertain)
         except Exception:
             # Leave the committed reservation intact if the database is unavailable.
+            self.log(feed, f'{message}。未能写入重试状态，请检查数据库', record_id=identifier, error=True)
             return None
-        return ('提交结果待确认' if uncertain else '下载提交失败', message, feed['downloader'])
+        action = '提交结果待确认' if uncertain else '下载提交失败'
+        schedule = f'下次重试 {due}' if due else '本轮未安排重试'
+        self.log(feed, f'{action}，第 {attempt} 次。{message}。{schedule}', record_id=identifier, error=True)
+        return action, message, feed['downloader']

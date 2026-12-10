@@ -24,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.9.0'
+    plugin_version = '1.10.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -44,13 +44,13 @@ class CustomRssSubscribe(_PluginBase):
         self._error = ''
         self._history_query = {
             'search': str(config.get('history_search') or ''),
-            'status': str(config.get('history_status') or ''),
+            'status': config.get('history_status') if config.get('history_status') in ('success', 'removed') else '',
             'feed_id': str(config.get('history_feed_id') or ''),
             'page': self._integer(config.get('history_page'), 1, 1, 1000000),
             'page_size': self._integer(config.get('history_page_size'), 50, 1, 200),
         }
         try:
-            self._store = HistoryStore(self.get_data_path() / 'history.sqlite3')
+            self._store = HistoryStore(self.get_data_path() / 'history.sqlite3', log=self._log_event)
         except Exception:
             self._error = '无法打开历史数据库，请检查插件数据目录和数据库；未启用下载任务。'
             self._enabled = False
@@ -90,6 +90,7 @@ class CustomRssSubscribe(_PluginBase):
                 send(stats)
 
         try:
+            self._store.backfill_detail_urls(self._feeds)
             helper = DownloaderHelper()
             try:
                 configs = helper.get_configs() or {}
@@ -103,11 +104,11 @@ class CustomRssSubscribe(_PluginBase):
             self._store.cancel_inactive(feed['id'] for feed in active)
             for feed in active:
                 self._store.configure_retries(feed)
-            self._reads = FeedReads(self._store, on_event=on_event)
-            self._reads.configure(active)
+            self._reads = FeedReads(self._store, on_event=on_event, log=self._log_event)
+            self._reads.configure(active, configured=self._feeds if not self._error else None)
             transfer_client = TransferClient(helper)
-            self._monitor = TransferMonitor(self._store, transfer_client, on_event=on_event)
-            self._monitor.configure(active)
+            self._monitor = TransferMonitor(self._store, transfer_client, on_event=on_event, log=self._log_event)
+            self._monitor.configure(active, configured=self._feeds if not self._error else None)
         except Exception:
             self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
             self._enabled = False
@@ -116,8 +117,24 @@ class CustomRssSubscribe(_PluginBase):
 
         self._engine = RssEngine(self._store, lambda feed: self._read(feed, generation),
                                  lambda feed, item, url: self._submit(feed, item, url, generation),
-                                 current=lambda: self._current(generation), on_event=on_event)
+                                 current=lambda: self._current(generation), on_event=on_event, log=self._log_event)
         self._stopped = False
+
+    def _log_event(self, feed, message, *, record_id=None, error=False):
+        # Names, IDs, titles and URLs are supplied by users or RSS publishers.
+        # A position in the configured list identifies the source without copying those values.
+        position = next((n for n, item in enumerate(self._feeds, 1) if feed and item['id'] == feed['id']), None)
+        source = f'订阅 #{position}，' if position else ''
+        record = f'记录 #{record_id}，' if type(record_id) is int else ''
+        write = logger.error if error else logger.info
+        write(f'{self.plugin_name}：{source}{record}{message}')
+
+    def _log_summary(self, feed, label, result):
+        self._log_event(feed, f"{label}，读取条目={result.get('seen', 0)}，新增下载={result.get('downloaded', 0)}，"
+                        f"重复={result.get('duplicate', 0)}，过滤={result.get('filtered', 0)}，"
+                        f"无效={result.get('invalid', 0)}，失败={result.get('failed', 0)}，"
+                        f"待确认={result.get('uncertain', 0)}，读取失败={result.get('fetch_failed', 0)}，"
+                        f"超限暂缓={result.get('held', 0)}")
 
     def _send_notification(self, feed, action, title, detail, downloader, stats):
         try:
@@ -225,9 +242,11 @@ class CustomRssSubscribe(_PluginBase):
                 if not current():
                     return {'skipped': True}
                 try:
-                    action(feed)
+                    result = action(feed)
+                    if result and any(result.values()):
+                        self._log_summary(feed, label, result)
                 except Exception:
-                    logger.error(f'{self.plugin_name}：{label}失败，请检查历史数据库和下载器状态')
+                    self._log_event(feed, f'{label}失败，请检查历史数据库和下载器状态', error=True)
 
     def _submit(self, feed, item, url, generation=None):
         def ensure_current():
@@ -257,13 +276,10 @@ class CustomRssSubscribe(_PluginBase):
             result = engine.refresh(feed)
             if not self._current(generation):
                 return {'skipped': True}
-            logger.info(f"{self.plugin_name}：刷新完成，成功={result.get('downloaded', 0)}，"
-                        f"重复={result.get('duplicate', 0)}，失败={result.get('failed', 0)}，"
-                        f"待确认={result.get('uncertain', 0)}，RSS读取失败={result.get('fetch_failed', 0)}，"
-                        f"超限暂缓={result.get('held', 0)}")
+            self._log_summary(feed, '刷新完成', result)
             return result
         except Exception:
-            logger.error(f'{self.plugin_name}：刷新未完成，请检查历史数据库与下载器状态')
+            self._log_event(feed, '刷新未完成，请检查历史数据库与下载器状态', error=True)
             return {'failed': 1}
 
     def stop_service(self):
@@ -362,10 +378,12 @@ class CustomRssSubscribe(_PluginBase):
         return {'success': True}
 
     def favorites(self, search: str = '', status: str = '', feed_id: str = '',
-                  page: int = 1, page_size: int = 50, _user: Any = Depends(get_current_active_superuser)):
+                  page: int = 1, page_size: int = 50, tag: str = '', category: str = '',
+                  _user: Any = Depends(get_current_active_superuser)):
         store = self._favorite_store()
         try:
-            return store.query_favorites(search=search, status=status, feed_id=feed_id, page=page, page_size=page_size)
+            return store.query_favorites(search=search, status=status, feed_id=feed_id, tag=tag, category=category,
+                                         page=page, page_size=page_size)
         except ValueError:
             raise HTTPException(status_code=400, detail='收藏查询条件无效') from None
 
@@ -406,6 +424,9 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=400, detail=str(error)) from None
         except (sqlite3.Error, OSError):
             raise HTTPException(status_code=503, detail='无法确认下载结果，请先核对下载器') from None
+        if result['reused'] or not result['success']:
+            self._log_event(None, '收藏重新下载：' + result['message'], record_id=result['record_id'],
+                            error=not result['success'])
         if not result['success']:
             raise HTTPException(status_code=409 if result['status'] == 'uncertain' else 502, detail=result['message'])
         return result
@@ -423,13 +444,13 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=502, detail='无法读取 qBittorrent 分类') from None
 
     def history(self, search: str = '', status: str = '', feed_id: str = '',
-                page: int = 1, page_size: int = 50, kind: str = '',
+                page: int = 1, page_size: int = 50, kind: str = '', tag: str = '', category: str = '',
                 _user: Any = Depends(get_current_active_superuser)):
         if self._store is None:
             return {'items': [], 'total': 0, 'page': 1, 'page_size': 50,
                     'error': '历史数据库不可用'}
         try:
-            return self._store.query(search=search, status=status, feed_id=feed_id, kind=kind,
+            return self._store.query(search=search, status=status, feed_id=feed_id, kind=kind, tag=tag, category=category,
                                      page=page, page_size=page_size)
         except ValueError:
             raise HTTPException(status_code=400, detail='历史查询参数无效，请检查状态、页码及每页数量')
@@ -471,5 +492,6 @@ class CustomRssSubscribe(_PluginBase):
         if self._store is not None:
             for feed_id, name in self._store.historical_feeds():
                 names.setdefault(feed_id, name)
-        return {'feeds': [{'id': key, 'name': name} for key, name in names.items()],
+        filters = self._store.filter_options() if self._store else {'tags': [], 'categories': []}
+        return {**filters, 'feeds': [{'id': key, 'name': name} for key, name in names.items()],
                 'query': self._history_query}

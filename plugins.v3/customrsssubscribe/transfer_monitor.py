@@ -8,13 +8,15 @@ from .engine import HistoryBusy, _digest, _now, _retry_time
 
 
 class TransferMonitor:
-    def __init__(self, store, client, *, on_event=None):
+    def __init__(self, store, client, *, on_event=None, log=lambda *args, **kwargs: None):
         self.store = store
         self.client = client
         self.on_event = on_event
+        self.log = log
 
-    def configure(self, feeds):
+    def configure(self, feeds, *, configured=None):
         by_id = {feed['id']: feed for feed in feeds}
+        known = None if configured is None else {(f['id'], _digest(f['url'])) for f in configured}
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM missing_policies')
@@ -32,7 +34,10 @@ class TransferMonitor:
             for row in db.execute("SELECT * FROM downloads WHERE kind='transfer' AND url_hash LIKE 'transfer:%'"):
                 feed = by_id.get(row['feed_id'])
                 if not feed or _digest(feed['url']) != row['feed_url_hash']:
-                    db.execute("""UPDATE downloads SET next_retry_at=NULL,retry_enabled=0 WHERE id=?""", (row['id'],))
+                    if known is not None and (row['feed_id'], row['feed_url_hash']) not in known:
+                        db.execute('DELETE FROM downloads WHERE id=?', (row['id'],))
+                    else:
+                        db.execute('UPDATE downloads SET next_retry_at=NULL,retry_enabled=0 WHERE id=?', (row['id'],))
                     continue
                 count, interval = feed['retry_count'], feed['retry_interval_minutes']
                 due = (_retry_time(row['updated_at'], row['attempts'], count, interval, True)
@@ -70,15 +75,18 @@ class TransferMonitor:
                         return
                     state, baseline = states.get(row['torrent_hash'], ('unknown', None))
                     try:
-                        self._apply_content_observation(row, state, baseline, observed_at, feed_key, current)
+                        self._apply_content_observation(row, state, baseline, observed_at, feed, current)
                     except HistoryBusy:
                         continue
                     except Exception:
+                        self.log(feed, '下载内容检查或自动移除结果待确认，下次将重新核对',
+                                 record_id=row['download_id'], error=True)
                         failed = True
         if failed:
             raise RuntimeError('下载内容检查未完成，下次将重新核对')
 
-    def _apply_content_observation(self, row, state, baseline, now, feed_key, current):
+    def _apply_content_observation(self, row, state, baseline, now, feed, current):
+        feed_key = (feed['id'], _digest(feed['url']))
         identifier = row['download_id']
         token = (identifier, row['revision'], row['added_at'], row['client_type'], *feed_key)
         condition = """download_id=? AND revision=? AND added_at=? AND client_type=?
@@ -99,9 +107,8 @@ class TransferMonitor:
                         db.execute('BEGIN IMMEDIATE')
                         authorized = db.execute('UPDATE missing_downloads SET removal_requested_at=? WHERE '+condition,
                                                 (_now(), *token)).rowcount
-                        if authorized:
-                            db.execute("UPDATE downloads SET message='下载内容已删除，正在等待下载器确认移除任务' WHERE id=?",
-                                       (identifier,))
+                    if authorized:
+                        self.log(feed, '下载内容已删除，正在请求移除下载任务', record_id=identifier)
                     return bool(authorized)
 
                 removed = self.client.remove_missing(row['downloader'], row['torrent_hash'], row['added_at'],
@@ -111,17 +118,21 @@ class TransferMonitor:
                         db.execute('BEGIN IMMEDIATE')
                         db.execute('DELETE FROM missing_downloads WHERE download_id=?', (identifier,))
                         db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,
-                            updated_at=:now,task_removed_at=:now,message='下载内容已删除，已移除下载任务并保留历史' WHERE id=:id""", {'now': _now(), 'id': identifier})
+                            updated_at=:now,task_removed_at=:now WHERE id=:id""", {'now': _now(), 'id': identifier})
                         db.execute('INSERT OR IGNORE INTO completed_transfers(download_id) VALUES(?)', (identifier,))
+                        self._clear_issue(db, row)
+                    self.log(feed, '下载内容已删除，已移除下载任务', record_id=identifier)
             return
         if state == 'detached':
             with self.store._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 deleted = db.execute('DELETE FROM missing_downloads WHERE '+condition, token).rowcount
-                if deleted and row['removal_requested_at']:
-                    db.execute("""UPDATE downloads SET updated_at=?,message='原任务已消失或被替换，自动移除结果待确认，历史已保留'
-                        WHERE id=?""", (_now(), identifier))
+            if deleted:
+                message = ('原任务已消失或被替换，自动移除结果待确认' if row['removal_requested_at']
+                           else '原任务已消失或被替换，已结束下载内容检查')
+                self.log(feed, message, record_id=identifier, error=bool(row['removal_requested_at']))
             return
+        updated = False
         with self.store._connection() as db, db:
             missing = state == 'missing' and previous is not None and baseline == previous
             next_since = (since if since is not None else now) if missing else None
@@ -132,8 +143,10 @@ class TransferMonitor:
                 updated = db.execute("""UPDATE missing_downloads SET baseline=?,missing_since=?,revision=revision+1,
                     removal_requested_at=CASE WHEN ? THEN NULL ELSE removal_requested_at END WHERE """+condition,
                            (next_baseline, next_since, restored, *token)).rowcount
-                if restored and updated:
-                    db.execute("UPDATE downloads SET message='下载内容已恢复，原任务仍在下载器中' WHERE id=?", (identifier,))
+        if updated and missing and since is None:
+            self.log(feed, '检测到下载内容缺失，等待下次核对', record_id=identifier)
+        elif updated and state == 'present' and (restored or since is not None):
+            self.log(feed, '下载内容已恢复，原任务仍在下载器中', record_id=identifier)
 
     def expire(self, feed, current=lambda: True):
         hours = feed.get('auto_remove_hours', 0)
@@ -176,16 +189,16 @@ class TransferMonitor:
                     state = states.get(row['torrent_hash'])
                     if state in ('due', 'detached'):
                         try:
-                            self._expire_one(row, state, cutoff, policy_current)
+                            self._expire_one(feed, row, state, cutoff, policy_current)
                         except HistoryBusy:
                             continue
                         except Exception:
-                            # A fresh lookup resolves a lost reply on the next scan.
+                            self.log(feed, '自动删种结果待确认，下次将重新核对', record_id=row['id'], error=True)
                             had_error = True
         if had_error:
             raise RuntimeError('自动删种检查未完成，将在下次检查时重试')
 
-    def _expire_one(self, row, state, cutoff, current):
+    def _expire_one(self, feed, row, state, cutoff, current):
         with self.store.processing(row['id'], for_expiry=True) as active:
             if not active or not current():
                 return
@@ -206,9 +219,18 @@ class TransferMonitor:
             with self.store._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('DELETE FROM missing_downloads WHERE download_id=?', (row['id'],))
-                db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,message=:message,
+                db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,
                     updated_at=:now,task_removed_at=CASE WHEN :removed THEN :now ELSE task_removed_at END
-                    WHERE id=:id""", {'message': message, 'now': _now(), 'removed': state=='due', 'id': row['id']})
+                    WHERE id=:id""", {'now': _now(), 'removed': state == 'due', 'id': row['id']})
+
+                self._clear_issue(db, row)
+                db.execute('INSERT OR IGNORE INTO completed_transfers(download_id) VALUES(?)', (row['id'],))
+            self.log(feed, message, record_id=row['id'])
+
+    @staticmethod
+    def _clear_issue(db, task):
+        key = 'transfer:' + _digest(task['downloader'] + '\0' + task['torrent_hash'].strip().lower())
+        db.execute("DELETE FROM downloads WHERE kind='transfer' AND url_hash=?", (key,))
 
     def scan(self, feed, current=lambda: True):
         if not current():
@@ -217,7 +239,7 @@ class TransferMonitor:
             open_hashes = {r['url_hash'] for r in db.execute(
                 "SELECT url_hash FROM downloads WHERE kind='transfer' AND feed_id=? AND url_hash LIKE 'transfer:%'",
                 (feed['id'],))}
-            rows = db.execute("""SELECT d.id,d.task_generation,d.title,d.url,d.torrent_hash,d.downloader,d.save_path,d.tags,d.category
+            rows = db.execute("""SELECT d.id,d.task_generation,d.title,d.torrent_hash,d.downloader
                 FROM downloads d
                 LEFT JOIN completed_transfers c ON c.download_id=d.id
                 WHERE d.kind='download' AND d.status='success' AND d.feed_id=?
@@ -237,7 +259,7 @@ class TransferMonitor:
                 try:
                     states = self.client.inspect(name, batch)
                 except Exception:
-                    # A disconnected downloader says nothing about task presence or health.
+                    self.log(feed, f'下载任务检查失败，无法核对本批 {len(batch)} 项的状态', error=True)
                     continue
                 for digest in batch:
                     if not current():
@@ -246,21 +268,25 @@ class TransferMonitor:
                         continue
                     state, detail = states[digest]
                     key = 'transfer:' + _digest(name + '\0' + digest)
-                    if state == 'checking' or (state in ('active', 'paused') and key not in open_hashes):
+                    if state in ('checking', 'active', 'paused') and key not in open_hashes:
                         continue
-                    reserved = self._observe(feed, tasks[digest], digest, key, state, detail)
-                    if reserved and current():
+                    task_id = tasks[digest]['id']
+                    outcome = self._observe(feed, tasks[digest], digest, key, state, detail)
+                    if isinstance(outcome, str):
+                        self.log(feed, outcome, record_id=task_id)
+                    elif outcome and current():
                         try:
-                            with self.store.processing(reserved) as active:
+                            with self.store.processing(task_id, transfer_id=outcome) as active:
                                 if active and current():
+                                    self.log(feed, '正在请求下载器重新校验原任务', record_id=task_id)
                                     self.client.recover(name, digest, current=current)
                         except Exception:
                             # The request may already have reached the daemon. The
                             # reservation consumes one retry; confirm by observing again.
-                            pass
+                            self.log(feed, '下载器校验请求结果待确认，将继续检查原任务', record_id=task_id, error=True)
 
     def _observe(self, feed, task, digest, key, state, detail):
-        """Return the history ID only to the worker that reserved this recovery attempt."""
+        """Return a status message, or the reservation ID for the worker responsible for the recheck."""
         now = _now()
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -278,36 +304,36 @@ class TransferMonitor:
                 return False
             if state in ('active', 'done', 'missing', 'paused'):
                 if row:
-                    resolved = state in ('active', 'done')
-                    message = {'done': '下载已完成', 'active': '原任务已恢复',
-                               'missing': '原任务已移除，已停止自动恢复',
-                               'paused': '原任务已暂停，已停止自动恢复'}[state]
-                    db.execute("""UPDATE downloads SET status=?,message=?,updated_at=?,next_retry_at=NULL,
-                        url_hash='closed-transfer:' || id WHERE id=?""",
-                               ('success' if resolved else 'failed', message, now, row['id']))
+                    db.execute('DELETE FROM downloads WHERE id=?', (row['id'],))
+                if row or state in ('done', 'missing'):
+                    return {'done': '下载已完成', 'active': '原任务已恢复',
+                            'missing': '原任务已移除，已停止自动恢复',
+                            'paused': '原任务已暂停，已停止自动恢复'}[state]
                 return False
+            if state == 'checking' and row and row['message'] != '正在校验':
+                db.execute("UPDATE downloads SET message='正在校验' WHERE id=?", (row['id'],))
+                return '下载器正在校验原任务'
             if state != 'error':
                 return False
             count, interval = feed['retry_count'], feed['retry_interval_minutes']
             if not row:
                 due = _retry_time(now, 1, count, interval, True)
-                entry = db.execute("""INSERT INTO downloads(kind,url_hash,url,feed_id,feed_name,title,
-                    downloader,save_path,tags,category,torrent_hash,feed_url_hash,status,message,attempts,
+                db.execute("""INSERT INTO downloads(kind,url_hash,url,feed_id,feed_name,title,
+                    downloader,save_path,tags,category,torrent_hash,feed_url_hash,status,attempts,
                     retry_count,retry_interval_minutes,created_at,updated_at,next_retry_at)
-                    VALUES ('transfer',?,?,?,?,?,?,?,?,?,?,?,'failed',?,1,?,?,?,?,?)""",
-                    (key, task['url'], feed['id'], feed['name'], task['title'], task['downloader'],
-                     task['save_path'], task['tags'], task['category'], digest, _digest(feed['url']),
-                     detail, count, interval, now, now, due))
-                identifier, attempt = entry.lastrowid, 1
+                    VALUES ('transfer',?,'',?,'','',?,'','','',?,?,'failed',1,?,?,?,?,?)""",
+                           (key, feed['id'], task['downloader'], digest, _digest(feed['url']),
+                            count, interval, now, now, due))
+                attempt = 1
             elif row['status'] == 'submitting':
                 # Give the asynchronous verify command time to enter the checking
                 # state. Concurrent scans may hold an observation from before it ran.
                 if datetime.fromisoformat(now) - datetime.fromisoformat(row['updated_at']) < timedelta(minutes=1):
                     return False
                 due = _retry_time(now, row['attempts'], count, interval, True)
-                db.execute("""UPDATE downloads SET status='failed',message=?,updated_at=?,next_retry_at=?
-                           WHERE id=?""", (detail, now, due, row['id']))
-                identifier, attempt = row['id'], row['attempts']
+                db.execute("""UPDATE downloads SET status='failed',message='',updated_at=?,next_retry_at=?
+                           WHERE id=?""", (now, due, row['id']))
+                attempt = row['attempts']
             else:
                 if not row['next_retry_at'] or row['next_retry_at'] > now or row['attempts'] > count:
                     return False
@@ -315,12 +341,8 @@ class TransferMonitor:
                            next_retry_at=NULL,updated_at=? WHERE id=?""",
                            ('正在恢复原下载任务，等待下载器确认', now, row['id']))
                 return row['id']
-            self._log_failure(db, identifier, attempt, now, detail)
+        schedule = f'下次重试 {due}' if due else '本轮未安排重试'
+        self.log(feed, f'下载任务出错，第 {attempt} 次。{detail}。{schedule}', record_id=task['id'], error=True)
         if self.on_event is not None:
             self.on_event(feed, '下载任务出错', task['title'], detail, task['downloader'], record_id=task['id'])
         return False
-
-    @staticmethod
-    def _log_failure(db, identifier, attempt, timestamp, detail):
-        db.execute('INSERT INTO download_failures(download_id,attempt,at,message) VALUES (?,?,?,?)',
-                   (identifier, attempt, timestamp, detail))

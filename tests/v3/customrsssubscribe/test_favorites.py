@@ -56,6 +56,8 @@ class FavoritesTests(unittest.TestCase):
         self.assertIsNone(store.get_favorite(favorite_id))
 
     def test_disallow_bookmarks_for_other_history_kinds_and_search_downloads(self):
+        for value in (HASH, 'server', 'Series', 'tv1', '100%'):
+            self.assertEqual(self.store.query(kind='download', search=value)['total'], 1)
         with self.store._connection() as db:
             db.execute("UPDATE downloads SET kind='transfer' WHERE id=?", (self.record,))
         with self.assertRaises(ValueError):
@@ -63,8 +65,7 @@ class FavoritesTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.store.add_favorite(self.record + 1)
         self.assertEqual(self.store.query(kind='download')['total'], 0)
-        for value in (HASH, 'server', 'Series', 'tv1', '100%'):
-            self.assertEqual(self.store.query(kind='transfer', search=value)['total'], 1)
+        self.assertEqual(self.store.query(kind='transfer')['total'], 0)
         with self.assertRaises(ValueError):
             self.store.query(kind='sql')
         with self.assertRaises(ValueError):
@@ -125,7 +126,8 @@ class FavoritesTests(unittest.TestCase):
                     self.store.redownload_favorite(fid, submit)
                 with self.assertRaises(engine.HistoryBusy):
                     self.store.delete_favorite(fid)
-                new_id = self.store.query()['items'][0]['id']
+                self.assertEqual(self.store.query()['total'], 0)
+                new_id = self.store.get_favorite(fid)['current_history_id']
                 with self.assertRaises(engine.HistoryBusy):
                     self.store.delete_history(new_id)
                 self.assertIsNone(self.store.prepare(FEED, ITEM, URL))
@@ -198,8 +200,10 @@ class FavoritesTests(unittest.TestCase):
         result = self.store.redownload_favorite(fid, submit)
         self.assertTrue(result['success'])
         self.assertEqual(self.store.query(feed_id='other')['items'][0]['downloader'], 'Other server')
-        restored, = self.store.query(feed_id='tv1')['items']
-        self.assertEqual((restored['favorite_id'], restored['downloader']), (fid, 'QB server'))
+        self.assertEqual(self.store.query(feed_id='tv1')['total'], 0)
+        favorite = self.store.get_favorite(fid)
+        self.assertEqual((favorite['current_history_id'], favorite['downloader']), (result['record_id'], 'QB server'))
+        self.assertTrue(result['reused'])
 
     def test_favorite_before_acceptance_learns_confirmed_hash_only_for_original_source(self):
         url = 'https://tracker.invalid/later'

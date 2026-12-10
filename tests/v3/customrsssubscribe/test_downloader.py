@@ -139,15 +139,30 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(result.client_type, 'transmission')
             self.assertIsInstance(self.adapter().submit(feed, {}, URL), self.module.ExistingTask)
 
-    def test_racing_legacy_qb_add_without_our_marker_never_owns_expiry(self):
+    def test_racing_legacy_qb_add_without_our_marker_reuses_task_with_or_without_cleanup(self):
         original = self.qb._request
         def race(*args, **kwargs):
             response = original(*args, **kwargs)
             self.qb.rows[0]['tags'] = self.feed['tags']
             return response
         self.qb._request = race
+        for hours in (0, 1):
+            with self.subTest(auto_remove_hours=hours):
+                self.qb.rows.clear()
+                result = self.adapter().submit(dict(self.feed, auto_remove_hours=hours), {}, URL)
+                self.assertIsInstance(result, self.module.ExistingTask)
+
+    def test_matching_qb_receipt_proves_creation_even_if_the_marker_is_missing(self):
+        self.qb.response = {'success_count': 1, 'pending_count': 0, 'added_torrent_ids': [HASH]}
+        original = self.qb._request
+        def add(*args, **kwargs):
+            response = original(*args, **kwargs)
+            self.qb.rows[0]['tags'] = self.feed['tags']
+            return response
+        self.qb._request = add
         result = self.adapter().submit(dict(self.feed, auto_remove_hours=1), {}, URL)
-        self.assertIsInstance(result, self.module.ExistingTask)
+        self.assertEqual(result, ('qb-main', HASH))
+        self.assertNotIsInstance(result, self.module.ExistingTask)
 
     def test_same_second_replacement_during_receipt_verification_is_not_tracked(self):
         for kind in ('qbittorrent', 'transmission'):
@@ -163,12 +178,14 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(result, ('qb-main', HASH))
 
     def test_qb_sets_category_tags_path_without_auto_management(self):
-        result = self.adapter().submit(self.feed, {}, URL)
+        with patch.object(self.module.time, 'sleep', side_effect=AssertionError('unexpected cleanup verification')):
+            result = self.adapter().submit(self.feed, {}, URL)
         self.assertEqual(result, ('qb-main', HASH))
+        self.assertNotIsInstance(result, self.module.ExistingTask)
         args, _ = self.qb.added[0]
         self.assertEqual(args['savepath'], '/mapped/downloads/tv')
         self.assertEqual(args['category'], 'shows')
-        self.assertEqual(args['tags'], 'rss,tv')
+        self.assertEqual(self.qb.rows[0]['tags'], 'rss,tv')
         self.assertEqual(args['autoTMM'], 'false')
 
     def test_qb_blank_path_uses_category_rules_or_client_defaults(self):
@@ -190,7 +207,7 @@ class AdapterTests(unittest.TestCase):
                 feed = {key: value for key, value in self.feed.items() if key != 'tags'}
                 self.qb.rows.clear()
                 self.assertEqual(self.adapter().submit({**feed, **config}, {}, URL), ('qb-main', HASH))
-                self.assertEqual(self.qb.added[-1][0]['tags'], wanted)
+                self.assertEqual(self.qb.rows[0]['tags'], wanted)
 
     def test_qb_category_auto_management_must_take_effect(self):
         add = self.qb._request

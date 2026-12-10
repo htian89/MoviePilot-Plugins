@@ -228,23 +228,21 @@ class DownloaderAdapter:
         if existing:
             return str(existing.get('hash') or torrent_hash), False, None
 
-        marker = 'MP-RSS-' + uuid4().hex if _tracks_cleanup(feed) else ''
+        marker = 'MP-RSS-' + uuid4().hex
         try:
             return self._qb_add(client, feed, content, torrent_hash, mapped, marker)
         finally:
-            if marker:
-                try:
-                    client.torrents_delete_tags(tags=marker)
-                except Exception:
-                    logging.getLogger(__name__).warning('qBittorrent 临时任务标识未能清除')
+            try:
+                client.torrents_delete_tags(tags=marker)
+            except Exception:
+                logging.getLogger(__name__).warning('qBittorrent 临时任务标识未能清除')
 
     def _qb_add(self, client, feed, content, torrent_hash, mapped, marker):
         tags = feed.get('tags')
         data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
                 'paused': 'false', 'stopped': 'false'}
         configured_tags = set(_labels(data['tags']))
-        if marker:
-            data['tags'] = ','.join([*_labels(data['tags']), marker])
+        data['tags'] = ','.join([*_labels(data['tags']), marker])
         if mapped:
             data.update(savepath=mapped, autoTMM='false')
         elif data['category']:
@@ -288,33 +286,32 @@ class DownloaderAdapter:
                 task_id = str(row.get('hash') or torrent_hash)
                 if conflict or rejected or no_additions:
                     return task_id, False, None
+                tagged = marker in _labels(row.get('tags'))
                 if isinstance(result, dict) and result.get('added_torrent_ids'):
                     added_ids = {str(value).lower() for value in result['added_torrent_ids']}
                     if added_ids.isdisjoint((task_id.lower(), torrent_hash, torrent_hash[:40])):
                         raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
+                elif not tagged:
+                    # Older qB returns "Ok." even when another caller wins an add race.
+                    return task_id, False, None
                 if 'autoTMM' in data and row.get('auto_tmm') is not (data['autoTMM'] == 'true'):
                     raise RuntimeError('任务已出现，但自动种子管理设置未生效，请人工确认')
                 if ((mapped and not _same_path(row.get('save_path'), mapped))
                         or (data['category'] and row.get('category') != data['category'])
                         or not configured_tags.issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
-                added_at = row.get('added_on')
-                if marker:
-                    # Older qB returns "Ok." even when another caller wins an add race.
-                    # A private tag submitted with the add identifies this specific request.
-                    if marker not in _labels(row.get('tags')):
-                        return task_id, False, None
-                    if type(added_at) is int and added_at > 0:
-                        # qB timestamps have second precision. Keep the tag until a new
-                        # incarnation can no longer acquire the original timestamp.
-                        time.sleep(1.05)
-                        try:
-                            verified = self._find_qb(client, torrent_hash)
-                        except Exception:
-                            verified = None
-                        if (not verified or verified.get('added_on') != added_at
-                                or marker not in _labels(verified.get('tags'))):
-                            added_at = None
+                added_at = row.get('added_on') if tagged and _tracks_cleanup(feed) else None
+                if type(added_at) is int and added_at > 0:
+                    # qB timestamps have second precision. Keep the tag until a new
+                    # incarnation can no longer acquire the original timestamp.
+                    time.sleep(1.05)
+                    try:
+                        verified = self._find_qb(client, torrent_hash)
+                    except Exception:
+                        verified = None
+                    if (not verified or verified.get('added_on') != added_at
+                            or marker not in _labels(verified.get('tags'))):
+                        added_at = None
                 return task_id, True, added_at
             if attempt < 2:
                 time.sleep(0.5)

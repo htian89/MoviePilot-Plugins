@@ -40,6 +40,10 @@ class EngineTests(unittest.TestCase):
         self.now = self.clock.start()
         self.addCleanup(self.clock.stop)
 
+    def stored_downloads(self, store=None):
+        with (store or self.store)._connection() as db:
+            return db.execute('SELECT * FROM downloads ORDER BY id DESC').fetchall()
+
     def test_limit_counts_filtered_distinct_candidates_and_releases_retries(self):
         config = feed(max_new_per_refresh=2, blacklist=['ignore'])
         old = {'title': 'Known', 'link': 'https://rss.invalid/details.php?id=4',
@@ -119,7 +123,8 @@ class EngineTests(unittest.TestCase):
             runner.refresh(config, fetch=lambda _, value=result: value)
             runner.retry_due(config)
         self.assertEqual(calls, [])
-        row, = restarted.query()['items']
+        self.assertEqual(restarted.query()['total'], 0)
+        row, = self.stored_downloads(restarted)
         self.assertEqual((row['status'], row['attempts']), ('failed', 1))
         self.assertEqual(runner.refresh(config, fetch=lambda _: [item])['downloaded'], 1)
         self.assertEqual(calls, [item['link']])
@@ -216,9 +221,10 @@ class EngineTests(unittest.TestCase):
         item = another.query()['items'][0]
         self.assertEqual(item['status'], 'success')
         self.assertEqual(item['torrent_hash'], 'abcdef')
-        self.assertEqual(item['url'], 'https://torrent.invalid/a?key=a+b%2B')
         self.assertEqual(item['title'], 'One')
-        self.assertEqual(item['attempts'], 1)
+        self.assertTrue({'url', 'attempts', 'attempt_log', 'message'}.isdisjoint(item))
+        stored, = self.stored_downloads(another)
+        self.assertEqual((stored['url'], stored['attempts']), ('https://torrent.invalid/a?key=a+b%2B', 1))
 
     def test_pending_and_uncertain_claims_never_resubmit_after_restart(self):
         for suffix, uncertain in (('pending', False), ('unknown', True)):
@@ -237,7 +243,7 @@ class EngineTests(unittest.TestCase):
         retried = self.engine.HistoryStore(self.db).prepare(feed(), {'title': 'Retry'}, url)
         self.assertEqual(retried, row)
         self.store.finish(retried, 'qB', 'retry-hash')
-        self.assertEqual(self.store.query()['items'][0]['attempts'], 2)
+        self.assertEqual(self.stored_downloads()[0]['attempts'], 2)
 
     def test_retry_settings_validate_limits_and_defaults(self):
         parsed, = self.engine.parse_feeds([feed()])
@@ -254,7 +260,10 @@ class EngineTests(unittest.TestCase):
     def test_due_retry_survives_restart_and_feed_eviction_with_failure_log(self):
         item = {'title': 'Show', 'description': 'HD', 'link': 'https://torrent.invalid/show'}
         config = feed(whitelist=['HD'], retry_count=3, retry_interval_minutes=3)
-        calls = []
+        calls, failures = [], []
+        def log(_feed, message, *, record_id=None, error=False):
+            if error:
+                failures.append((record_id, self.now.return_value, message))
         def submit(config, item, url):
             calls.append((config['downloader'], item['title'], url))
             if len(calls) < 3:
@@ -263,12 +272,12 @@ class EngineTests(unittest.TestCase):
                 raise self.engine.SubmissionRejected.known('下载器明确拒绝添加任务')
             return config['downloader'], 'abc'
 
-        runner = self.engine.RssEngine(self.store, lambda _: [item], submit)
+        runner = self.engine.RssEngine(self.store, lambda _: [item], submit, log=log)
         self.assertEqual(runner.refresh(config)['failed'], 1)
-        row, = self.store.query()['items']
+        row, = self.stored_downloads()
         self.assertEqual(row['next_retry_at'], '2026-01-01T00:05:00+00:00')
         restarted = self.engine.RssEngine(self.engine.HistoryStore(self.db),
-                                          lambda _: self.fail('retry fetched the feed'), submit)
+                                          lambda _: self.fail('retry fetched the feed'), submit, log=log)
         self.now.return_value = '2026-01-01T00:04:59+00:00'
         self.assertEqual(restarted.retry_due(config)['failed'], 0)
         self.now.return_value = '2026-01-01T00:05:00+00:00'
@@ -276,12 +285,15 @@ class EngineTests(unittest.TestCase):
         self.now.return_value = '2026-01-01T00:09:01+00:00'
         config['downloader'] = 'new'
         self.assertEqual(restarted.retry_due(config)['downloaded'], 1)
-        row, = self.store.query()['items']
+        row, = self.stored_downloads()
         self.assertEqual((row['status'], row['attempts'], row['retry_count'], row['next_retry_at']),
                          ('success', 3, 3, None))
-        self.assertEqual(row['attempt_log'], [
-            {'attempt': 1, 'at': '2026-01-01T00:02:00+00:00', 'message': '下载器明确拒绝添加任务'},
-            {'attempt': 2, 'at': '2026-01-01T00:06:01+00:00', 'message': '下载器明确拒绝添加任务'}])
+        self.assertEqual([(identifier, at) for identifier, at, _ in failures], [
+            (row['id'], '2026-01-01T00:02:00+00:00'), (row['id'], '2026-01-01T00:06:01+00:00')])
+        for _, _, message in failures:
+            self.assertIn('下载器明确拒绝添加任务', message)
+        self.assertIn('2026-01-01T00:05:00+00:00', failures[0][2])
+        self.assertIn('第 2 次', failures[1][2])
         self.assertEqual(calls[-1], ('new', 'Show', item['link']))
 
     def test_shared_url_cannot_borrow_another_feeds_time_or_retry_budget(self):
@@ -301,9 +313,9 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
         self.assertEqual(runner.retry_due(config)['failed'], 0)
         self.assertEqual(runner.refresh(other)['duplicate'], 1)
-        row, = self.store.query()['items']
+        row, = self.stored_downloads()
         self.assertEqual((row['feed_id'], row['attempts'], row['next_retry_at']), ('one', 2, None))
-        self.assertEqual([e['attempt'] for e in row['attempt_log']], [1, 2])
+        self.assertEqual(self.store.query()['total'], 0)
 
     def test_policy_changes_recalculate_deadline_from_failure_and_respect_disable(self):
         item = {'title': 'Policy', 'link': 'https://torrent.invalid/policy'}
@@ -311,7 +323,7 @@ class EngineTests(unittest.TestCase):
         identifier = self.store.prepare(config, item, item['link'])
         self.store.fail(identifier, 'Rejected')
         def next_time():
-            return self.store.query()['items'][0]['next_retry_at']
+            return self.stored_downloads()[0]['next_retry_at']
         self.assertIsNone(next_time())
         self.now.return_value = '2026-01-01T00:03:00+00:00'
         config.update(retry_count=1, retry_interval_minutes=5)
@@ -329,7 +341,7 @@ class EngineTests(unittest.TestCase):
         self.store.cancel_inactive([])
         self.store.fail(identifier, 'Failed after reload')
         self.assertIsNone(next_time())
-        self.assertEqual(len(self.store.query()['items'][0]['attempt_log']), 2)
+        self.assertEqual(self.stored_downloads()[0]['attempts'], 2)
 
     def test_stale_due_worker_cannot_restore_policy_after_plugin_reload_or_removal(self):
         item = {'title': 'Pending', 'link': 'https://torrent.invalid/pending'}
@@ -347,7 +359,7 @@ class EngineTests(unittest.TestCase):
         self.store.cancel_inactive([])
         self.assertEqual(outdated.retry_due(config)['downloaded'], 0)
         self.assertEqual(outdated.refresh(config)['downloaded'], 0)
-        row, = self.store.query()['items']
+        row, = self.stored_downloads()
         self.assertEqual((row['attempts'], row['next_retry_at']), (1, None))
 
     def test_changed_source_and_filters_pause_old_snapshot_until_it_matches(self):
@@ -359,7 +371,7 @@ class EngineTests(unittest.TestCase):
         runner = self.engine.RssEngine(self.store, lambda _: [], lambda *args: ('qB', 'abc'))
         for paused in (dict(config, blacklist=['version']), dict(config, url='https://other.invalid/rss')):
             self.assertEqual(runner.retry_due(paused)['downloaded'], 0)
-            self.assertIsNone(self.store.query()['items'][0]['next_retry_at'])
+            self.assertIsNone(self.stored_downloads()[0]['next_retry_at'])
         self.assertEqual(runner.retry_due(config)['downloaded'], 1)
 
     def test_refresh_uses_fetch_override_for_feed_read_retry(self):
@@ -381,7 +393,7 @@ class EngineTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(run, range(6)))
         self.assertEqual(sum(row['downloaded'] for row in results), 1)
-        self.assertEqual(self.store.query()['items'][0]['attempts'], 2)
+        self.assertEqual(self.stored_downloads()[0]['attempts'], 2)
 
     def test_legacy_failures_wait_for_rediscovery_and_keep_only_known_history(self):
         legacy = self.db.with_name('v112.sqlite3')
@@ -396,21 +408,32 @@ class EngineTests(unittest.TestCase):
                 42, ?, ?, 'one', 'First', 'Old', 'qB', '', '', '', 'failed', '',
                 '2025-01-01T00:00:00+00:00', '2025-01-02T00:00:00+00:00', 'Old rejection', 2)""",
                                (hashlib.sha256(url.encode()).hexdigest(), url))
-        store = self.engine.HistoryStore(legacy)
+        migration = []
+        def log(_feed, message, *, record_id, error):
+            migration.append((record_id, error, message))
+        store = self.engine.HistoryStore(legacy, log=log)
         store.configure_retries(feed())
         runner = self.engine.RssEngine(store, lambda _: [{'title': 'Old', 'link': url}],
                                        lambda *args: ('qB', 'accepted'))
         self.assertEqual(runner.retry_due(feed())['downloaded'], 0)
-        row, = store.query()['items']
+        self.assertEqual(store.query()['total'], 0)
+        row, = self.stored_downloads(store)
         self.assertIsNone(row['next_retry_at'])
-        self.assertEqual(row['attempt_log'], [{'attempt': 2, 'at': '2025-01-02T00:00:00+00:00',
-                                              'message': 'Old rejection'}])
+        self.assertEqual((row['attempts'], row['message']), (2, 'Old rejection'))
+        (event_id, error, message), = migration
+        self.assertEqual((event_id, error), (42, True))
+        self.assertIn('2025-01-02', message)
+        self.assertNotIn('Old rejection', message)
         self.assertEqual(runner.refresh(feed())['downloaded'], 0)
         extended = feed(retry_count=2)
         store.configure_retries(extended)
         self.assertEqual(runner.refresh(extended)['downloaded'], 1)
-        row, = self.engine.HistoryStore(legacy).query()['items']
-        self.assertEqual((row['id'], row['attempts'], len(row['attempt_log'])), (42, 3, 1))
+        migration.clear()
+        restarted = self.engine.HistoryStore(legacy, log=log)
+        self.assertEqual(migration, [])
+        public, = restarted.query()['items']
+        row, = self.stored_downloads(restarted)
+        self.assertEqual((public['id'], row['attempts']), (42, 3))
 
     def test_atomic_reservation_allows_only_one_concurrent_submitter(self):
         barrier = threading.Barrier(8)
@@ -421,7 +444,8 @@ class EngineTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             values = list(pool.map(reserve, range(8)))
         self.assertEqual(sum(value is not None for value in values), 1)
-        self.assertEqual(self.store.query()['total'], 1)
+        self.assertEqual(len(self.stored_downloads()), 1)
+        self.assertEqual(self.store.query()['total'], 0)
 
     def test_concurrent_first_open_recovers_from_busy_journal_mode_change(self):
         database = self.db.with_name('new.sqlite3')
@@ -493,7 +517,8 @@ class EngineTests(unittest.TestCase):
                     return 'other-instance', torrent_hash
                 result = self.engine.RssEngine(restarted, lambda config: [item], submit).refresh(feed(id='other'))
                 self.assertEqual(result['duplicate'], 1)
-                self.assertEqual(restarted.query(status=status)['total'], 1)
+                self.assertEqual(sum(r['status'] == status for r in self.stored_downloads(restarted)), 1)
+                self.assertEqual(restarted.query()['total'], 0)
 
     def test_alias_from_other_feed_cannot_take_over_failed_hash(self):
         item = {'title': 'Mirror', 'enclosure': 'https://torrent.invalid/alias'}
@@ -513,7 +538,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
         self.now.return_value = '2026-02-01T00:00:00+00:00'
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
-        self.assertEqual(self.store.query(status='failed')['total'], 1)
+        self.assertEqual([r['status'] for r in self.stored_downloads()], ['failed'])
+        self.assertEqual(self.store.query()['total'], 0)
 
     def test_new_signed_urls_share_failed_hash_budget_and_update_pending_url(self):
         config = feed(retry_count=1, retry_interval_minutes=2)
@@ -528,7 +554,7 @@ class EngineTests(unittest.TestCase):
         runner = self.engine.RssEngine(self.store, lambda _: items, submit)
         items[:] = [signed('one'), signed('two')]
         self.assertEqual(runner.refresh(config)['failed'], 1)
-        row, = self.store.query()['items']
+        row, = self.stored_downloads()
         self.assertEqual((row['attempts'], row['url']), (1, signed('two')['link']))
         items[:] = [signed('one')]
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
@@ -539,8 +565,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.refresh(config)['duplicate'], 1)
         self.assertEqual(runner.retry_due(config)['failed'], 0)
         self.assertEqual(submitted, [signed('one')['link'], signed('two')['link']])
-        row, = self.store.query()['items']
-        self.assertEqual((row['attempts'], len(row['attempt_log']), row['next_retry_at']), (2, 2, None))
+        row, = self.stored_downloads()
+        self.assertEqual((row['attempts'], row['next_retry_at']), (2, None))
 
     def test_detail_id_survives_url_rotation_restart_and_forgetting(self):
         config = feed()
@@ -591,7 +617,8 @@ class EngineTests(unittest.TestCase):
         failed = self.store.prepare(feed(), entry, second)
         self.store.fail(failed, 'test failure')
         self.assertIsNone(self.store.prepare(feed(), entry, first))
-        self.assertIsNone(self.store.query(status='failed')['items'][0]['next_retry_at'])
+        failure, = [row for row in self.stored_downloads() if row['id'] == failed]
+        self.assertIsNone(failure['next_retry_at'])
         self.now.return_value = '2026-02-01T00:00:00+00:00'
         self.assertIsNone(self.store.prepare(feed(), entry, second + '-again'))
         self.assertEqual(self.store.due_items(feed()), [])
@@ -613,7 +640,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(runner.retry_due(config)['failed'], 1)
         self.assertEqual(calls, [second])
         self.assertIsNone(self.store.prepare(config, entry, second + '-again'))
-        self.assertEqual(self.store.query()['total'], 1)
+        self.assertEqual(len(self.stored_downloads()), 1)
+        self.assertEqual(self.store.query()['total'], 0)
 
     def test_unrelated_links_and_distinct_detail_ids_do_not_deduplicate_by_title(self):
         config = feed()
@@ -671,8 +699,7 @@ class EngineTests(unittest.TestCase):
         self.store.prepare(config, item, first)
         with self.assertRaises(self.engine.DuplicateTorrent):
             self.store.claim_hash(first, digest)
-        # A retry that resolves to another owner keeps its failure log and an alias,
-        # but no hash on its downloads row. The user can also delete from this row.
+        # An alias from a retry can identify the torrent even when its row has no hash.
         child = self.store.prepare(config, item, alias)
         self.store.fail(child, 'Unavailable')
         self.now.return_value = '2026-01-02T00:00:00+00:00'
@@ -684,11 +711,11 @@ class EngineTests(unittest.TestCase):
         keep = self.store.prepare(config, item, unrelated)
         self.store.fail(keep, 'Other failure')
         self.assertEqual(self.store.delete_history(child), 3)
-        remaining, = self.store.query()['items']
-        self.assertEqual((remaining['id'], len(remaining['attempt_log'])), (keep, 1))
+        remaining, = self.stored_downloads()
+        self.assertEqual((remaining['id'], remaining['attempts'], remaining['message']), (keep, 1, 'Other failure'))
+        self.assertEqual(self.store.query()['total'], 0)
         with self.store._connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM duplicate_urls').fetchone()[0], 0)
-            self.assertEqual(db.execute('SELECT count(*) FROM download_failures').fetchone()[0], 1)
         submissions = []
         def submit(config, item, url):
             self.store.claim_hash(url, digest)
@@ -700,7 +727,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((result['downloaded'], result['duplicate'], submissions), (1, 4, [retired]))
         for old_id in (child, owner, legacy):
             self.assertEqual(self.store.delete_history(old_id), 0)
-        self.assertEqual(self.store.query()['total'], 2)
+        self.assertEqual(len(self.stored_downloads()), 2)
+        self.assertEqual(self.store.query()['total'], 1)
 
     def test_delete_while_submitting_and_after_interrupted_submission(self):
         item = {'title': 'Active', 'link': 'https://t.invalid/active'}
@@ -715,7 +743,7 @@ class EngineTests(unittest.TestCase):
             job = pool.submit(runner.refresh, feed())
             try:
                 self.assertTrue(started.wait(5))
-                active, = self.store.query()['items']
+                active, = self.stored_downloads()
                 other = self.engine.HistoryStore(self.db)
                 with self.assertRaises(self.engine.HistoryBusy):
                     other.delete_history(active['id'])
@@ -778,10 +806,11 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
             return 'qB', 'ac' * 20
         result = self.engine.RssEngine(self.store, lambda _: [], submit).retry_due(feed())
         self.assertEqual(result['downloaded'], 1)
-        rows = self.store.query()['items']
+        self.assertEqual(self.store.query()['total'], 1)
+        rows = self.stored_downloads()
         recovered, = [row for row in rows if row['status'] == 'success']
         self.assertEqual(recovered['url'], urls[0])
-        self.assertEqual([len(row['attempt_log']) for row in rows], [1, 1])
+        self.assertEqual(sorted(row['attempts'] for row in rows), [1, 2])
 
     def test_upgrade_recognizes_multiple_legacy_successes_with_same_hash(self):
         item = {'title': 'Original'}
@@ -817,7 +846,7 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
         self.assertEqual(result['failed'], 1)
         self.assertEqual(result['uncertain'], 0)
         self.assertIsNone(self.store.prepare(feed(), item, item['enclosure']))
-        self.assertIn('无法保存种子哈希', self.store.query()['items'][0]['message'])
+        self.assertIn('无法保存种子哈希', self.stored_downloads()[0]['message'])
 
     def test_query_paginates_filters_and_binds_search_parameters(self):
         for title in ('First', 'Second', "literal %_' OR 1=1--"):
@@ -871,7 +900,8 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
         item = {'title': 'One', 'enclosure': 'https://torrent.invalid/one'}
         def submit(config, item, url):
             self.assertIsNone(self.engine.HistoryStore(self.db).prepare(config, item, url))
-            self.assertEqual(self.engine.HistoryStore(self.db).query()['items'][0]['status'], 'submitting')
+            self.assertEqual(self.stored_downloads()[0]['status'], 'submitting')
+            self.assertEqual(self.store.query()['total'], 0)
             return 'qB', 'one'
         result = self.engine.RssEngine(self.store, lambda config: [item], submit).refresh(feed())
         self.assertEqual(result['downloaded'], 1)
@@ -900,7 +930,8 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
         self.db.rmdir()
         archive.rename(self.db)
         restarted = self.engine.HistoryStore(self.db)
-        self.assertEqual(restarted.query()['items'][0]['status'], 'submitting')
+        self.assertEqual(self.stored_downloads(restarted)[0]['status'], 'submitting')
+        self.assertEqual(restarted.query()['total'], 0)
         self.assertIsNone(restarted.prepare(feed(), item, item['enclosure']))
 
     def test_failures_do_not_block_later_items_and_unknown_results_are_not_retried(self):
@@ -924,7 +955,9 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
         self.now.return_value = '2026-01-02T00:00:00+00:00'
         engine.retry_due(feed())
         self.assertEqual(calls, ['reject', 'unknown', 'ok', 'reject'])
-        self.assertNotIn('secret', json.dumps(self.store.query()['items']))
+        self.assertEqual([r['title'] for r in self.store.query()['items']], ['ok'])
+        for row in self.stored_downloads():
+            self.assertNotIn('secret', row['message'])
 
     def test_invalid_downloader_result_is_uncertain_never_success(self):
         item = {'title': 'Bad result', 'link': 'magnet:?xt=urn:btih:ABC'}
@@ -933,7 +966,8 @@ with HistoryStore(sys.argv[1]).processing(int(sys.argv[2])) as active:
                 store = self.engine.HistoryStore(Path(self.temp.name) / (str(id(result)) + '.sqlite3'))
                 counters = self.engine.RssEngine(store, lambda config: [item], lambda *args: result).refresh(feed())
                 self.assertEqual(counters['uncertain'], 1)
-                self.assertEqual(store.query()['items'][0]['status'], 'uncertain')
+                self.assertEqual(self.stored_downloads(store)[0]['status'], 'uncertain')
+                self.assertEqual(store.query()['total'], 0)
 
     def test_bad_links_and_items_are_ignored_without_submission(self):
         items = [None, {}, {'title': 'bad', 'link': 'file:///etc/passwd'},

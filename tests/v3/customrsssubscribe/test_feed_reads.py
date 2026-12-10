@@ -22,7 +22,8 @@ class FeedReadTests(unittest.TestCase):
         reads = importlib.import_module(name + '.feed_reads')
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.store = engine.HistoryStore(Path(directory) / 'history.sqlite3')
-        self.reads = reads.FeedReads(self.store)
+        self.logs = []
+        self.reads = reads.FeedReads(self.store, log=lambda f, m, **kwargs: self.logs.append(m))
         self.skipped = engine.SKIPPED_READ
         self.config, = engine.parse_feeds([{
             'id': 'news', 'url': 'https://news.invalid/?key=my-private-key',
@@ -33,7 +34,8 @@ class FeedReadTests(unittest.TestCase):
     def test_third_consecutive_failure_across_retry_restart_and_new_cycle(self):
         events = []
         def on_event(feed, event, title, detail, downloader):
-            failures = sum(len(row['attempt_log']) for row in self.store.query()['items'])
+            with self.store._connection() as db:
+                failures = db.execute('SELECT failure_streak FROM rss_reads WHERE enabled=1').fetchone()[0]
             events.append((feed['id'], event, detail, failures))
 
         reads = type(self.reads)(self.store, on_event=on_event)
@@ -71,14 +73,14 @@ class FeedReadTests(unittest.TestCase):
         self.assertEqual(events, ['other', 'news', 'news'])
 
 
-    def test_expired_read_uses_completion_deadline_and_keeps_earlier_failed_cycles(self):
+    def test_failures_exhausting_budget_start_new_cycle_and_log_once_per_actual_read(self):
         def expire(_):
             self.clock.return_value = '2026-01-01T00:05:04+00:00'
         self.assertIs(self.reads.read(self.config, expire), False)
-        first, = self.store.query()['items']
+        with self.store._connection() as db:
+            first = db.execute('SELECT * FROM rss_reads').fetchone()
         self.assertEqual(first['next_retry_at'], '2026-01-01T00:08:04+00:00')
-        self.assertIn('过期', first['message'])
-        self.assertNotIn('my-private-key', str(first))
+        self.assertIn('过期', self.logs[-1])
         self.reads.configure([dict(self.config, retry_interval_minutes=2)])
         self.clock.return_value = '2026-01-01T00:07:03+00:00'
         self.assertIs(self.reads.read(self.config, lambda _: self.fail('too early')), self.skipped)
@@ -86,10 +88,21 @@ class FeedReadTests(unittest.TestCase):
         self.assertIs(self.reads.read(self.config, lambda _: False, retry_only=True), False)
         self.assertIs(self.reads.read(self.config, lambda _: self.fail('spent'), retry_only=True), self.skipped)
         self.assertIs(self.reads.read(self.config, lambda _: False), False)
-        latest, previous = self.store.query()['items']
-        self.assertEqual([e['attempt'] for e in latest['attempt_log']], [1])
-        self.assertEqual([e['attempt'] for e in previous['attempt_log']], [1, 2])
-        self.assertIsNone(previous['next_retry_at'])
+        with self.store._connection() as db:
+            current = db.execute('SELECT * FROM rss_reads').fetchone()
+            self.assertEqual((current['attempts'], current['failure_streak']), (1, 3))
+            self.assertEqual(db.execute('SELECT count(*) FROM downloads').fetchone()[0], 0)
+        self.assertEqual(len(self.logs), 3)
+        self.clock.return_value = '2026-01-01T00:10:00+00:00'
+        self.assertEqual(self.reads.read(self.config, lambda _: []), [])
+        self.assertIn('恢复', self.logs[-1])
+        self.reads.read(self.config, lambda _: [])
+        self.assertEqual(len(self.logs), 4)
+        self.assertNotIn('my-private-key', str(self.logs))
+        with self.store._connection() as db:
+            current = db.execute('SELECT * FROM rss_reads').fetchone()
+            self.assertEqual((current['attempts'], current['failure_streak'], current['failed_at'],
+                              current['next_retry_at']), (0, 0, None, None))
 
     def test_concurrent_read_and_changed_source_discard_stale_results(self):
         started = threading.Event()
@@ -110,31 +123,16 @@ class FeedReadTests(unittest.TestCase):
         self.assertEqual(self.reads.read(changed, lambda _: []), [])
         self.assertEqual(self.store.query()['total'], 0)
 
-    def test_deleting_feed_history_cancels_only_its_inflight_retry(self):
-        seed = self.store.prepare(self.config, {'title': 'Seed'}, 'https://news.invalid/seed')
-        self.store.fail(seed, 'Seed failed')
+    def test_removing_source_during_retry_invalidates_only_the_old_worker(self):
         self.assertIs(self.reads.read(self.config, lambda _: False), False)
-        history, = self.store.query(search='RSS 读取')['items']
         self.clock.return_value = '2026-01-01T00:03:00+00:00'
-        def delete_during_retry(_):
-            self.assertEqual(self.store.delete_history(history['id']), 1)
+        def remove_during_retry(_):
+            self.reads.configure([])
             return [{'title': 'Stale'}]
-        self.assertIs(self.reads.read(self.config, delete_during_retry, retry_only=True), self.skipped)
-        self.assertIs(self.reads.read(self.config, lambda _: self.fail('unexpected retry'), retry_only=True), self.skipped)
+        self.assertIs(self.reads.read(self.config, remove_during_retry, retry_only=True), self.skipped)
+        self.assertIs(self.reads.read(self.config, lambda _: self.fail('removed'), retry_only=True), self.skipped)
+        self.reads.configure([self.config])
         self.assertEqual(self.reads.read(self.config, lambda _: ['new']), ['new'])
-        remaining, = self.store.query()['items']
-        self.assertEqual((remaining['id'], len(remaining['attempt_log'])), (seed, 1))
-        with self.store._connection() as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM download_failures').fetchone()[0], 1)
-
-    def test_deleting_a_spent_cycle_keeps_new_normal_poll_in_flight(self):
-        self.reads.configure([dict(self.config, retry_count=0)])
-        self.assertIs(self.reads.read(self.config, lambda _: False), False)
-        history, = self.store.query()['items']
-        def delete_previous(_):
-            self.store.delete_history(history['id'])
-            return ['new']
-        self.assertEqual(self.reads.read(self.config, delete_previous), ['new'])
 
     def test_interrupted_read_recovers_after_restart_and_old_worker_cannot_overwrite_it(self):
         started = threading.Event()
@@ -152,8 +150,9 @@ class FeedReadTests(unittest.TestCase):
             self.assertIs(restarted.read(self.config, lambda _: False), False)
             release.set()
             self.assertIs(old.result(5), self.skipped)
-        row, = self.store.query()['items']
-        self.assertEqual((row['status'], row['attempts']), ('failed', 1))
+        with self.store._connection() as db:
+            row = db.execute('SELECT attempts,failure_streak FROM rss_reads').fetchone()
+        self.assertEqual(tuple(row), (1, 1))
 
 
 if __name__ == '__main__':
