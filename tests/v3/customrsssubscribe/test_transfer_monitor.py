@@ -45,6 +45,50 @@ class TransferMonitorTests(unittest.TestCase):
         with self.store._connection() as db:
             db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE kind='transfer'")
 
+    def test_expiry_keeps_dedup_and_skips_legacy_foreign_and_disabled_tasks(self):
+        from unittest.mock import Mock
+        from _rss_monitor_test.engine import CreatedTask, RssEngine, parse_feeds
+        feed, = parse_feeds([dict(self.feed, auto_remove_hours=2)])
+        self.monitor.configure([feed])
+        engine = RssEngine(self.store, lambda f: [], lambda f, i, url: CreatedTask('Qb', 'b'*40, 100, 'qbittorrent'))
+        url = 'https://example.test/owned'
+        item = {'title': 'owned', 'enclosure': url}
+        engine.refresh(feed, fetch=lambda f: [item])
+        self.client.expiry_states = Mock(return_value={'b'*40: 'due'})
+        self.client.remove_expired = Mock(side_effect=[RuntimeError(), True])
+        for skipped in [self.feed, dict(feed, url='https://example.test/other'), dict(feed, id='other')]:
+            self.monitor.expire(skipped)
+        self.client.expiry_states.assert_not_called()
+        self.monitor.configure([dict(feed, auto_remove_hours=24)])
+        self.monitor.expire(feed)
+        self.client.expiry_states.assert_not_called()
+        self.monitor.configure([feed])
+        with self.assertRaisesRegex(RuntimeError, '重试'):
+            self.monitor.expire(feed)
+        self.monitor.expire(dict(feed, downloader='replacement'))
+        self.monitor.expire(feed)
+        self.assertEqual(self.client.remove_expired.call_count, 2)
+        self.assertEqual(self.client.expiry_states.call_count, 2)
+        args = self.client.remove_expired.call_args.args
+        self.assertEqual(args[:3], ('Qb', 'b'*40, 100))
+        owned = next(r for r in self.store.query()['items'] if r['title'] == 'owned')
+        self.assertEqual(owned['status'], 'success')
+        self.assertIn('保留', owned['message'])
+        self.assertIsNone(self.store.prepare(feed, item, url))
+
+    def test_disabling_expiry_while_submitting_does_not_enroll_the_receipt(self):
+        from _rss_monitor_test.engine import CreatedTask, RssEngine
+        feed = dict(self.feed, auto_remove_hours=24)
+        self.monitor.configure([feed])
+        def submit(*args):
+            self.monitor.configure([self.feed])
+            return CreatedTask('Qb', 'd'*40, 100, 'qbittorrent')
+        engine = RssEngine(self.store, lambda _: [{'title': 'item', 'enclosure': 'https://example.test/stale'}], submit)
+        self.assertEqual(engine.refresh(feed)['downloaded'], 1)
+        self.monitor.configure([feed])
+        with self.store._connection() as db:
+            self.assertIsNone(db.execute("SELECT expiry_added_at FROM downloads WHERE title='item'").fetchone()[0])
+
     def test_error_record_due_once_then_recovery_preserves_history_and_dedup(self):
         self.scan()
         self.scan()

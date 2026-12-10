@@ -327,6 +327,9 @@ function backupOriginal() {
                 <VTextField v-model="feed.max_new_per_refresh" v-bind="field" label="单次新增上限" type="number" min="0" max="10000" step="1"
                   suffix="条" hint="超过上限时整批暂缓，开启订阅通知可收到提醒。填 0 表示不限。" persistent-hint
                   data-field="max_new_per_refresh" :error-messages="errors.get(feed.id)?.max_new_per_refresh" />
+                <VTextField v-model="feed.auto_remove_hours" v-bind="field" label="下载完成后自动删种" type="number" min="0" max="87600" step="1"
+                  suffix="小时" hint="填 0 关闭。仅处理开启后由本订阅新建的任务，到期保留文件和下载历史。" persistent-hint
+                  data-field="auto_remove_hours" :error-messages="errors.get(feed.id)?.auto_remove_hours" />
                 <VSelect v-model="feed.downloader" v-bind="field" :items="downloaderItems(feed)" label="下载器实例" no-data-text="暂无可用下载器" data-field="downloader" :error-messages="errors.get(feed.id)?.downloader" />
                 <VCombobox v-if="openQb" :model-value="feed.category" @update:model-value="feed.category = $event ?? ''"
                   v-bind="field" :items="categories" :loading="categoryStatus === 'loading'" :return-object="false" clearable

@@ -143,6 +143,13 @@ class EngineTests(unittest.TestCase):
         self.assertIn('20', notices[0][3])
         self.assertEqual(runner.refresh(config, fetch=lambda _: items[-1:])['downloaded'], 1)
 
+    def test_expiry_hours_are_independent_and_default_to_disabled(self):
+        a, b = self.engine.parse_feeds([feed(id='a'), feed(id='b', auto_remove_hours=72)])
+        self.assertEqual((a['auto_remove_hours'], b['auto_remove_hours']), (0, 72))
+        for invalid in (True, '12', -1, 0.5, 87601):
+            with self.assertRaises(ValueError):
+                self.engine.parse_feeds([feed(auto_remove_hours=invalid)])
+
     def test_batch_limit_config_bounds_and_legacy_default(self):
         self.assertEqual(self.engine.parse_feeds([feed()])[0]['max_new_per_refresh'], 0)
         for bad in (True, '10', -1, 0.5):

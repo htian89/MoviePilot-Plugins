@@ -2,8 +2,9 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 import re
+import time
 
-from .engine import _digest, _now, _retry_time
+from .engine import HistoryBusy, _digest, _now, _retry_time
 
 
 class TransferMonitor:
@@ -16,6 +17,10 @@ class TransferMonitor:
         by_id = {feed['id']: feed for feed in feeds}
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM expiry_policies')
+            db.executemany('INSERT INTO expiry_policies(feed_id,url_hash,hours) VALUES(?,?,?)',
+                           [(f['id'], _digest(f['url']), f['auto_remove_hours']) for f in feeds
+                            if f['enabled'] and f.get('auto_remove_hours')])
             for row in db.execute("SELECT * FROM downloads WHERE kind='transfer' AND url_hash LIKE 'transfer:%'"):
                 feed = by_id.get(row['feed_id'])
                 if not feed or _digest(feed['url']) != row['feed_url_hash']:
@@ -26,6 +31,72 @@ class TransferMonitor:
                        if row['status'] == 'failed' else None)
                 db.execute("""UPDATE downloads SET retry_count=?,retry_interval_minutes=?,
                               retry_enabled=1,next_retry_at=? WHERE id=?""", (count, interval, due, row['id']))
+
+    def expire(self, feed, current=lambda: True):
+        hours = feed.get('auto_remove_hours', 0)
+        if not hours or not feed['enabled'] or not current():
+            return
+        cutoff = int(time.time()) - hours * 3600
+        # Completion cannot precede addition. Skip even the status RPC until
+        # the earliest possible deadline for this task.
+        policy = (feed['id'], _digest(feed['url']), hours)
+
+        def policy_current():
+            if not current():
+                return False
+            with self.store._connection() as db:
+                return db.execute('SELECT 1 FROM expiry_policies WHERE feed_id=? AND url_hash=? AND hours=?',
+                                  policy).fetchone() is not None
+
+        if not policy_current():
+            return
+        with self.store._connection() as db:
+            rows = db.execute("""SELECT id,torrent_hash,downloader,expiry_added_at,expiry_client_type FROM downloads
+                WHERE feed_id=? AND feed_url_hash=? AND kind='download' AND status='success'
+                AND expiry_added_at<=? ORDER BY id""", (*policy[:2], cutoff)).fetchall()
+        clients = defaultdict(list)
+        for row in rows:
+            clients[row['downloader']].append(row)
+        had_error = False
+        for downloader, records in clients.items():
+            for start in range(0, len(records), 100):
+                if not policy_current():
+                    return
+                batch = records[start:start + 100]
+                tasks = {r['torrent_hash']: (r['expiry_added_at'], r['expiry_client_type']) for r in batch}
+                try:
+                    states = self.client.expiry_states(downloader, tasks, cutoff)
+                except Exception:
+                    had_error = True
+                    continue
+                for row in batch:
+                    state = states.get(row['torrent_hash'])
+                    if state in ('due', 'detached'):
+                        try:
+                            self._expire_one(row, state, cutoff, policy_current)
+                        except HistoryBusy:
+                            continue
+                        except Exception:
+                            # A fresh lookup resolves a lost reply on the next scan.
+                            had_error = True
+        if had_error:
+            raise RuntimeError('自动删种检查未完成，将在下次检查时重试')
+
+    def _expire_one(self, row, state, cutoff, current):
+        with self.store.processing(row['id'], for_expiry=True) as active:
+            if not active or not current():
+                return
+            if state == 'due':
+                removed = self.client.remove_expired(row['downloader'], row['torrent_hash'], row['expiry_added_at'],
+                                                     cutoff, current, client_type=row['expiry_client_type'])
+                if not removed:
+                    return
+                message = '已按订阅设置自动删种，下载文件已保留'
+            else:
+                message = '原下载任务已移除或身份已变更，已结束自动删种跟踪'
+            with self.store._connection() as db:
+                db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,message=?,updated_at=?
+                    WHERE id=?""", (message, _now(), row['id']))
 
     def scan(self, feed, current=lambda: True):
         if not current():

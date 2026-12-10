@@ -47,6 +47,15 @@ class ExistingTask(NamedTuple):
     torrent_hash: str
 
 
+class CreatedTask(NamedTuple):
+    """New task with a downloader-reported creation timestamp for expiry checks."""
+
+    downloader: str
+    torrent_hash: str
+    added_at: int
+    client_type: str
+
+
 class HistoryBusy(Exception):
     """The downloader request for this history record is still running."""
 
@@ -122,6 +131,9 @@ def parse_feeds(value):
         batch_limit = raw.get('max_new_per_refresh', 0)
         if type(batch_limit) is not int or not 0 <= batch_limit <= 10000:
             raise ValueError('单次新增上限必须为 0 至 10000 的整数')
+        retention = raw.get('auto_remove_hours', 0)
+        if type(retention) is not int or not 0 <= retention <= 87600:
+            raise ValueError('自动删种时间必须为 0 至 87600 的整数小时')
         retry_count = raw.get('retry_count', DEFAULT_RETRY_COUNT)
         if type(retry_count) is not int or not 0 <= retry_count <= 100:
             raise ValueError('重试次数必须为 0 至 100 的整数')
@@ -145,6 +157,7 @@ def parse_feeds(value):
             'notify': notify,
             'interval_minutes': interval,
             'retry_count': retry_count,
+            'auto_remove_hours': retention,
             'max_new_per_refresh': batch_limit,
             'retry_interval_minutes': retry_interval,
             'whitelist': _words(raw.get('whitelist', []), '白名单'),
@@ -281,6 +294,7 @@ class HistoryStore:
                 ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
                 ('retry_interval_minutes', 'INTEGER'), ('retry_enabled', 'INTEGER NOT NULL DEFAULT 1'),
                 ('next_retry_at', 'TEXT'), ('description', "TEXT NOT NULL DEFAULT ''"),
+                ('expiry_added_at', 'INTEGER'), ('expiry_client_type', 'TEXT'),
                 ('size', 'INTEGER'), ('seeders', 'INTEGER'), ('leechers', 'INTEGER'),
                 ('feed_url_hash', "TEXT NOT NULL DEFAULT ''"), ('retry_policy', "TEXT NOT NULL DEFAULT ''"),
             ):
@@ -299,6 +313,11 @@ class HistoryStore:
                     WHERE status IN ('failed','uncertain') AND message != ''""")
             connection.execute("""CREATE INDEX IF NOT EXISTS ix_downloads_due ON downloads(feed_id,next_retry_at)
                 WHERE kind='download' AND status='failed' AND next_retry_at IS NOT NULL""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS expiry_policies (
+                feed_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, hours INTEGER NOT NULL
+            )""")
+            connection.execute("""CREATE INDEX IF NOT EXISTS ix_downloads_expiry ON downloads(feed_id,expiry_added_at)
+                WHERE expiry_added_at IS NOT NULL""")
             connection.execute('CREATE INDEX IF NOT EXISTS ix_downloads_feed_status ON downloads(feed_id,status)')
             # Failed hashes also own a retry budget. The index is non-unique
             # because old databases may contain several rows for the same hash.
@@ -619,14 +638,16 @@ class HistoryStore:
             raise SubmissionRejected.known('无法保存种子哈希，未提交下载请求') from error
         raise DuplicateTorrent()
 
-    def finish(self, identifier, downloader, torrent_hash):
+    def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None):
         if not isinstance(downloader, str) or not downloader.strip() or not isinstance(torrent_hash, str) or not torrent_hash.strip():
             raise ValueError('下载器名称及任务哈希不能为空')
         with self._connection() as connection:
             cursor = connection.execute('''UPDATE downloads SET status='success',downloader=?,
                 torrent_hash=coalesce(nullif(torrent_hash,''),?),
-                updated_at=?,message='' WHERE id=? AND kind='download' AND status='submitting' ''',
-                                        (downloader, torrent_hash, _now(), identifier))
+                updated_at=?,message='',(expiry_added_at,expiry_client_type)=(
+                    SELECT ?,? FROM expiry_policies p WHERE p.feed_id=downloads.feed_id
+                    AND p.url_hash=downloads.feed_url_hash) WHERE id=? AND kind='download' AND status='submitting' ''',
+                                        (downloader, torrent_hash, _now(), added_at, client_type, identifier))
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
 
@@ -664,14 +685,15 @@ class HistoryStore:
         return guard
 
     @contextmanager
-    def processing(self, identifier):
+    def processing(self, identifier, *, for_expiry=False):
         """Protect a live request; a deleted or superseded reservation must skip I/O."""
         path = self._activity_path(identifier)
         guard = None
         try:
             with self._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
-                row = db.execute("SELECT 1 FROM downloads WHERE id=? AND status='submitting'",
+                condition = "status='success' AND expiry_added_at IS NOT NULL" if for_expiry else "status='submitting'"
+                row = db.execute(f"SELECT 1 FROM downloads WHERE id=? AND {condition}",
                                  (identifier,)).fetchone()
                 if row:
                     guard = self._lock_activity(path)
@@ -762,7 +784,7 @@ class HistoryStore:
                     items[event['download_id']]['attempt_log'].append(
                         {key: event[key] for key in ('attempt', 'at', 'message')})
             for item in items.values():
-                for field in ('description', 'feed_url_hash', 'retry_policy', 'retry_enabled', 'hash_claimed'):
+                for field in ('description', 'feed_url_hash', 'retry_policy', 'retry_enabled', 'hash_claimed', 'expiry_added_at', 'expiry_client_type'):
                     item.pop(field)
         return {'items': list(items.values()), 'total': total, 'page': page, 'page_size': page_size}
 
@@ -902,6 +924,11 @@ class RssEngine:
     def _submit_reserved(self, feed, item, url, identifier, counters):
         try:
             result = self.submit(feed, item, url)
+            added_at = client_type = None
+            if isinstance(result, CreatedTask):
+                if feed.get('auto_remove_hours', 0) and type(result.added_at) is int and result.added_at > 0:
+                    added_at, client_type = result.added_at, result.client_type
+                result = result[:2]
             if (not isinstance(result, (tuple, list)) or len(result) != 2
                     or not all(isinstance(value, str) and value.strip() for value in result)):
                 raise RuntimeError('下载器没有返回可确认的任务标识')
@@ -915,7 +942,7 @@ class RssEngine:
             return self._record_failure(identifier, feed, uncertain=True)
         else:
             try:
-                self.store.finish(identifier, result[0], result[1])
+                self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type)
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.

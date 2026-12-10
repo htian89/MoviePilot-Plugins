@@ -483,7 +483,7 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(job['func'](**job['func_kwargs']), {'skipped': True})
 
     def test_pending_work_is_isolated_by_feed_and_phase_even_with_no_retries(self):
-        no_retry = dict(self.feeds[0], id='observe-only', retry_count=0)
+        no_retry = dict(self.feeds[0], id='observe-only', retry_count=0, auto_remove_hours=12)
         self.plugin.init_plugin({'enabled': True, 'feeds': [*self.feeds, no_retry]})
         events = []
         def retry(feed):
@@ -500,9 +500,13 @@ class PluginTests(unittest.TestCase):
         self.plugin._engine.retry_due = retry
         self.plugin._reads.read = read
         self.plugin._monitor.scan = scan
+        def expire(feed, *, current):
+            self.assertTrue(current())
+            events.append(('expiry', feed['id']))
+        self.plugin._monitor.expire = expire
         self.plugin.retry_pending()
         expected = [(phase, feed['id']) for feed in self.feeds for phase in ('download', 'rss', 'transfer')]
-        self.assertCountEqual(events, [*expected, ('transfer', 'observe-only')])
+        self.assertCountEqual(events, [*expected, ('transfer', 'observe-only'), ('expiry', 'observe-only')])
 
     def test_transfer_scan_can_detect_a_stop_before_contacting_downloader(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})

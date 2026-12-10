@@ -31,6 +31,10 @@ class Qb:
         self.response = 'Ok.'
         self.appear = True
 
+    def torrents_delete_tags(self, *, tags):
+        for row in self.rows:
+            row['tags'] = ','.join(t for t in row.get('tags', '').split(',') if t != tags)
+
     def torrents_info(self, **kwargs):
         return list(self.rows)
 
@@ -42,7 +46,7 @@ class Qb:
         if self.appear:
             self.rows = [{'hash': HASH, 'save_path': data.get('savepath', '/qb/default'),
                           'category': data['category'], 'tags': data['tags'],
-                          'auto_tmm': data.get('autoTMM') == 'true'}]
+                          'added_on': 123, 'auto_tmm': data.get('autoTMM') == 'true'}]
         result = self.response if isinstance(self.response, str) else json.dumps(self.response)
         return types.SimpleNamespace(text=result)
 
@@ -67,7 +71,7 @@ class Transmission:
         if isinstance(self.response, Exception):
             raise self.response
         if not self.rows:
-            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, download_dir=args.get('download-dir', '/tr/default'),
+            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, fields={'addedDate': 234}, download_dir=args.get('download-dir', '/tr/default'),
                         labels=[] if self.ignore_labels_on_add else args.get('labels', []))]
         return json.dumps(self.response)
 
@@ -91,6 +95,42 @@ class AdapterTests(unittest.TestCase):
 
     def adapter(self, **kwargs):
         return self.module.DownloaderAdapter(self.helper, **kwargs)
+
+    def test_expiry_receipt_only_for_new_tasks_on_opted_in_feed(self):
+        feed = dict(self.feed, auto_remove_hours=24)
+        for kind, expected_time in [('qbittorrent', 123), ('transmission', 234)]:
+            self.service.type = kind
+            self.service.instance.trc = Transmission()
+            result = self.adapter().submit(feed, {}, URL)
+            self.assertEqual(result.added_at, expected_time)
+            if kind == 'qbittorrent':
+                self.assertEqual(self.qb.rows[0]['tags'], feed['tags'])
+            else:
+                self.assertEqual(result.client_type, 'transmission')
+            self.assertIsInstance(self.adapter().submit(feed, {}, URL), self.module.ExistingTask)
+
+    def test_racing_legacy_qb_add_without_our_marker_never_owns_expiry(self):
+        original = self.qb._request
+        def race(*args, **kwargs):
+            response = original(*args, **kwargs)
+            self.qb.rows[0]['tags'] = self.feed['tags']
+            return response
+        self.qb._request = race
+        result = self.adapter().submit(dict(self.feed, auto_remove_hours=1), {}, URL)
+        self.assertIsInstance(result, self.module.ExistingTask)
+
+    def test_same_second_replacement_during_receipt_verification_is_not_tracked(self):
+        for kind in ('qbittorrent', 'transmission'):
+            self.service.type = kind
+            tr = self.service.instance.trc = Transmission()
+            def replace(_):
+                if kind == 'qbittorrent':
+                    self.qb.rows[0]['tags'] = self.feed['tags']
+                else:
+                    tr.rows[0].id += 1
+            with patch.object(self.module.time, 'sleep', side_effect=replace):
+                result = self.adapter().submit(dict(self.feed, auto_remove_hours=24), {}, URL)
+            self.assertEqual(result, ('qb-main', HASH))
 
     def test_qb_sets_category_tags_path_without_auto_management(self):
         result = self.adapter().submit(self.feed, {}, URL)

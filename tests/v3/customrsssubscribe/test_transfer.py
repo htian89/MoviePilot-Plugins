@@ -23,6 +23,33 @@ class TransferTests(unittest.TestCase):
             service.config = SimpleNamespace(enabled=True)
         self.client = module.TransferClient(SimpleNamespace(get_service=lambda name: services[name]))
 
+    def test_expiry_verifies_original_completed_task_and_preserves_files(self):
+        digest = 'd' * 40
+        qb_row = dict(hash=digest, state='stalledUP', progress=1, added_on=100, completion_on=200)
+        tr_row = SimpleNamespace(id=17, hash_string=digest, status='seeding', error=0, percent_done=1,
+                                 fields={'addedDate': 100, 'doneDate': 200})
+        self.qb.torrents_info.return_value = [qb_row]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='')
+        self.tr.get_torrents.return_value = [tr_row]
+        for name, kind in [('qb', 'qbittorrent'), ('tr', 'transmission')]:
+            self.assertFalse(self.client.remove_expired(name, digest, 100, 199, lambda: True, client_type=kind))
+            self.assertFalse(self.client.remove_expired(name, digest, 99, 200, lambda: True, client_type=kind))
+            self.assertFalse(self.client.remove_expired(name, digest, 100, 200, lambda: False, client_type=kind))
+            self.assertTrue(self.client.remove_expired(name, digest, 100, 200, lambda: True, client_type=kind))
+        self.qb._request.assert_called_once()
+        self.assertEqual(self.qb._request.call_args.args, ('post', 'torrents', 'delete'))
+        self.assertEqual(self.qb._request.call_args.kwargs['data'], {'hashes': digest, 'deleteFiles': 'false'})
+        self.tr.remove_torrent.assert_called_once_with(ids=17, delete_data=False)
+        tr_row.id = 18
+        self.assertTrue(self.client.remove_expired('tr', digest, 100, 200, lambda: True, client_type='transmission'))
+        self.tr.remove_torrent.assert_called_with(ids=18, delete_data=False)
+        self.assertFalse(self.client.remove_expired('tr', digest, 100, 200, lambda: True, client_type='qbittorrent'))
+        for state, progress, completed in [('downloading', .5, 200), ('moving', 1, 200),
+                                           ('checkingUP', 1, 200), ('stalledUP', 1, 0)]:
+            qb_row.update(state=state, progress=progress, completion_on=completed)
+            self.assertFalse(self.client.remove_expired('qb', digest, 100, 200, lambda: True, client_type='qbittorrent'))
+        self.qb._request.assert_called_once()
+
     def test_notification_stats_use_swarm_totals_and_exact_task(self):
         digest = 'b' * 40
         self.qb.torrents_info.return_value = [

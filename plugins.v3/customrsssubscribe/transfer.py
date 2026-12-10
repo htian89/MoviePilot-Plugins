@@ -65,7 +65,7 @@ class TransferClient:
     def __init__(self, service_helper):
         self.services = service_helper
 
-    def _lookup(self, downloader, requested, *, statistics=False):
+    def _lookup(self, downloader, requested, *, statistics=False, expiry=False):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -87,6 +87,8 @@ class TransferClient:
                 client = service.instance.trc
                 fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
                           else ['hashString', 'status', 'error', 'percentDone'])
+                if expiry:
+                    fields.extend(['addedDate', 'doneDate'])
                 options = {'timeout': 2} if statistics else {}
                 rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
@@ -108,7 +110,9 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    if statistics:
+                    if expiry:
+                        info = row
+                    elif statistics:
                         info = _statistics(kind, row)
                     else:
                         info = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
@@ -116,6 +120,52 @@ class TransferClient:
             return kind, client, matched
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+
+    @staticmethod
+    def _expiry_state(kind, row, expected_added, cutoff, client_type):
+        if kind != client_type:
+            return 'detached'
+        if kind == 'qbittorrent':
+            added, completed = row.get('added_on'), row.get('completion_on')
+            finished = (row.get('progress') == 1 and row.get('state') in
+                        ('uploading', 'stalledUP', 'forcedUP', 'queuedUP', 'pausedUP', 'stoppedUP'))
+        else:
+            added, completed = row.fields.get('addedDate'), row.fields.get('doneDate')
+            finished = (row.percent_done == 1 and row.error in (0, 1, 2)
+                        and row.status in ('seeding', 'seed pending', 'stopped'))
+        if type(added) is int and added > 0:
+            if added != expected_added:
+                return 'detached'
+            if finished and type(completed) is int and added <= completed <= cutoff:
+                return 'due'
+        return 'pending'
+
+    def expiry_states(self, downloader, tasks, cutoff):
+        """Compare the recorded birth time with exact hashes returned by the original downloader."""
+        kind, _, matched = self._lookup(downloader, tasks, expiry=True)
+        states = {}
+        for digest, (added, client_type) in tasks.items():
+            if digest not in matched:
+                states[digest] = 'detached'
+                continue
+            _, row = matched[digest]
+            if row is not None:
+                states[digest] = self._expiry_state(kind, row, added, cutoff, client_type)
+        return states
+
+    def remove_expired(self, downloader, digest, added, cutoff, current, *, client_type):
+        kind, client, matched = self._lookup(downloader, [digest], expiry=True)
+        task_hash, row = matched.get(digest, (None, None))
+        if row is None or self._expiry_state(kind, row, added, cutoff, client_type) != 'due' or not current():
+            return False
+        if kind == 'qbittorrent':
+            reply = client._request('post', 'torrents', 'delete', data={'hashes': task_hash, 'deleteFiles': 'false'},
+                                    requests_args={'allow_redirects': False})
+            if reply.status_code != 200 or reply.text.strip().lower() not in ('', 'ok.', 'ok'):
+                raise RuntimeError('qBittorrent 未确认移除任务')
+        else:
+            client.remove_torrent(ids=row.id, delete_data=False)
+        return True
 
     def statistics(self, downloader, torrent_hash, *, on_partial=None):
         kind, client, matched = self._lookup(downloader, [torrent_hash], statistics=True)

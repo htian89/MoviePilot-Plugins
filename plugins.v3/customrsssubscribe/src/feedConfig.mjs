@@ -27,17 +27,18 @@ function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
     id = legacyId, name = `RSS ${index + 1}`, url = '', enabled = true, proxy = false,
-    interval_minutes = 5, max_new_per_refresh = 0, retry_count = 1, retry_interval_minutes = 10,
+    interval_minutes = 5, max_new_per_refresh = 0, auto_remove_hours = 0, retry_count = 1, retry_interval_minutes = 10,
     whitelist = [], blacklist = [], downloader = '', save_path = '', tags, category = '',
   } = raw
   if (!text(id, '原订阅标识')) throw new Error('无法读取原订阅标识。')
   if (typeof enabled !== 'boolean' || typeof proxy !== 'boolean') throw new Error('订阅开关或代理设置格式有误。')
   if (typeof interval_minutes !== 'number' && typeof interval_minutes !== 'string') throw new Error('刷新周期格式有误。')
   if (!Number.isInteger(max_new_per_refresh) || max_new_per_refresh < 0 || max_new_per_refresh > 10000) throw new Error('单次新增上限格式有误。')
+  if (!Number.isInteger(auto_remove_hours) || auto_remove_hours < 0 || auto_remove_hours > 87600) throw new Error('自动删种时间必须为 0 至 87600 的整数小时。')
   if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
     id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy, notify: notificationFlag(raw.notify, true),
-    interval_minutes, max_new_per_refresh, retry_count, retry_interval_minutes,
+    interval_minutes, max_new_per_refresh, auto_remove_hours, retry_count, retry_interval_minutes,
     whitelist: words(whitelist, '白名单', '\n'), blacklist: words(blacklist, '黑名单', '\n'),
     downloader: text(downloader, '下载器'), save_path: text(save_path, '保存目录'),
     ...(tags == null ? {} : { tags: words(tags, '标签', ',').join(',') }), category: text(category, '分类'),
@@ -134,6 +135,7 @@ export function feedErrors(feed) {
   if (!feedHostname(feed.url)) errors.url = '请输入完整的 HTTP 或 HTTPS 地址'
   if (refreshPeriod(feed.interval_minutes) === null) errors.interval_minutes = '请输入 1 至 525600 的整数分钟，或有效的五段 Cron 表达式'
   if (!integerInRange(feed.max_new_per_refresh, 0, 10000)) errors.max_new_per_refresh = '请输入 0 至 10000 的整数条数'
+  if (!integerInRange(feed.auto_remove_hours, 0, 87600)) errors.auto_remove_hours = '请输入 0 至 87600 的整数小时'
   if (!integerInRange(feed.retry_count, 0, 100)) errors.retry_count = '请输入 0 至 100 的整数次数'
   if (!integerInRange(feed.retry_interval_minutes, 1, 525600)) errors.retry_interval_minutes = '请输入 1 至 525600 的整数分钟'
   if (!feed.downloader?.trim()) errors.downloader = '请选择下载器实例'
@@ -151,7 +153,7 @@ export function saveConfig(draft) {
     const [error] = Object.values(feedErrors(feed))
     if (error) throw new Error(`第 ${index + 1} 条订阅：${error}`)
     return readFeed({ ...feed, interval_minutes: refreshPeriod(feed.interval_minutes),
-      max_new_per_refresh: Number(feed.max_new_per_refresh), retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
+      auto_remove_hours: Number(feed.auto_remove_hours), max_new_per_refresh: Number(feed.max_new_per_refresh), retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
   })
   return { enabled: draft.enabled, notify: notificationFlag(draft.notify, false), feeds, ...historyConfig(draft) }
 }

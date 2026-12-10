@@ -20,7 +20,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, notify: false, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
       feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, interval_minutes: 5,
-        retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
+        retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, auto_remove_hours: 0, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
     assert.equal(saveConfig(draft).feeds[0].id, 'old-id')
@@ -198,5 +198,16 @@ test('new feed limit defaults to ten and legacy limits round-trip independently'
     added.max_new_per_refresh = bad
     assert.ok(feedErrors(added).max_new_per_refresh)
     assert.throws(() => saveConfig(draft))
+  }
+})
+
+test('each subscription saves its own automatic removal time in whole hours', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'a' }, { ...legacyFeed, id: 'b' }] })
+  assert.equal(createFeed().auto_remove_hours, 0)
+  draft.feeds[1].auto_remove_hours = '72'
+  assert.deepEqual(readConfig(saveConfig(draft)).feeds.map(f => f.auto_remove_hours), [0, 72])
+  for (const invalid of [-1, '', 2.5, null, true, 87601]) {
+    draft.feeds[1].auto_remove_hours = invalid
+    assert.throws(() => saveConfig(draft), /小时/)
   }
 })
