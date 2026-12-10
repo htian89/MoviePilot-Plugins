@@ -67,6 +67,69 @@ class PluginTests(unittest.TestCase):
             time.sleep(.005)
         self.assertEqual(self.plugin.post_message.call_count, count)
 
+    def test_manual_removal_modes_forward_only_stored_identity_and_keep_record_on_failure(self):
+        self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
+        feed=self.plugin._feeds[0]
+        digest='a'*40
+        def make():
+            row=self.plugin._store.prepare(feed, {'title':'Test'}, 'https://example.test/item')
+            from _customrss_plugin_test.engine import CreatedTask
+            receipt=CreatedTask('qb',digest,120,'qbittorrent','original',False)
+            self.plugin._store.finish(row, 'qb', digest,receipt=receipt)
+            return row
+        with patch.object(self.plugin_module, 'TransferClient') as factory:
+            row=make()
+            self.assertTrue(self.plugin.delete_history(row)['success'])
+            factory.assert_not_called()
+            row=make()
+            remove=factory.return_value.remove_history_task
+            for mode,gen in [('other',1),('task',None),('task',-1),('task_files',0)]:
+                with self.assertRaises(self.http_error):
+                    self.plugin.delete_history(row, mode=mode, generation=gen)
+            remove.assert_not_called()
+            remove.return_value='missing'
+            with self.assertRaises(self.http_error) as missing:
+                self.plugin.delete_history(row,mode='task_files',generation=1)
+            self.assertEqual(missing.exception.status_code,409)
+            remove.side_effect=RuntimeError('private user URL')
+            with self.assertRaises(self.http_error) as uncertain:
+                self.plugin.delete_history(row,mode='task',generation=1)
+            self.assertEqual(uncertain.exception.status_code,502)
+            self.assertNotIn('private',str(uncertain.exception))
+            self.assertEqual(self.plugin.history()['total'],1)
+            remove.side_effect=None
+            remove.return_value='removed'
+            self.assertEqual(self.plugin.delete_history(row,mode='task_files',generation=1)['task_status'],'removed')
+            self.assertEqual(remove.call_args.args,('qb',digest))
+            self.assertIs(remove.call_args.kwargs['delete_files'],True)
+            row=make()
+            remove.return_value='missing'
+            self.assertEqual(self.plugin.delete_history(row,mode='task',generation=1)['task_status'],'missing')
+            self.assertIs(remove.call_args.kwargs['delete_files'],False)
+
+    def test_legacy_task_deletion_requires_preview_of_actual_target(self):
+        self.plugin.init_plugin({'feeds': self.feeds})
+        rec = self.plugin._store.prepare(self.plugin._feeds[0],{'title':'Old'},'https://example.test/job')
+        self.plugin._store.finish(rec, 'qb', 'b'*40)
+        item, = self.plugin.history()['items']
+        self.assertTrue(item['needs_task_preview'])
+        with patch.object(self.plugin_module, 'TransferClient') as factory:
+            client = factory.return_value
+            client.preview_history_task.return_value = dict(status='present', name='Actual',save_path='/test',
+                                                            added_at=123, confirmation='token')
+            reply = self.plugin.history_task(rec,generation=item['task_generation'])
+            self.assertEqual(reply['name'], 'Actual')
+            with self.assertRaises(self.http_error) as blocked:
+                self.plugin.delete_history(rec,mode='task_files',generation=item['task_generation'])
+            self.assertEqual(blocked.exception.status_code, 409)
+            client.remove_history_task.assert_not_called()
+            client.remove_history_task.return_value='removed'
+            self.plugin.delete_history(rec,mode='task_files',generation=item['task_generation'],confirmation=reply['confirmation'])
+            self.assertEqual(client.remove_history_task.call_args.kwargs['confirmation'],'token')
+            response=self.plugin.delete_history(rec,mode='task_files',generation=item['task_generation'],confirmation='token')
+            self.assertEqual(response['task_status'],'record_missing')
+            self.assertEqual(client.remove_history_task.call_count,1)
+
     def test_favorite_routes_remain_admin_only_and_survive_history_deletion(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         paths = {r['path']: r for r in self.plugin.get_api()}
@@ -85,7 +148,8 @@ class PluginTests(unittest.TestCase):
         self.plugin.delete_history(row)
         self.assertEqual(self.plugin.favorites(search='film', feed_id='first')['total'], 1)
         class Provider:
-            def submit(_, snapshot, item, url, *, expected_hash, metainfo, claim_hash):
+            def submit(_, snapshot, item, url, *, expected_hash, metainfo, claim_hash, capture_receipt):
+                self.assertTrue(capture_receipt)
                 self.assertEqual(metainfo, b'fixture')
                 self.assertEqual(expected_hash,'d'*40)
                 claim_hash(expected_hash)
@@ -715,7 +779,8 @@ class PluginTests(unittest.TestCase):
     def test_adapter_claims_infohash_in_same_store_as_feed_history(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
         self.plugin._fetch = lambda feed: [{'title': 'one', 'enclosure': 'https://example.test/one'}]
-        def submit(feed, item, url, *, claim_hash):
+        def submit(feed, item, url, *, claim_hash, capture_receipt):
+            self.assertTrue(capture_receipt)
             claim_hash('a' * 40)
             return feed['downloader'], 'a' * 40
         adapter = types.SimpleNamespace(submit=submit)

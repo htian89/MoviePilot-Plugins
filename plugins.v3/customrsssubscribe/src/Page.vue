@@ -30,12 +30,37 @@ const deleteItem = ref(null)
 const deleteButton = ref(null)
 const deleting = ref(false)
 const deleteError = ref('')
+const deleteMode = ref('record')
+const taskPreview = ref(null)
+const deleteLabels = { record: '确认删除', task: '删除记录和任务', task_files: '删除记录、任务和文件' }
+const taskDeleteReason = computed(() => {
+  const item = deleteItem.value
+  if (!item) return ''
+  if (item.task_removed_at) return '该任务已自动移除，只能删除记录。'
+  if (item.task_identity_unconfirmed) return '提交时未能确认下载器中的原任务，只能删除记录。'
+  if (typeof item.torrent_hash !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(item.torrent_hash.trim())) {
+    return '缺少完整种子哈希，只能删除记录。'
+  }
+  if (!item.downloader || !Number.isSafeInteger(item.task_generation) || item.task_generation < 0) {
+    return '缺少下载器或任务标识，只能删除记录。'
+  }
+  return ''
+})
+const needsTaskPreview = computed(() =>
+  !!deleteItem.value?.needs_task_preview && deleteMode.value !== 'record' && !taskDeleteReason.value)
+const confirmDisabled = computed(() => {
+  if (deleting.value || (deleteMode.value !== 'record' && taskDeleteReason.value)) return true
+  if (!needsTaskPreview.value) return false
+  const status = taskPreview.value?.status
+  return status !== 'present' && !(status === 'missing' && deleteMode.value === 'task')
+})
 const notice = ref('')
 const actionError = ref('')
 const pendingAction = shallowRef(null)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / filters.value.page_size)))
 const hasFilters = computed(() => Boolean(filters.value.search || filters.value.status || filters.value.feed_id || filters.value.tag || filters.value.category))
 let request = 0
+let previewRequest = 0
 let searchTimer
 
 function endpoint(path) {
@@ -44,7 +69,7 @@ function endpoint(path) {
 
 async function read(path, params) {
   const response = await props.api.get(endpoint(path), { params, feedback: 'silent' })
-  if (response?.success === false) throw new Error('请求失败')
+  if (response?.success === false) throw response
   return response?.data ?? response
 }
 
@@ -204,29 +229,91 @@ function detailLink(value) {
 
 function askDelete(item, button) {
   deleteButton.value = button
+  deleteMode.value = 'record'
   deleteItem.value = item
   deleteError.value = ''
   actionError.value = ''
   notice.value = ''
 }
 
+function safeApiDetail(reason) {
+  const body = reason?.response?.data ?? reason?.data ?? reason?.response ?? reason
+  const detail = body?.detail
+  return typeof detail === 'string' && detail.trim() && !/[/?#&=%<>\\\r\n]/.test(detail) ? detail : ''
+}
+
+function deleteErrorMessage(reason, mode) {
+  const detail = safeApiDetail(reason)
+  if (detail) return detail
+  if (mode !== 'record') return '未能确认删除结果，请先核对下载器中的任务和文件。'
+  return (reason?.response?.status ?? reason?.status) === 409
+    ? '相关任务正在处理中，请稍后重试。' : '未能确认删除结果，请重试。'
+}
+
+function previewFieldValid(value) {
+  return typeof value === 'string' && value.trim() && !/(?:https?:\/\/|magnet:\?|[?&][^\s&=]+=)/i.test(value)
+}
+
+async function refreshTaskPreview() {
+  const ticket = ++previewRequest
+  taskPreview.value = null
+  if (!needsTaskPreview.value) return
+  const item = deleteItem.value
+  deleteError.value = ''
+  taskPreview.value = { status: 'loading' }
+  try {
+    const target = await read(`history/${item.id}/task`, { generation: item.task_generation })
+    if (ticket !== previewRequest) return
+    if (typeof target?.confirmation !== 'string' || !target.confirmation.trim() ||
+        !['present', 'missing'].includes(target.status)) throw target
+    if (target.status === 'present' && (
+      !previewFieldValid(target.name) || !previewFieldValid(target.save_path) ||
+      !Number.isSafeInteger(target.added_at) || target.added_at <= 0 ||
+      !Number.isFinite(new Date(target.added_at * 1000).valueOf())
+    )) {
+      throw target
+    }
+    taskPreview.value = target
+  } catch (reason) {
+    if (ticket === previewRequest) {
+      taskPreview.value = { status: 'error', message: safeApiDetail(reason) || '无法读取当前任务的信息，请检查下载器后重新核对。' }
+    }
+  }
+}
+
 async function confirmDelete() {
   const item = deleteItem.value
-  if (!item || deleting.value) return
+  const mode = deleteMode.value
+  if (!item || confirmDisabled.value) return
   deleting.value = true
   deleteError.value = ''
   try {
-    const response = await props.api.delete(`plugin/${props.pluginId}/history/${item.id}`, { feedback: 'silent' })
+    let url = endpoint(`history/${item.id}`)
+    if (mode !== 'record') {
+      const query = new URLSearchParams({ mode, generation: String(item.task_generation) })
+      if (needsTaskPreview.value) query.set('confirmation', taskPreview.value.confirmation)
+      url += `?${query}`
+    }
+    const response = await props.api.delete(url, { feedback: 'silent' })
     if (deleteItem.value !== item) return
     const data = response?.data ?? response
-    if (response?.success === false || data?.success !== true || !Number.isInteger(data.deleted) || data.deleted < 0) {
-      throw new Error('删除响应无效')
+    if (response?.success === false || data?.success !== true || !Number.isInteger(data.deleted) || data.deleted < 0 ||
+      (mode !== 'record' && !(data.deleted ? ['removed', 'missing'] : ['record_missing']).includes(data.task_status))) {
+      throw response
     }
     notice.value = data.deleted ? `已删除 ${data.deleted} 条历史记录。` : '该历史记录已不存在。'
+    if (mode !== 'record' && data.deleted) {
+      if (data.task_status === 'missing') {
+        notice.value += '下载器中未找到该任务。'
+        if (mode === 'task_files') notice.value += '请到下载目录核实文件是否已删除。'
+      } else {
+        notice.value += mode === 'task' ? '已移除下载任务并保留文件。' : '已请求下载器移除任务并删除文件。'
+      }
+    }
   } catch (reason) {
     if (deleteItem.value !== item) return
-    deleteError.value = (reason?.response?.status ?? reason?.status) === 409
-      ? '相关任务正在处理中，请稍后重试。' : '未能确认删除结果，请重试。'
+    deleteError.value = deleteErrorMessage(reason, mode)
+    if (needsTaskPreview.value) taskPreview.value = null
     deleting.value = false
     return
   }
@@ -242,6 +329,7 @@ function timestamp(value) {
 function recordTime(item) {
   return isHistory.value ? item.submitted_at || item.updated_at : item.updated_at
 }
+watch([deleteItem, needsTaskPreview], refreshTaskPreview, { flush: 'sync' })
 watch(() => props.pluginId, initialize, { immediate: true })
 onBeforeUnmount(() => {
   ++request
@@ -330,15 +418,41 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <VDialog :model-value="Boolean(deleteItem)" :activator="deleteButton" :open-on-click="false"
-      :persistent="deleting" transition="fade-transition" max-width="440" aria-label="删除历史记录"
+      :persistent="deleting" transition="fade-transition" max-width="480" aria-label="删除历史记录"
       @update:model-value="!$event && !deleting && (deleteItem = null)">
       <VCard v-if="deleteItem" class="delete-confirm">
         <h3>删除「{{ deleteItem.title }}」的历史记录？</h3>
-        <p>将清除该种子在本插件中的历史和去重记录，包括其他 RSS 订阅中的关联记录。下次订阅匹配时可再次下载。下载器中已有的任务和文件会保留。</p>
+        <p>将清除该种子在各 RSS 订阅中的关联历史和去重记录。已收藏的种子会保留，下次订阅匹配时可再次下载。</p>
+        <p>下载器：{{ deleteItem.downloader || '未记录' }}</p>
+        <VRadioGroup v-model="deleteMode" aria-label="删除范围" density="compact" hide-details :disabled="deleting"
+          @update:model-value="deleteError = ''">
+          <VRadio value="record" label="仅删除记录" />
+          <VRadio value="task" label="同时删除下载任务（保留文件）" :disabled="deleting || !!taskDeleteReason" />
+          <VRadio value="task_files" label="同时删除下载任务和文件" :disabled="deleting || !!taskDeleteReason" />
+        </VRadioGroup>
+        <p v-if="taskDeleteReason">{{ taskDeleteReason }}</p>
+        <VAlert v-else-if="deleteMode === 'task_files' && taskPreview?.status !== 'missing'" type="warning" variant="tonal">
+          下载器将删除此任务的下载文件，操作不可撤销。其他共用这些文件的任务也可能无法继续做种。
+        </VAlert>
+        <p v-else-if="deleteMode === 'record'">保留下载器中的任务和文件。</p>
+        <template v-if="needsTaskPreview">
+          <p v-if="taskPreview?.status === 'loading'" role="status">正在核对下载器中的任务…</p>
+          <template v-else-if="taskPreview?.status === 'present'">
+            <p>这条旧记录缺少完整的任务创建凭据。请核对下载器中当前任务的信息，确认要删除的就是此任务。</p>
+            <dl>
+              <dt>任务名称</dt><dd>{{ taskPreview.name }}</dd>
+              <dt>下载位置</dt><dd>{{ taskPreview.save_path }}</dd>
+              <dt>添加时间</dt><dd>{{ timestamp(taskPreview.added_at * 1000) }}</dd>
+            </dl>
+          </template>
+          <p v-else-if="taskPreview?.status === 'missing'" role="status">下载器中未找到该任务。{{ deleteMode === 'task_files' ? '无法通过下载器删除文件。' : '确认后将清除关联记录。' }}</p>
+          <VAlert v-else-if="taskPreview?.message" type="error" variant="tonal" role="alert">{{ taskPreview.message }}</VAlert>
+        </template>
         <VAlert v-if="deleteError" type="error" variant="tonal" role="alert">{{ deleteError }}</VAlert>
+        <VBtn v-if="needsTaskPreview && (!taskPreview || taskPreview.status === 'error')" variant="tonal" @click="refreshTaskPreview">重新核对任务</VBtn>
         <VCardActions>
           <VBtn variant="text" :disabled="deleting" @click="deleteItem = null">取消</VBtn>
-          <VBtn variant="flat" color="error" :loading="deleting" :disabled="deleting" @click="confirmDelete">确认删除</VBtn>
+          <VBtn variant="flat" color="error" :loading="deleting" :disabled="confirmDisabled" @click="confirmDelete">{{ deleteLabels[deleteMode] }}</VBtn>
         </VCardActions>
       </VCard>
     </VDialog>

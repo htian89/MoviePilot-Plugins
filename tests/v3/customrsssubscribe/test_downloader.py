@@ -139,6 +139,42 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(result.client_type, 'transmission')
             self.assertIsInstance(self.adapter().submit(feed, {}, URL), self.module.ExistingTask)
 
+    def test_manual_receipt_identifies_new_task_and_skips_verification_for_duplicate(self):
+        self.service.config.config = {'host': 'http://127.0.0.1', 'port': 12345}
+        for kind, birth in [('qbittorrent', 123), ('transmission', 234)]:
+            with self.subTest(kind=kind):
+                self.service.type = kind
+                self.service.instance.trc = Transmission()
+                with patch.object(self.module.time, 'sleep'):
+                    receipt = self.adapter().submit(self.feed, {}, URL, capture_receipt=True)
+                with patch.object(self.module.time, 'sleep', side_effect=AssertionError('unexpected duplicate wait')):
+                    duplicate = self.adapter().submit(self.feed, {}, URL, capture_receipt=True)
+                self.assertIsInstance(receipt, self.module.CreatedTask)
+                self.assertEqual((receipt.downloader, receipt.torrent_hash, receipt.added_at, receipt.client_type),
+                                 ('qb-main', HASH, birth, kind))
+                self.assertTrue(receipt.service_key)
+                self.assertFalse(receipt.cleanup_verified)
+                self.assertIsInstance(duplicate, self.module.ExistingTask)
+
+    def test_modern_qb_manual_receipt_keeps_service_without_borrowing_an_unmarked_birth(self):
+        self.service.config.config = {'host': 'http://127.0.0.1', 'port': 12345}
+        self.qb.response = {'success_count': 1, 'added_torrent_ids': [HASH]}
+        original = self.qb._request
+
+        def unmarked(*args, **kwargs):
+            response = original(*args, **kwargs)
+            self.qb.rows[0]['tags'] = self.feed['tags']
+            return response
+
+        self.qb._request = unmarked
+        with patch.object(self.module.time, 'sleep', side_effect=AssertionError('no birth to verify')):
+            receipt = self.adapter().submit(self.feed, {}, URL, capture_receipt=True)
+        self.assertIsInstance(receipt, self.module.CreatedTask)
+        self.assertIsNone(receipt.added_at)
+        self.assertEqual(receipt.client_type, 'qbittorrent')
+        self.assertTrue(receipt.service_key)
+        self.assertFalse(receipt.cleanup_verified)
+
     def test_racing_legacy_qb_add_without_our_marker_reuses_task_with_or_without_cleanup(self):
         original = self.qb._request
         def race(*args, **kwargs):
@@ -176,6 +212,42 @@ class AdapterTests(unittest.TestCase):
             with patch.object(self.module.time, 'sleep', side_effect=replace):
                 result = self.adapter().submit(dict(self.feed, auto_remove_hours=24), {}, URL)
             self.assertEqual(result, ('qb-main', HASH))
+
+    def test_manual_receipt_rechecks_birth_even_without_automatic_cleanup(self):
+        for kind, birth in [('qbittorrent', 123), ('transmission', 234)]:
+            for hours, replaced in ((0, True), (24, False), (24, True)):
+                with self.subTest(kind=kind, hours=hours, replaced=replaced):
+                    feed = dict(self.feed, auto_remove_hours=hours)
+                    self.service.type = kind
+                    self.qb.rows.clear()
+                    tr = self.service.instance.trc = Transmission()
+
+                    def after_tick(delay):
+                        self.assertGreater(delay, 1)
+                        if replaced and kind == 'qbittorrent':
+                            self.qb.rows[0]['tags'] = feed['tags']
+                        elif replaced:
+                            tr.rows[0].id += 1
+
+                    with patch.object(self.module.time, 'sleep', side_effect=after_tick):
+                        receipt = self.adapter().submit(feed, {}, URL, capture_receipt=True)
+                    self.assertIsInstance(receipt, self.module.CreatedTask)
+                    self.assertEqual(receipt.added_at, None if replaced else birth)
+                    self.assertIs(receipt.cleanup_verified, bool(hours and not replaced))
+
+    def test_config_edits_during_submission_do_not_redirect_or_promote_the_receipt(self):
+        self.service.config.config = {'host': 'http://127.0.0.1', 'port': 12345}
+        original_key = self.module.downloader_service_key(self.service)
+
+        def edit_config(_):
+            self.service.config.config['port'] = 54321
+            self.feed['auto_remove_hours'] = 1
+
+        with patch.object(self.module.time, 'sleep', side_effect=edit_config):
+            receipt = self.adapter().submit(self.feed, {}, URL, capture_receipt=True)
+        self.assertEqual(receipt.added_at, 123)
+        self.assertFalse(receipt.cleanup_verified)
+        self.assertEqual(receipt.service_key, original_key)
 
     def test_qb_sets_category_tags_path_without_auto_management(self):
         with patch.object(self.module.time, 'sleep', side_effect=AssertionError('unexpected cleanup verification')):

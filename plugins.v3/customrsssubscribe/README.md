@@ -72,7 +72,21 @@
 
 升级时保留旧版本已经标为提交成功的下载记录。旧版本对部分复用任务也标记为成功，升级会沿用当时的判定。重试进度与去重信息继续保存在插件数据目录。
 
-在运行历史中点击「删除」可清除该种子的提交记录和去重信息。下次订阅再次匹配时，目标下载器中已移除的种子可以重新添加。收藏、下载文件和下载器已有任务都会保留。
+### 删除运行历史
+
+在运行历史中点击「删除」，可选择本次删除的范围。
+
+| 删除范围 | 处理结果 |
+| --- | --- |
+| 仅删除记录（默认） | 清除该种子在各订阅中的关联历史和去重信息，保留下载任务和文件。 |
+| 同时删除下载任务（保留文件） | 从这条记录指定的 qBittorrent 或 Transmission 移除该任务，磁盘上的文件保留。 |
+| 同时删除下载任务和文件 | 由原下载器移除该任务并删除它的下载文件。其他使用同一文件的任务也可能受影响。 |
+
+三种方式都会保留收藏。历史清除后，下次订阅匹配到该种子时可再次下载。
+
+新任务会保存下载器返回的添加时间和实例标识。旧记录缺少这些信息时，勾选移除任务后会显示当前下载器中匹配到的任务名称、保存位置和添加时间，请核对后再确认。两种下载器都按完整种子哈希核对，确认时任务或路径发生变化会提示重新核对。
+
+下载器离线、原任务已被替换或无法确认移除结果时，插件保留历史。若下载器里已经没有任务，插件无法通过它删除遗留文件。
 
 日志中的「结果待确认」表示下载器可能已接受请求，插件会暂停该种子的自动重发。管理员核实下载器中没有任务后，可使用日志中的记录编号调用下方删除接口，允许下次订阅刷新重新处理。
 
@@ -101,8 +115,13 @@ GET /api/v1/plugin/CustomRssSubscribe/favorites
 POST /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}/redownload
 DELETE /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}
+GET /api/v1/plugin/CustomRssSubscribe/history/{record_id}/task?generation={task_generation}
+DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task&generation={task_generation}
+DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task_files&generation={task_generation}
 POST /api/v1/plugin/CustomRssSubscribe/preview
 POST /api/v1/plugin/CustomRssSubscribe/run?feed_id=tv
 ```
+
+联动删除参数中的 `generation` 取自该条运行历史返回的 `task_generation`。当 `needs_task_preview` 为真时，先获取并展示上述任务预览，用户确认后再将预览返回的 `confirmation` 作为同名查询参数随删除请求提交。
 
 预览请求使用 JSON 正文，例如 `{"url":"https://example.org/feed.xml","proxy":false,"whitelist":["2160p"],"blacklist":[]}`。手动刷新要求总开关及该 RSS 已启用，不指定 `feed_id` 时刷新所有启用的 RSS。API 凭据不要放到 URL 或公开日志中。

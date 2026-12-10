@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 from urllib.parse import urljoin, urlsplit
 
-from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash
+from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, downloader_service_key
 
 
 def _torrent_hash(content):
@@ -100,14 +100,15 @@ class DownloaderAdapter:
         self.fetch_content = fetch_content
         self.hash_content = hash_content or _torrent_hash
 
-    def submit(self, feed, item, url, *, claim_hash=None, expected_hash=None, metainfo=None):
+    def submit(self, feed, item, url, *, claim_hash=None, expected_hash=None, metainfo=None, capture_receipt=False):
         try:
             service = self.services.get_service(name=feed['downloader'])
             if not service or not service.config or not service.config.enabled:
                 raise SubmissionRejected.known('所选下载器未配置或未启用，未提交下载请求')
-            if service.type not in ('qbittorrent', 'transmission'):
+            name, kind = service.name, service.type
+            if kind not in ('qbittorrent', 'transmission'):
                 raise SubmissionRejected.known('所选下载器类型不受支持，请选择 qBittorrent 或 Transmission')
-            attr = 'qbc' if service.type == 'qbittorrent' else 'trc'
+            attr = 'qbc' if kind == 'qbittorrent' else 'trc'
             client = getattr(service.instance, attr, None)
         except SubmissionRejected:
             raise
@@ -115,11 +116,13 @@ class DownloaderAdapter:
             raise SubmissionRejected.known('无法读取所选下载器，未提交下载请求') from None
         if client is None:
             raise SubmissionRejected.known('所选下载器未连接，未提交下载请求')
+        service_key = downloader_service_key(service) if capture_receipt else None
+        cleanup_enabled = bool(_tracks_cleanup(feed))
         if expected_hash is not None:
             if not isinstance(expected_hash, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', expected_hash):
                 raise SubmissionRejected.known('收藏缺少有效的种子哈希')
             try:
-                if service.type == 'qbittorrent':
+                if kind == 'qbittorrent':
                     row = self._find_qb(client, expected_hash)
                     aliases = {str(row.get(k, '')).lower() for k in ('hash', 'infohash_v1', 'infohash_v2')} if row else set()
                 else:
@@ -130,11 +133,11 @@ class DownloaderAdapter:
             if expected_hash in aliases:
                 if claim_hash:
                     claim_hash(expected_hash)
-                return ExistingTask(service.name, expected_hash)
+                return ExistingTask(name, expected_hash)
         mapped = ''
         if feed.get('save_path'):
             try:
-                mapped = service.module.normalize_path(Path(feed['save_path']), service.name)
+                mapped = service.module.normalize_path(Path(feed['save_path']), name)
             except Exception:
                 mapped = None
             if not mapped:
@@ -165,15 +168,21 @@ class DownloaderAdapter:
             raise SubmissionRejected.known('种子哈希与收藏不一致，未提交下载请求')
         if claim_hash is not None:
             claim_hash(torrent_hash)
-        if service.type == 'qbittorrent':
-            task_id, added, added_at = self._qb_submit(client, feed, content, torrent_hash, str(mapped))
+        verify_birth = capture_receipt or cleanup_enabled
+        if kind == 'qbittorrent':
+            task_id, added, added_at = self._qb_submit(client, feed, content, torrent_hash, str(mapped), verify_birth)
         else:
-            task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped))
+            task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped), verify_birth)
         if not added:
-            return ExistingTask(service.name, task_id)
-        if _tracks_cleanup(feed) and type(added_at) is int and added_at > 0:
-            return CreatedTask(service.name, task_id, added_at, service.type)
-        return service.name, task_id
+            return ExistingTask(name, task_id)
+        if type(added_at) is not int or added_at <= 0:
+            added_at = None
+        cleanup_verified = cleanup_enabled and added_at is not None
+        if capture_receipt:
+            return CreatedTask(name, task_id, added_at, kind, service_key, cleanup_verified=cleanup_verified)
+        if cleanup_verified:
+            return CreatedTask(name, task_id, added_at, kind)
+        return name, task_id
 
     def check_absent(self, downloader, digest):
         """An explicit replay must also honor known owners on other downloaders."""
@@ -220,7 +229,7 @@ class DownloaderAdapter:
                 return row
         return None
 
-    def _qb_submit(self, client, feed, content, torrent_hash, mapped):
+    def _qb_submit(self, client, feed, content, torrent_hash, mapped, verify_birth):
         try:
             existing = self._find_qb(client, torrent_hash)
         except Exception:
@@ -230,14 +239,14 @@ class DownloaderAdapter:
 
         marker = 'MP-RSS-' + uuid4().hex
         try:
-            return self._qb_add(client, feed, content, torrent_hash, mapped, marker)
+            return self._qb_add(client, feed, content, torrent_hash, mapped, marker, verify_birth)
         finally:
             try:
                 client.torrents_delete_tags(tags=marker)
             except Exception:
                 logging.getLogger(__name__).warning('qBittorrent 临时任务标识未能清除')
 
-    def _qb_add(self, client, feed, content, torrent_hash, mapped, marker):
+    def _qb_add(self, client, feed, content, torrent_hash, mapped, marker, verify_birth):
         tags = feed.get('tags')
         data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
                 'paused': 'false', 'stopped': 'false'}
@@ -300,8 +309,8 @@ class DownloaderAdapter:
                         or (data['category'] and row.get('category') != data['category'])
                         or not configured_tags.issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
-                added_at = row.get('added_on') if tagged and _tracks_cleanup(feed) else None
-                if type(added_at) is int and added_at > 0:
+                added_at = row.get('added_on') if tagged else None
+                if verify_birth and type(added_at) is int and added_at > 0:
                     # qB timestamps have second precision. Keep the tag until a new
                     # incarnation can no longer acquire the original timestamp.
                     time.sleep(1.05)
@@ -324,7 +333,7 @@ class DownloaderAdapter:
         rows = client.get_torrents(ids=torrent_hash[:40], arguments=['hashString', 'downloadDir', 'labels', 'addedDate'])
         return next((row for row in rows if row.hash_string.lower() in (torrent_hash, torrent_hash[:40])), None)
 
-    def _tr_submit(self, client, feed, content, torrent_hash, mapped):
+    def _tr_submit(self, client, feed, content, torrent_hash, mapped, verify_birth):
         try:
             existing = self._find_tr(client, torrent_hash)
         except Exception:
@@ -386,7 +395,7 @@ class DownloaderAdapter:
         except Exception:
             raise RuntimeError('任务已添加，但目录或标签未能确认，请人工确认') from None
         added_at = getattr(row, 'fields', {}).get('addedDate')
-        if _tracks_cleanup(feed) and type(added_at) is int and added_at > 0:
+        if verify_birth and type(added_at) is int and added_at > 0:
             # Transmission can renumber IDs when it restarts. Use its original
             # numeric ID to establish the incarnation across the timestamp tick.
             time.sleep(1.05)

@@ -16,7 +16,7 @@ from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, _d
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
 from .swarm_notifications import SwarmNotifications
-from .transfer import TransferClient
+from .transfer import ManualRemovalConflict, TransferClient
 from .transfer_monitor import TransferMonitor
 
 
@@ -24,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.10.0'
+    plugin_version = '1.11.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -262,7 +262,7 @@ class CustomRssSubscribe(_PluginBase):
             ensure_current()
             store.claim_hash(url, torrent_hash)
 
-        return DownloaderAdapter(DownloaderHelper()).submit(feed, item, url, claim_hash=claim)
+        return DownloaderAdapter(DownloaderHelper()).submit(feed, item, url, claim_hash=claim, capture_receipt=True)
 
     def refresh_feed(self, feed_id, generation=None):
         generation = self._generation if generation is None else generation
@@ -302,7 +302,9 @@ class CustomRssSubscribe(_PluginBase):
             {'path': '/history', 'endpoint': self.history, 'methods': ['GET'],
              'summary': '按关键词、状态和RSS查询自动下载历史', 'auth': 'bear'},
             {'path': '/history/{record_id}', 'endpoint': self.delete_history, 'methods': ['DELETE'],
-             'summary': '删除历史和对应的去重记录', 'auth': 'bear'},
+             'summary': '删除历史，可同时移除下载任务及文件', 'auth': 'bear'},
+            {'path': '/history/{record_id}/task', 'endpoint': self.history_task, 'methods': ['GET'],
+             'summary': '核对下载器中将要移除的任务和保存位置', 'auth': 'bear'},
             {'path': '/history/{record_id}/favorite', 'endpoint': self.add_favorite, 'methods': ['PUT'],
              'summary': '收藏下载记录', 'auth': 'bear'},
             {'path': '/favorites', 'endpoint': self.favorites, 'methods': ['GET'],
@@ -332,20 +334,70 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=502, detail='无法读取 RSS，请检查地址、网络和代理设置')
         return preview_entries(source, entries)
 
-    def delete_history(self, record_id: int, _user: Any = Depends(get_current_active_superuser)):
-        if not 1 <= record_id <= 2**63 - 1:
-            raise HTTPException(status_code=400, detail='无效的历史记录编号')
-        if self._store is None:
-            raise HTTPException(status_code=503, detail='历史数据库不可用')
+    def history_task(self, record_id: int, generation: int, _user: Any = Depends(get_current_active_superuser)):
+        store = self._require_store(record_id)
         try:
-            deleted = self._store.delete_history(record_id)
-        except HistoryBusy:
-            raise HTTPException(status_code=409, detail='记录正在处理，请稍后再试') from None
+            target = store.removal_target(record_id, generation)
+        except HistoryBusy as error:
+            raise HTTPException(status_code=409, detail=str(error) or '关联任务正在处理') from None
         except (sqlite3.Error, OSError):
-            raise HTTPException(status_code=503, detail='无法删除记录，请检查历史数据库后再试') from None
-        return {'success': True, 'deleted': deleted}
+            raise HTTPException(status_code=503, detail='无法读取下载历史') from None
+        if not target:
+            raise HTTPException(status_code=404, detail='该历史记录已不存在。')
+        try:
+            return TransferClient(DownloaderHelper()).preview_history_task(
+                target['downloader'], target['torrent_hash'], added_at=target['added_at'],
+                client_type=target['client_type'], service_key=target['service_key'],
+                submitted_at=target['submitted_at'], started_at=target['started_at'])
+        except ManualRemovalConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception:
+            raise HTTPException(status_code=502, detail='无法核对原下载器中的任务，请检查下载器连接。') from None
 
-    def _favorite_store(self, identifier=None):
+    def delete_history(self, record_id: int, _user: Any = Depends(get_current_active_superuser), *,
+                       mode: str = 'record', generation: int | None = None, confirmation: str = ''):
+        store = self._require_store(record_id)
+        if mode not in ('record', 'task', 'task_files'):
+            raise HTTPException(status_code=400, detail='未知的删除方式')
+        if mode != 'record' and (type(generation) is not int or generation < 0):
+            raise HTTPException(status_code=400, detail='请刷新运行历史，重新选择需要移除的任务')
+
+        def remove(target):
+            if (not target['added_at'] or not target['service_key']) and not confirmation:
+                raise HTTPException(status_code=409, detail='请先核对原下载器中的实际任务和保存位置，再确认删除。')
+            try:
+                client = TransferClient(DownloaderHelper())
+                status = client.remove_history_task(
+                    target['downloader'], target['torrent_hash'], delete_files=mode == 'task_files',
+                    added_at=target['added_at'], client_type=target['client_type'], submitted_at=target['submitted_at'],
+                    started_at=target['started_at'], service_key=target['service_key'], confirmation=confirmation or None)
+            except ManualRemovalConflict as error:
+                self._log_event(None, '手动删除：下载器任务身份或预览已变化', record_id=record_id, error=True)
+                raise HTTPException(status_code=409, detail=str(error)) from None
+            except Exception:
+                self._log_event(None, '手动删除：无法确认下载器的移除结果，已保留历史', record_id=record_id, error=True)
+                raise HTTPException(status_code=502, detail='未能确认下载器的删除结果，历史已保留。请先核对下载器。') from None
+            if status not in ('removed', 'missing'):
+                raise HTTPException(status_code=502, detail='下载器未确认任务移除，历史已保留。')
+            if status == 'missing' and mode == 'task_files':
+                raise HTTPException(status_code=409, detail='原下载器中没有该任务，无法通过下载器删除文件。请核对文件后选择仅删除记录。')
+            return status
+
+        try:
+            if mode == 'record':
+                return {'success': True, 'deleted': store.delete_history(record_id)}
+            deleted, status = store.delete_with_task(record_id, generation, remove)
+        except HistoryBusy as error:
+            raise HTTPException(status_code=409, detail=str(error) or '关联任务正在处理，请稍后再试') from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail='无法更新历史，请核对下载器状态后刷新记录') from None
+        if deleted:
+            message = ('原下载器中没有该任务，已清除历史' if status == 'missing' else
+                       '已移除任务并请求删除下载文件' if mode == 'task_files' else '已移除任务并保留下载文件')
+            self._log_event(None, '手动删除：' + message, record_id=record_id)
+        return {'success': True, 'deleted': deleted, 'task_status': status}
+
+    def _require_store(self, identifier=None):
         if identifier is not None and (type(identifier) is not int or not 1 <= identifier <= 2**63 - 1):
             raise HTTPException(status_code=400, detail='记录编号无效')
         if self._store is None:
@@ -353,7 +405,7 @@ class CustomRssSubscribe(_PluginBase):
         return self._store
 
     def add_favorite(self, record_id: int, _user: Any = Depends(get_current_active_superuser)):
-        store = self._favorite_store(record_id)
+        store = self._require_store(record_id)
         try:
             saved = store.add_favorite(record_id, self._feeds)
             item = store.get_favorite(saved['id'])
@@ -370,7 +422,7 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=503, detail='收藏暂时不可用，请稍后重试') from None
 
     def delete_favorite(self, favorite_id: int, _user: Any = Depends(get_current_active_superuser)):
-        store = self._favorite_store(favorite_id)
+        store = self._require_store(favorite_id)
         try:
             store.delete_favorite(favorite_id)
         except HistoryBusy:
@@ -380,7 +432,7 @@ class CustomRssSubscribe(_PluginBase):
     def favorites(self, search: str = '', status: str = '', feed_id: str = '',
                   page: int = 1, page_size: int = 50, tag: str = '', category: str = '',
                   _user: Any = Depends(get_current_active_superuser)):
-        store = self._favorite_store()
+        store = self._require_store()
         try:
             return store.query_favorites(search=search, status=status, feed_id=feed_id, tag=tag, category=category,
                                          page=page, page_size=page_size)
@@ -388,7 +440,7 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=400, detail='收藏查询条件无效') from None
 
     def redownload_favorite(self, favorite_id: int, _user: Any = Depends(get_current_active_superuser)):
-        store = self._favorite_store(favorite_id)
+        store = self._require_store(favorite_id)
         generation = self._generation
         if not self._enabled or self._stopped or self._error:
             raise HTTPException(status_code=409, detail='请先启用插件并检查订阅配置')
@@ -412,7 +464,7 @@ class CustomRssSubscribe(_PluginBase):
             if feed:
                 snapshot.update(auto_remove_hours=feed['auto_remove_hours'], remove_missing_content=feed['remove_missing_content'])
             return adapter.submit(snapshot, {'title': item['title']}, item['url'],
-                    claim_hash=verify, expected_hash=item['torrent_hash'], metainfo=item.get('metainfo'))
+                    claim_hash=verify, expected_hash=item['torrent_hash'], metainfo=item.get('metainfo'), capture_receipt=True)
 
         try:
             result = store.redownload_favorite(favorite_id, submit)

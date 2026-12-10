@@ -1,10 +1,37 @@
-"""Inspect accepted torrents and request a file check on an existing task."""
+"""Inspect and manage accepted torrents on their original downloader."""
 from collections.abc import Sequence
+from datetime import datetime
+import hashlib
+import json
 import re
+import time
+from typing import NamedTuple
 
 
 _HASH = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
 _MISSING = ('missing', '下载器中未找到完整哈希匹配的任务')
+
+
+class ManualRemovalConflict(ValueError):
+    """The live task cannot be safely identified as the requested history entry."""
+
+
+class _ManualTask(NamedTuple):
+    selector: str
+    added_at: int | None
+    transmission_id: int | None
+    name: str | None
+    save_path: str | None
+
+
+def _submission_second(value):
+    try:
+        instant = datetime.fromisoformat(value)
+        if instant.tzinfo is None:
+            raise ValueError
+        return int(instant.timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise ManualRemovalConflict('无法核对历史记录中的提交时间') from None
 
 
 def _qb_state(row):
@@ -65,7 +92,8 @@ class TransferClient:
     def __init__(self, service_helper):
         self.services = service_helper
 
-    def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False):
+    def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False, manual=False,
+                service_key=None):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -78,33 +106,64 @@ class TransferClient:
             service = self.services.get_service(name=downloader)
             if not service or service.name != downloader or not service.config.enabled:
                 raise ValueError
+            if service_key:
+                from .engine import downloader_service_key
+                if downloader_service_key(service) != service_key:
+                    raise ManualRemovalConflict('历史记录中的下载器连接与当前配置不符')
             kind = service.type
             if kind == 'qbittorrent':
                 client = service.instance.qbc
-                options = {'requests_args': {'timeout': 2}} if statistics else {}
+                options = {'requests_args': {'timeout': 2}} if statistics or manual else {}
                 rows = client.torrents_info(torrent_hashes=query, **options)
             elif kind == 'transmission':
                 client = service.instance.trc
                 fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
                           else ['hashString', 'status', 'error', 'percentDone'])
+                if manual:
+                    fields = ['hashString', 'addedDate', 'id', 'name', 'downloadDir']
                 if expiry:
                     fields.extend(['addedDate', 'doneDate'])
                 if content:
                     fields.extend(['addedDate', 'downloadDir', 'name'])
-                options = {'timeout': 2} if statistics else {}
+                options = {'timeout': 2} if statistics or manual else {}
                 rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
                 raise ValueError
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
                 raise ValueError
+            if manual and len(rows) > 1:
+                raise ManualRemovalConflict('下载器返回了多个候选任务，无法确认要移除的任务')
             matched = {}
             for row in rows:
                 if kind == 'qbittorrent':
                     task_hash = row['hash'].lower()
-                    aliases = {task_hash, (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()}
+                    v1, v2 = (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()
+                    aliases = {task_hash, v1, v2}
+                    if manual:
+                        # For pure v2 torrents qB's action key can be just a 40-character prefix.
+                        declared = {alias for alias in (v1, v2) if alias.strip('0')}
+                        if declared:
+                            if task_hash not in declared and task_hash != v2[:40]:
+                                raise ManualRemovalConflict('下载器任务标识与完整种子哈希不符')
+                            aliases = declared
                 else:
                     task_hash = row.hash_string.lower()
                     aliases = {task_hash}
+                if manual:
+                    if wanted.isdisjoint(aliases) or not _HASH.fullmatch(task_hash):
+                        raise ManualRemovalConflict('下载器返回的任务与完整种子哈希不符')
+                    if kind == 'qbittorrent':
+                        target = _ManualTask(task_hash, row.get('added_on'), None, row.get('name'), row.get('save_path'))
+                    else:
+                        # Transmission can reuse numeric IDs after a restart. Only use the ID
+                        # to detect replacement, and mutate by the verified hash selector.
+                        if type(row.id) is not int or row.id <= 0:
+                            raise ManualRemovalConflict('无法确认 Transmission 任务编号')
+                        target = _ManualTask(task_hash[:40], row.fields.get('addedDate'), row.id,
+                                             row.fields.get('name'), row.fields.get('downloadDir'))
+                    digest, = wanted
+                    matched[digest] = target
+                    continue
                 if not _HASH.fullmatch(task_hash):
                     raise ValueError
                 if full_v2 and not any(len(alias) == 64 for alias in aliases):
@@ -120,6 +179,8 @@ class TransferClient:
                         info = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
                     matched[identity] = task_hash, info
             return service, client, matched
+        except ManualRemovalConflict:
+            raise
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
 
@@ -164,14 +225,97 @@ class TransferClient:
         return True
 
     @staticmethod
-    def _remove(kind, client, task_hash):
+    def _remove(kind, client, selector, *, delete_files=False):
         if kind == 'qbittorrent':
-            reply = client._request('post', 'torrents', 'delete', data={'hashes': task_hash, 'deleteFiles': 'false'},
+            data = {'hashes': selector, 'deleteFiles': 'true' if delete_files else 'false'}
+            reply = client._request('post', 'torrents', 'delete', data=data,
                                     requests_args={'allow_redirects': False})
             if reply.status_code != 200 or reply.text.strip().lower() not in ('', 'ok.', 'ok'):
                 raise RuntimeError('qBittorrent 未确认移除任务')
         else:
-            client.remove_torrent(ids=task_hash, delete_data=False)
+            client.remove_torrent(ids=selector, delete_data=delete_files)
+
+    def _history_task(self, downloader, digest, added_at, client_type, submitted_at, started_at, service_key,
+                      *, preview):
+        if not isinstance(digest, str) or not _HASH.fullmatch(digest.lower()):
+            raise ManualRemovalConflict('种子哈希无效')
+        digest = digest.lower()
+        service, client, matched = self._lookup(downloader, [digest], manual=True, service_key=service_key)
+        if client_type is not None and client_type != service.type:
+            raise ManualRemovalConflict('历史记录中的下载器类型与当前配置不符')
+        task = matched.get(digest)
+        if task is None:
+            return service, client, None
+        live_added = task.added_at
+        if type(live_added) is not int or live_added <= 0:
+            raise ManualRemovalConflict('无法核对下载器任务的添加时间')
+        if added_at is not None:
+            if type(added_at) is not int or live_added != added_at:
+                raise ManualRemovalConflict('下载器中的任务已被替换，已保留当前任务')
+        else:
+            submitted = _submission_second(submitted_at)
+            if live_added > submitted:
+                raise ManualRemovalConflict('下载器任务晚于本次提交，已保留当前任务')
+            if not preview:
+                started = submitted if started_at is None else _submission_second(started_at)
+                if live_added < max(started, submitted - 120):
+                    raise ManualRemovalConflict('下载器任务的添加时间与本次提交不符，已保留当前任务')
+        return service, client, task
+
+    @staticmethod
+    def _removal_preview(service, digest, task):
+        from .engine import downloader_service_key
+        endpoint = downloader_service_key(service)
+        if not endpoint:
+            raise ManualRemovalConflict('无法核对下载器连接地址，请检查下载器配置')
+        if task and not all(isinstance(value, str) and value.strip() for value in (task.name, task.save_path)):
+            raise ManualRemovalConflict('下载器未返回可核对的任务名称和保存目录')
+        status = 'present' if task else 'missing'
+        identity = [endpoint, service.type, service.name, digest.lower(), status, task]
+        token = hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
+        preview = {'status': status, 'name': task.name if task else '', 'save_path': task.save_path if task else '',
+                   'added_at': task.added_at if task else None, 'confirmation': token}
+        return preview, endpoint
+
+    def preview_history_task(self, downloader, digest, *, added_at=None, client_type=None, service_key=None,
+                             submitted_at=None, started_at=None):
+        """Read a live downloader target for the administrator to identify before removal."""
+        service, _, task = self._history_task(downloader, digest, added_at, client_type, submitted_at,
+                                              started_at, service_key, preview=True)
+        preview, _ = self._removal_preview(service, digest, task)
+        return preview
+
+    def remove_history_task(self, downloader, digest, *, delete_files, added_at=None, client_type=None,
+                            submitted_at=None, started_at=None, service_key=None, confirmation=None):
+        """Remove one verified or explicitly identified task and confirm its disappearance."""
+        if type(delete_files) is not bool:
+            raise ManualRemovalConflict('文件删除选项无效')
+        service, client, original = self._history_task(downloader, digest, added_at, client_type, submitted_at,
+                                                      started_at, service_key, preview=confirmation is not None)
+        if confirmation is not None:
+            preview, service_key = self._removal_preview(service, digest, original)
+            if confirmation != preview['confirmation']:
+                raise ManualRemovalConflict('下载器中的任务已变化，请重新核对删除目标')
+        if original is None:
+            return 'missing'
+        kind = service.type
+        digest = digest.lower()
+        try:
+            self._remove(kind, client, original.selector, delete_files=delete_files)
+        except Exception:
+            raise RuntimeError('下载器未确认移除请求，请检查下载器中的任务') from None
+
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.25)
+            observed_service, observed_client, matched = self._lookup(downloader, [digest], manual=True, service_key=service_key)
+            if observed_client is not client or observed_service.type != kind:
+                raise RuntimeError('下载器连接已变更，无法确认原任务的移除结果')
+            if not matched:
+                return 'removed'
+            if matched[digest] != original:
+                raise ManualRemovalConflict('下载器中的任务已被替换，请核对移除结果')
+        raise RuntimeError('移除请求已发送，下载器仍显示该任务，请稍后核对')
 
     def _content_observations(self, downloader, tasks):
         from .missing_content import observe_content

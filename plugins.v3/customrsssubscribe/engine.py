@@ -4,7 +4,7 @@ Only confirmed downloader acceptance is a success. A committed reservation is
 created before contacting a downloader. Interrupted or ambiguous submissions are
 kept and skipped, since retrying an unknown result could start a second task.
 """
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import base64
 import hashlib
@@ -49,12 +49,32 @@ class ExistingTask(NamedTuple):
 
 
 class CreatedTask(NamedTuple):
-    """New task with a downloader-reported creation timestamp for expiry checks."""
+    """Identity returned by a successful add, including evidence suitable for automatic cleanup."""
 
     downloader: str
     torrent_hash: str
-    added_at: int
+    added_at: int | None
     client_type: str
+    service_key: str | None = None
+    cleanup_verified: bool = True
+
+
+def downloader_service_key(service):
+    """Fingerprint only the configured daemon endpoint, excluding credentials and user paths to downloaded data."""
+    config = getattr(getattr(service, 'config', None), 'config', None)
+    host = config.get('host') if isinstance(config, dict) else None
+    if not isinstance(host, str) or not host.strip():
+        return None
+    try:
+        protocol = config.get('protocol') or 'http'
+        url = urlsplit(host if '://' in host else f'{protocol}://{host}')
+        if url.scheme not in ('http', 'https') or not url.hostname:
+            return None
+        endpoint = [service.type, url.scheme, url.hostname, str(config.get('port') or url.port or ''),
+                    str(config.get('path') or url.path).rstrip('/')]
+    except (ValueError, TypeError):
+        return None
+    return _digest(json.dumps(endpoint))
 
 
 class HistoryBusy(Exception):
@@ -474,6 +494,11 @@ class HistoryStore:
 
             if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rss_submissions'").fetchone():
                 self._migrate_submissions(connection, log)
+            receipt_columns = {r['name'] for r in connection.execute('PRAGMA table_info(rss_submissions)')}
+            for name, definition in (('added_at', 'INTEGER'), ('client_type', 'TEXT'),
+                                     ('service_key', 'TEXT'), ('started_at', 'TEXT')):
+                if name not in receipt_columns:
+                    connection.execute(f'ALTER TABLE rss_submissions ADD COLUMN {name} {definition}')
             connection.execute("""CREATE VIEW IF NOT EXISTS submitted_downloads AS
                 SELECT d.*, s.submitted_at FROM downloads d JOIN rss_submissions s ON s.download_id=d.id
                 WHERE d.kind='download' AND d.status='success'""")
@@ -903,7 +928,18 @@ class HistoryStore:
                 ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=?""",
                        (added_at, client_type, identifier))
 
-    def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True):
+    @staticmethod
+    def _record_submission(db, identifier, now, started_at, receipt, added_at, client_type):
+        if receipt is not None:
+            added_at, client_type = receipt.added_at, receipt.client_type
+        db.execute("""INSERT INTO rss_submissions(download_id,submitted_at,started_at,added_at,client_type,service_key)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at,
+            started_at=excluded.started_at,added_at=excluded.added_at,client_type=excluded.client_type,
+            service_key=excluded.service_key""",
+                   (identifier, now, started_at, added_at, client_type, receipt.service_key if receipt else None))
+
+    def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True,
+               receipt=None, started_at=None):
         if not isinstance(downloader, str) or not downloader.strip() or not isinstance(torrent_hash, str) or not torrent_hash.strip():
             raise ValueError('下载器名称及任务哈希不能为空')
         with self._connection() as connection, connection:
@@ -916,7 +952,7 @@ class HistoryStore:
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
             if submitted:
-                connection.execute('INSERT INTO rss_submissions(download_id,submitted_at) VALUES (?,?)', (identifier, now))
+                self._record_submission(connection, identifier, now, started_at, receipt, added_at, client_type)
                 self.track_created(connection, identifier, added_at, client_type)
 
     def fail(self, identifier, message, uncertain=False):
@@ -989,8 +1025,49 @@ class HistoryStore:
         except (sqlite3.Error, OSError):
             guard.close()
 
+    @staticmethod
+    def _related_history(db, record):
+        digest = record['torrent_hash'].strip().lower()
+        if record['kind'] == 'feed':
+            return '', [record]
+        if not digest:
+            alias = db.execute('SELECT torrent_hash FROM duplicate_urls WHERE url_hash=?',
+                               (record['url_hash'],)).fetchone()
+            if alias:
+                digest = alias['torrent_hash'].strip().lower()
+        if not digest:
+            return '', [record]
+        rows = db.execute("""SELECT id,kind,url_hash FROM downloads WHERE kind IN ('download','transfer')
+            AND (id=? OR lower(trim(torrent_hash))=? OR url_hash IN
+                (SELECT url_hash FROM duplicate_urls WHERE lower(trim(torrent_hash))=?)) ORDER BY id""",
+                          (record['id'], digest, digest)).fetchall()
+        return digest, rows
+
+    def _ensure_idle(self, record_id):
+        # Call under the history write transaction so the path cannot be replaced between checks.
+        path = self._activity_path(record_id)
+        if path.exists():
+            with closing(self._lock_activity(path)):
+                pass
+            path.unlink()
+
+    def _forget(self, db, digest, related, held=()):
+        for row in related:
+            if row['id'] not in held:
+                self._ensure_idle(row['id'])
+            if row['kind'] == 'feed':
+                db.execute('UPDATE rss_reads SET history_id=NULL,token=NULL,lease_until=NULL WHERE history_id=?',
+                           (row['id'],))
+        if digest:
+            db.execute('DELETE FROM duplicate_urls WHERE lower(trim(torrent_hash))=?', (digest,))
+        db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
+        ids = [(r['id'],) for r in related]
+        db.executemany('DELETE FROM rss_detail_ids WHERE download_id=?', ids)
+        db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
+        return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
+
     def delete_history(self, record_id: int) -> int:
-        """Forget a feed read or all plugin history and identities for one torrent."""
+        """Forget plugin history and deduplication identities without contacting the downloader."""
         if type(record_id) is not int or not 1 <= record_id <= 2**63 - 1:
             raise ValueError('历史记录 ID 必须是正整数')
         with self._connection() as db, db:
@@ -999,35 +1076,68 @@ class HistoryStore:
                                 (record_id,)).fetchone()
             if not record:
                 return 0
-            related = [record]
-            if record['kind'] == 'feed':
-                db.execute('UPDATE rss_reads SET history_id=NULL,token=NULL,lease_until=NULL WHERE history_id=?',
-                           (record_id,))
-            else:
-                digest = record['torrent_hash'].strip().lower()
-                if not digest:
-                    alias = db.execute('SELECT torrent_hash FROM duplicate_urls WHERE url_hash=?',
-                                       (record['url_hash'],)).fetchone()
-                    if alias:
-                        digest = alias['torrent_hash'].strip().lower()
-                if digest:
-                    related = db.execute("""SELECT id,url_hash FROM downloads WHERE kind IN ('download','transfer')
-                        AND (id=? OR lower(trim(torrent_hash))=? OR url_hash IN
-                            (SELECT url_hash FROM duplicate_urls WHERE lower(trim(torrent_hash))=?))""",
-                                         (record_id, digest, digest)).fetchall()
-                    db.execute('DELETE FROM duplicate_urls WHERE lower(trim(torrent_hash))=?', (digest,))
+            digest, related = self._related_history(db, record)
+            return self._forget(db, digest, related)
+
+    @staticmethod
+    def _removal_record(db, record_id, generation):
+        record = db.execute("""SELECT d.id,d.kind,d.url_hash,d.torrent_hash,d.downloader,
+            d.task_generation,d.task_removed_at,d.replay_guard,s.submitted_at,
+            (s.client_type IS NOT NULL AND s.added_at IS NULL) AS unconfirmed,
+            coalesce(s.added_at,d.expiry_added_at,m.added_at) AS added_at,
+            coalesce(s.client_type,d.expiry_client_type,m.client_type) AS client_type,s.service_key,
+            coalesce(s.started_at,CASE WHEN d.attempts=1 THEN d.created_at END) AS started_at
+            FROM downloads d LEFT JOIN rss_submissions s ON s.download_id=d.id AND d.kind='download' AND d.status='success'
+            LEFT JOIN missing_downloads m ON m.download_id=d.id WHERE d.id=?""", (record_id,)).fetchone()
+        if record is None:
+            return None
+        if record['submitted_at'] is None or record['task_removed_at'] or record['replay_guard']:
+            raise HistoryBusy('该记录没有可移除的已提交任务，或正在重新下载。请刷新后核对。')
+        if type(generation) is not int or generation != record['task_generation']:
+            raise HistoryBusy('任务已发生变化，请刷新运行历史后重新确认。')
+        digest = record['torrent_hash'].strip().lower()
+        if not re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', digest) or not record['downloader']:
+            raise HistoryBusy('缺少原下载器或完整种子哈希，无法核对要移除的任务。')
+        if record['unconfirmed']:
+            raise HistoryBusy('下载器未能确认原任务的创建时间，请在下载器中核对。')
+        return record
+
+    @staticmethod
+    def _removal_target(record):
+        target = {k: record[k] for k in ('downloader', 'added_at', 'client_type', 'submitted_at', 'started_at', 'service_key')}
+        target['torrent_hash'] = record['torrent_hash'].strip().lower()
+        return target
+
+    def removal_target(self, record_id, generation):
+        with self._connection() as db:
+            record = self._removal_record(db, record_id, generation)
+            return self._removal_target(record) if record else None
+
+    def delete_with_task(self, record_id, generation, remove):
+        """Keep the dedup claim and serialize related jobs while the named downloader processes removal."""
+        with ExitStack() as locks:
+            with self._connection() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                record = self._removal_record(db, record_id, generation)
+                if record is None:
+                    return 0, 'record_missing'
+                digest, related = self._related_history(db, record)
+                held = {row['id'] for row in related}
                 for row in related:
                     path = self._activity_path(row['id'])
-                    if path.exists():
-                        # A live guard raises HistoryBusy and rolls back this entire deletion.
-                        with closing(self._lock_activity(path)):
-                            pass
-                        path.unlink()
-                db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
-            ids = [(r['id'],) for r in related]
-            db.executemany('DELETE FROM rss_detail_ids WHERE download_id=?', ids)
-            db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
-            return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
+                    guard = self._lock_activity(path)
+                    locks.callback(self._release_activity, path, guard)
+
+            status = remove(self._removal_target(record))
+            if status not in ('removed', 'missing'):
+                raise RuntimeError('下载器未确认任务移除。')
+
+            with self._connection() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                _, related = self._related_history(db, record)
+                if any(row['kind'] == 'download' and row['id'] not in held for row in related):
+                    raise HistoryBusy('关联记录已发生变化，请刷新后核对下载器和历史。')
+                return self._forget(db, digest, related, held), status
 
     def add_favorite(self, record_id, feeds=()):
         with self._connection() as db, db:
@@ -1108,6 +1218,8 @@ class HistoryStore:
                 rows = db.execute("""SELECT * FROM downloads WHERE kind='download'
                     AND (lower(trim(torrent_hash))=? OR url_hash=? OR id=?) ORDER BY id""",
                     (digest, key, favorite['current_history_id'])).fetchall()
+                for existing in rows:
+                    self._ensure_idle(existing['id'])
                 if any(r['replay_guard'] or r['status'] in ('submitting', 'uncertain') for r in rows):
                     raise HistoryBusy('已有提交正在处理或结果待确认，请先核对下载器中的任务')
                 favorite['other_downloaders'] = sorted({
@@ -1173,6 +1285,7 @@ class HistoryStore:
 
             reused = False
             task = None
+            started_at = _now()
             try:
                 task = submit(favorite, verify_hash)
                 if (not verified or not isinstance(task, (tuple, list)) or len(task) < 2
@@ -1198,12 +1311,12 @@ class HistoryStore:
                 if reused:
                     db.execute('UPDATE downloads SET task_removed_at=NULL WHERE id=?', (identifier,))
                 if status == 'success' and not reused:
-                    birth = task.added_at if isinstance(task, CreatedTask) else None
-                    client = task.client_type if isinstance(task, CreatedTask) else None
+                    receipt = task if isinstance(task, CreatedTask) else None
+                    birth = receipt.added_at if receipt and receipt.cleanup_verified else None
+                    client = receipt.client_type if birth else None
                     self.track_created(db, identifier, birth, client)
                     db.execute('DELETE FROM completed_transfers WHERE download_id=?', (identifier,))
-                    db.execute('''INSERT INTO rss_submissions(download_id,submitted_at) VALUES (?,?)
-                        ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at''', (identifier, now))
+                    self._record_submission(db, identifier, now, started_at, receipt, birth, client)
                 db.execute("""UPDATE rss_favorites SET replay_status=?,replay_message=?,updated_at=? WHERE id=?""",
                            (status, message, now, favorite_id))
             return {'success': status == 'success', 'status': status, 'reused': reused, 'message': message,
@@ -1255,9 +1368,11 @@ class HistoryStore:
             db.execute('BEGIN')
             total = db.execute('SELECT count(*) FROM submitted_downloads' + where, parameters).fetchone()[0]
             rows = db.execute("""SELECT id,title,feed_id,feed_name,downloader,save_path,tags,category,
-                torrent_hash,kind,status,created_at,updated_at,submitted_at,task_removed_at,size,seeders,leechers,
+                torrent_hash,kind,status,created_at,updated_at,d.submitted_at,task_generation,task_removed_at,size,seeders,leechers,
+                (r.added_at IS NULL OR coalesce(r.service_key,'')='') AS needs_task_preview,
+                (r.client_type IS NOT NULL AND r.added_at IS NULL) AS task_identity_unconfirmed,
                 detail_url,(SELECT f.id FROM rss_favorites f WHERE f.current_history_id=d.id) AS favorite_id
-                FROM submitted_downloads d""" + where + ' ORDER BY submitted_at DESC,id DESC LIMIT ? OFFSET ?',
+                FROM submitted_downloads d JOIN rss_submissions r ON r.download_id=d.id""" + where + ' ORDER BY d.submitted_at DESC,id DESC LIMIT ? OFFSET ?',
                               parameters + [page_size, (page - 1) * page_size])
             return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
 
@@ -1416,12 +1531,14 @@ class RssEngine:
             self.on_event(feed, action, item['title'], detail, downloader, record_id=identifier)
 
     def _submit_reserved(self, feed, item, url, identifier, counters):
+        started_at = _now()
         try:
             result = self.submit(feed, item, url)
             submitted = not isinstance(result, ExistingTask)
             added_at = client_type = None
-            if isinstance(result, CreatedTask):
-                if (feed.get('auto_remove_hours') or feed.get('remove_missing_content')) and type(result.added_at) is int and result.added_at > 0:
+            receipt = result if isinstance(result, CreatedTask) else None
+            if receipt:
+                if receipt.cleanup_verified and (feed.get('auto_remove_hours') or feed.get('remove_missing_content')):
                     added_at, client_type = result.added_at, result.client_type
                 result = result[:2]
             if (not isinstance(result, (tuple, list)) or len(result) != 2
@@ -1439,7 +1556,7 @@ class RssEngine:
         else:
             try:
                 self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type,
-                                  submitted=submitted)
+                                  submitted=submitted, receipt=receipt, started_at=started_at)
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.

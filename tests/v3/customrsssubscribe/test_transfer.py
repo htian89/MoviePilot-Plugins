@@ -1,27 +1,123 @@
 import importlib.util
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 MODULE = Path(__file__).resolve().parents[3] / 'plugins.v3/customrsssubscribe/transfer.py'
+ENGINE_SPEC = importlib.util.spec_from_file_location('rss_transfer_test.engine', MODULE.with_name('engine.py'))
+ENGINE = importlib.util.module_from_spec(ENGINE_SPEC)
+ENGINE_SPEC.loader.exec_module(ENGINE)
 
 
 class TransferTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(MODULE.exists(), 'transfer inspection is not implemented')
-        spec = importlib.util.spec_from_file_location('rss_transfer_test', MODULE)
+        spec = importlib.util.spec_from_file_location('rss_transfer_test.transfer', MODULE)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        self.module = module
         self.qb, self.tr = Mock(), Mock()
         services = {
             'qb': SimpleNamespace(name='qb', type='qbittorrent', instance=SimpleNamespace(qbc=self.qb)),
             'tr': SimpleNamespace(name='tr', type='transmission', instance=SimpleNamespace(trc=self.tr)),
         }
-        for service in services.values():
-            service.config = SimpleNamespace(enabled=True)
+        for name, service in services.items():
+            service.config = SimpleNamespace(enabled=True, config={'host': name + '.test', 'password': 'secret'})
+        self.enterContext(patch.dict(sys.modules, {'rss_transfer_test.engine': ENGINE}))
         self.client = module.TransferClient(SimpleNamespace(get_service=lambda name: services[name]))
+
+    def test_preview_binds_the_preexisting_qb_task_the_admin_sees(self):
+        digest = 'a' * 40
+        evidence = dict(submitted_at='1970-01-01T00:10:00+00:00', started_at='1970-01-01T00:09:55+00:00')
+        row = dict(hash=digest, added_on=123, name='家庭 👨‍👩‍👧', save_path='/seed/film')
+        self.qb.torrents_info.return_value = [row]
+        first = self.client.preview_history_task('qb', digest.upper(), **evidence)
+        self.assertEqual({k: v for k, v in first.items() if k != 'confirmation'},
+                         dict(status='present', name='家庭 👨‍👩‍👧', save_path='/seed/film', added_at=123))
+        self.assertRegex(first['confirmation'], r'^[a-f0-9]{64}$')
+        self.client.services.get_service('qb').config.config['password'] = 'rotated'
+        self.assertEqual(first, self.client.preview_history_task('qb', digest, **evidence))
+        self.qb._request.assert_not_called()
+        self.qb.torrents_info.side_effect = [[row], []]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='Ok.')
+        self.assertEqual(self.client.remove_history_task('qb', digest, delete_files=True,
+                         confirmation=first['confirmation'], **evidence), 'removed')
+        self.assertEqual(self.qb._request.call_args.kwargs['data'], {'hashes': digest, 'deleteFiles': 'true'})
+
+    def test_qb_confirmation_rejects_changes_to_name_directory_birth_endpoint_or_presence(self):
+        digest = 'a' * 40
+        evidence = dict(submitted_at='1970-01-01T00:10:00+00:00')
+        row = dict(hash=digest, added_on=123, name='Film', save_path='/seed/film')
+        self.qb.torrents_info.return_value = [row]
+        token = self.client.preview_history_task('qb', digest, **evidence)['confirmation']
+        for change in ({'name': 'Another film'}, {'save_path': '/other'}, {'added_on': 122}, None):
+            with self.subTest(change=change), self.assertRaises(self.module.ManualRemovalConflict):
+                self.qb.torrents_info.return_value = [] if change is None else [dict(row, **change)]
+                self.client.remove_history_task('qb', digest, delete_files=True, confirmation=token, **evidence)
+        self.qb.torrents_info.return_value = [row]
+        self.client.services.get_service('qb').config.config['host'] = 'another.test'
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('qb', digest, delete_files=True, confirmation=token, **evidence)
+        self.qb._request.assert_not_called()
+
+    def test_missing_preview_is_bound_to_the_hash_and_rejects_a_new_transmission_task(self):
+        digest = 'a' * 40
+        evidence = dict(submitted_at='1970-01-01T00:10:00+00:00')
+        self.tr.get_torrents.return_value = []
+        missing = self.client.preview_history_task('tr', digest, **evidence)
+        self.assertEqual(missing['status'], 'missing')
+        token = missing['confirmation']
+        self.assertEqual(self.client.remove_history_task('tr', digest, confirmation=token, delete_files=False,
+                                                        **evidence), 'missing')
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', 'b' * 40, confirmation=token, delete_files=False, **evidence)
+        row = SimpleNamespace(hash_string=digest, id=11,
+                              fields={'name': 'Film', 'downloadDir': '/pool', 'addedDate': 55})
+        self.tr.get_torrents.return_value = [row]
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', digest, delete_files=True, confirmation=token, **evidence)
+        present = self.client.preview_history_task('tr', digest, **evidence)
+        self.assertEqual((present['name'], present['save_path'], present['added_at']), ('Film', '/pool', 55))
+        self.assertTrue({'name', 'downloadDir'} <= set(self.tr.get_torrents.call_args.kwargs['arguments']))
+        row.id = 12
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', digest, delete_files=True, confirmation=present['confirmation'], **evidence)
+        self.tr.remove_torrent.assert_not_called()
+
+    def test_confirmation_checks_disappearance_on_the_previewed_endpoint(self):
+        digest = 'a' * 40
+        row = dict(hash=digest, added_on=123, name='Film', save_path='/seed')
+        self.qb.torrents_info.side_effect = [[row], [row], []]
+        target = self.client.preview_history_task('qb', digest, added_at=123)
+        def reconfigure(*args, **kwargs):
+            self.client.services.get_service('qb').config.config['host'] = 'another.test'
+            return SimpleNamespace(status_code=200, text='Ok.')
+        self.qb._request.side_effect = reconfigure
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('qb', digest, delete_files=True, added_at=123,
+                                            confirmation=target['confirmation'])
+        self.qb._request.assert_called_once()
+
+    def test_preview_requires_readable_target_and_honors_known_birth_type_and_submission_time(self):
+        digest = 'a' * 40
+        row = dict(hash=digest, added_on=100, name='Film', save_path='/pool')
+        for changes, evidence in [
+                ({'name': ' '}, {}), ({'save_path': None}, {}), ({'added_on': None}, {}),
+                ({'added_on': 101}, {'submitted_at': '1970-01-01T00:01:40+00:00'}),
+                ({}, {'added_at': 99}), ({}, {'added_at': 100, 'client_type': 'transmission'}),
+                ({'hash': 'b' * 40}, {'added_at': 100})]:
+            self.qb.torrents_info.return_value = [dict(row, **changes)]
+            with self.subTest(changes=changes, evidence=evidence), self.assertRaises(self.module.ManualRemovalConflict):
+                self.client.preview_history_task('qb', digest, **evidence)
+        self.qb.torrents_info.return_value = [row]
+        preview = self.client.preview_history_task('qb', digest, added_at=100, client_type='qbittorrent')
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('qb', digest, delete_files=True, added_at=99,
+                                            confirmation=preview['confirmation'])
+        self.qb._request.assert_not_called()
 
     def test_expiry_verifies_original_completed_task_and_preserves_files(self):
         digest = 'd' * 40
@@ -49,6 +145,173 @@ class TransferTests(unittest.TestCase):
             qb_row.update(state=state, progress=progress, completion_on=completed)
             self.assertFalse(self.client.remove_expired('qb', digest, 100, 200, lambda: True, client_type='qbittorrent'))
         self.qb._request.assert_called_once()
+
+    def test_manual_removal_checks_disappearance_and_sends_selected_file_flag_once(self):
+        digest = 'd' * 40
+        full_v2 = digest + 'e' * 24
+        qb_row = dict(hash=digest, infohash_v2=full_v2, added_on=100)
+        tr_row = SimpleNamespace(id=31, hash_string=digest, fields={'addedDate': 100})
+        self.qb.torrents_info.side_effect = [[qb_row], [qb_row], []]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='Ok.')
+        self.tr.get_torrents.side_effect = [[tr_row], []]
+        self.assertEqual(self.client.remove_history_task('qb', full_v2.upper(), delete_files=True,
+                         added_at=100, client_type='qbittorrent'), 'removed')
+        self.qb._request.assert_called_once()
+        self.assertEqual(self.qb._request.call_args.args, ('post', 'torrents', 'delete'))
+        self.assertEqual(self.qb._request.call_args.kwargs['data'], {'hashes': digest, 'deleteFiles': 'true'})
+        self.assertEqual(self.qb.torrents_info.call_count, 3)
+        self.assertEqual(self.client.remove_history_task('tr', digest, delete_files=False,
+                         submitted_at='1970-01-01T00:01:40+00:00'), 'removed')
+        self.tr.remove_torrent.assert_called_once_with(ids=digest, delete_data=False)
+        self.assertEqual(self.tr.get_torrents.call_count, 2)
+        self.assertIn('addedDate', self.tr.get_torrents.call_args.kwargs['arguments'])
+
+    def test_missing_task_is_distinct_from_invalid_identity_and_unavailable_downloader(self):
+        digest = 'a' * 40
+        self.qb.torrents_info.return_value = []
+        self.assertEqual(self.client.remove_history_task('qb', digest, delete_files=True), 'missing')
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('qb', 'all', delete_files=False)
+        self.qb.torrents_info.assert_called_once()
+        self.client.services.get_service('qb').config.enabled = False
+        with self.assertRaises(RuntimeError):
+            self.client.remove_history_task('qb', digest, delete_files=False)
+        self.qb.torrents_info.assert_called_once()
+        self.qb._request.assert_not_called()
+
+    def test_manual_removal_rejects_mismatched_or_ambiguous_full_hash(self):
+        digest = 'a' * 40
+        full = digest + 'b' * 24
+        for expected, rows in [
+                (digest, [dict(hash='c' * 40)]),
+                (digest, [dict(hash='all')]),
+                (full, [dict(hash=digest)]),
+                (digest, [dict(hash=digest, infohash_v2=full)]),
+                (full, [dict(hash=digest, infohash_v2=digest + 'c' * 24)]),
+                (digest, [dict(hash='c' * 40, infohash_v1=digest)]),
+                (digest, [dict(hash=digest), dict(hash=digest)])]:
+            with self.subTest(expected=expected, rows=rows):
+                self.qb.torrents_info.return_value = [dict(row, added_on=100) for row in rows]
+                with self.assertRaises(self.module.ManualRemovalConflict):
+                    self.client.remove_history_task('qb', expected, added_at=100, delete_files=True)
+        self.qb._request.assert_not_called()
+        self.tr.get_torrents.return_value = [SimpleNamespace(hash_string=digest, fields={'addedDate': 100})]
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', full, added_at=100, delete_files=True)
+        self.tr.remove_torrent.assert_not_called()
+
+    def test_manual_removal_rejects_replaced_task_and_incomplete_birth_evidence(self):
+        digest = 'a' * 40
+        submitted = '1970-01-01T00:01:40+00:00'
+        for live, evidence in [(101, {'added_at': 100}), (None, {'added_at': 100}),
+                               (100, {'client_type': 'transmission', 'added_at': 100}),
+                               (101, {'submitted_at': submitted}), (100, {'submitted_at': 'invalid'})]:
+            with self.subTest(live=live, evidence=evidence):
+                self.qb.torrents_info.return_value = [dict(hash=digest, added_on=live)]
+                with self.assertRaises(self.module.ManualRemovalConflict):
+                    self.client.remove_history_task('qb', digest, delete_files=True, **evidence)
+        self.qb._request.assert_not_called()
+
+    def test_legacy_removal_requires_birth_during_an_observed_and_bounded_submission_window(self):
+        digest = 'a' * 40
+        submitted = '1970-01-01T00:05:00+00:00'
+        for live, started, allowed in [
+                (299, None, False), (300, None, True), (301, None, False),
+                (285, '1970-01-01T00:04:45+00:00', True), (284, '1970-01-01T00:04:45+00:00', False),
+                (180, '1970-01-01T00:00:00+00:00', True), (179, '1970-01-01T00:00:00+00:00', False),
+                (300, '1970-01-01T00:05:01+00:00', False), (300, 'invalid', False)]:
+            with self.subTest(live=live, started=started):
+                self.qb.reset_mock()
+                self.qb.torrents_info.side_effect = [[dict(hash=digest, added_on=live)], []]
+                self.qb._request.return_value = SimpleNamespace(status_code=200, text='Ok.')
+                options = dict(submitted_at=submitted, started_at=started, delete_files=True)
+                if allowed:
+                    self.assertEqual(self.client.remove_history_task('qb', digest, **options), 'removed')
+                    self.qb._request.assert_called_once()
+                else:
+                    with self.assertRaises(self.module.ManualRemovalConflict):
+                        self.client.remove_history_task('qb', digest, **options)
+                    self.qb._request.assert_not_called()
+
+    def test_saved_endpoint_fingerprint_must_match_before_reporting_a_missing_task_or_deleting(self):
+        digest = 'a' * 40
+        service = self.client.services.get_service('qb')
+        service.config.endpoint_key = 'new'
+        engine = SimpleNamespace(downloader_service_key=lambda service: service.config.endpoint_key)
+        with patch.dict(sys.modules, {'rss_transfer_test.engine': engine}):
+            for tasks in ([], [dict(hash=digest, added_on=100)]):
+                self.qb.torrents_info.return_value = tasks
+                with self.assertRaises(self.module.ManualRemovalConflict):
+                    self.client.remove_history_task('qb', digest, delete_files=True, added_at=100, service_key='old')
+            self.qb._request.assert_not_called()
+            self.qb.torrents_info.side_effect = [[dict(hash=digest, added_on=100)], []]
+            self.qb._request.return_value = SimpleNamespace(status_code=200, text='Ok.')
+            self.assertEqual(self.client.remove_history_task(
+                'qb', digest, delete_files=False, added_at=100, service_key='new'), 'removed')
+
+    def test_manual_removal_cannot_claim_success_after_uncertain_reply_or_verification(self):
+        digest = 'd' * 40
+        row = SimpleNamespace(id=32, hash_string=digest, fields={'addedDate': 100})
+        submitted = '1970-01-01T00:01:40+00:00'
+        for request_error, after in [
+                (TimeoutError('private URL'), []), (None, TimeoutError('private URL')), (None, [row])]:
+            with self.subTest(request_error=request_error, after=after):
+                self.tr.reset_mock()
+                self.tr.get_torrents.side_effect = [[row], after, after, after]
+                self.tr.remove_torrent.side_effect = request_error
+                with self.assertRaises(RuntimeError) as caught:
+                    self.client.remove_history_task('tr', digest, delete_files=True, submitted_at=submitted)
+                self.assertNotIn('private', str(caught.exception))
+                self.tr.remove_torrent.assert_called_once_with(ids=digest, delete_data=True)
+
+    def test_manual_transmission_removal_uses_hash_selector_after_matching_the_full_v2_hash(self):
+        digest = 'a' * 64
+        row = SimpleNamespace(id=918, hash_string=digest, fields={'addedDate': 100})
+        self.tr.get_torrents.side_effect = [[row], []]
+        self.assertEqual(self.client.remove_history_task('tr', digest, delete_files=True, added_at=100), 'removed')
+        self.tr.remove_torrent.assert_called_once_with(ids=digest[:40], delete_data=True)
+        query = self.tr.get_torrents.call_args.kwargs
+        self.assertEqual(query['ids'], [digest[:40]])
+        self.assertIn('id', query['arguments'])
+
+    def test_manual_removal_does_not_use_an_unbound_or_recycled_transmission_id(self):
+        digest = 'a' * 40
+        row = SimpleNamespace(id=0, hash_string=digest, fields={'addedDate': 1})
+        self.tr.get_torrents.return_value = [row]
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', digest, delete_files=False, added_at=1)
+        self.tr.remove_torrent.assert_not_called()
+        replaced = SimpleNamespace(id=23, hash_string=digest, fields={'addedDate': 1})
+        row.id = 22
+        self.tr.get_torrents.side_effect = [[row], [replaced], []]
+        with self.assertRaises(self.module.ManualRemovalConflict):
+            self.client.remove_history_task('tr', digest, delete_files=False, added_at=1)
+        self.tr.remove_torrent.assert_called_once_with(ids=digest, delete_data=False)
+
+    def test_manual_removal_checks_that_disappearance_was_on_the_original_client(self):
+        digest = 'a' * 40
+        initial = self.client.services.get_service('qb')
+        changed = Mock()
+        changed.torrents_info.return_value = []
+        self.qb.torrents_info.return_value = [dict(hash=digest, added_on=100)]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='')
+        self.client.services.get_service = Mock(side_effect=[
+            initial, SimpleNamespace(name='qb', type='qbittorrent', config=initial.config,
+                                     instance=SimpleNamespace(qbc=changed))])
+        with self.assertRaises(RuntimeError):
+            self.client.remove_history_task('qb', digest, added_at=100, delete_files=True)
+        self.qb._request.assert_called_once()
+        changed._request.assert_not_called()
+
+    def test_manual_removal_verifies_qb_reply_even_if_task_disappears(self):
+        digest = 'a' * 40
+        self.qb.torrents_info.side_effect = [[dict(hash=digest, added_on=100)], []]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='private URL')
+        with self.assertRaises(RuntimeError) as caught:
+            self.client.remove_history_task('qb', digest, delete_files=False, added_at=100)
+        self.assertNotIn('private', str(caught.exception))
+        self.qb._request.assert_called_once()
+        self.assertEqual(self.qb._request.call_args.kwargs['data'], {'hashes': digest, 'deleteFiles': 'false'})
 
     def test_notification_stats_use_swarm_totals_and_exact_task(self):
         digest = 'b' * 40
