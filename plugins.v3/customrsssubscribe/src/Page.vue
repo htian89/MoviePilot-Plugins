@@ -1,5 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import BulkActions from './BulkActions.vue'
+import { safeApiDetail, taskDeleteReason as taskRemovalIssue, validTaskPreview } from './bulkActions.mjs'
 
 const props = defineProps({ api: { type: Object, required: true }, pluginId: { type: String, required: true } })
 const emit = defineEmits(['close'])
@@ -33,19 +35,7 @@ const deleteError = ref('')
 const deleteMode = ref('record')
 const taskPreview = ref(null)
 const deleteLabels = { record: '确认删除', task: '删除记录和任务', task_files: '删除记录、任务和文件' }
-const taskDeleteReason = computed(() => {
-  const item = deleteItem.value
-  if (!item) return ''
-  if (item.task_removed_at) return '该任务已自动移除，只能删除记录。'
-  if (item.task_identity_unconfirmed) return '提交时未能确认下载器中的原任务，只能删除记录。'
-  if (typeof item.torrent_hash !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(item.torrent_hash.trim())) {
-    return '缺少完整种子哈希，只能删除记录。'
-  }
-  if (!item.downloader || !Number.isSafeInteger(item.task_generation) || item.task_generation < 0) {
-    return '缺少下载器或任务标识，只能删除记录。'
-  }
-  return ''
-})
+const taskDeleteReason = computed(() => taskRemovalIssue(deleteItem.value))
 const needsTaskPreview = computed(() =>
   !!deleteItem.value?.needs_task_preview && deleteMode.value !== 'record' && !taskDeleteReason.value)
 const confirmDisabled = computed(() => {
@@ -57,11 +47,63 @@ const confirmDisabled = computed(() => {
 const notice = ref('')
 const actionError = ref('')
 const pendingAction = shallowRef(null)
+const selected = shallowRef(new Map())
+const selectionContext = ref(0)
+const bulkBusy = ref(false)
+const selectedItems = computed(() => [...selected.value.values()])
+const selectedOnPage = computed(() => rows.value.filter(row => selected.value.has(row.id)).length)
+const actionsLocked = computed(() => bulkBusy.value || Boolean(deleteItem.value || pendingAction.value))
+const selectionLocked = computed(() => busy.value || Boolean(error.value) || actionsLocked.value)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / filters.value.page_size)))
 const hasFilters = computed(() => Boolean(filters.value.search || filters.value.status || filters.value.feed_id || filters.value.tag || filters.value.category))
 let request = 0
 let previewRequest = 0
 let searchTimer
+
+function resetSelection() {
+  selected.value = new Map()
+  ++selectionContext.value
+}
+
+function changeSelection(items, checked) {
+  if (selectionLocked.value) return
+  const next = new Map(selected.value)
+  for (const item of items) {
+    if (checked) next.set(item.id, item)
+    else next.delete(item.id)
+  }
+  selected.value = next
+}
+
+function unselect(ids) {
+  const next = new Map(selected.value)
+  for (const id of ids) next.delete(id)
+  selected.value = next
+}
+
+function refreshSelectedRows(items) {
+  if (!selected.value.size) return
+  const next = new Map(selected.value)
+  let changed = 0
+  for (const item of items) {
+    const previous = next.get(item.id)
+    if (!previous) continue
+    if (previous.task_generation !== item.task_generation || previous.torrent_hash !== item.torrent_hash ||
+        previous.downloader !== item.downloader) {
+      next.delete(item.id)
+      changed++
+    } else {
+      next.set(item.id, item)
+    }
+  }
+  selected.value = next
+  if (changed) notice.value = `有 ${changed} 条所选记录的下载任务已变化，请重新勾选。`
+}
+
+function bulkCompleted({ succeeded }) {
+  unselect(succeeded)
+  load()
+}
 
 function endpoint(path) {
   return `plugin/${props.pluginId}/${path}`
@@ -90,6 +132,11 @@ async function load(page = filters.value.page) {
       return load(Math.min(page - 1, Math.max(1, Math.ceil(data.total / query.page_size))))
     }
     rows.value = data.items.map(item => ({ ...item, detail_url: detailLink(item.detail_url) }))
+    if (data.total === rows.value.length && selected.value.size) {
+      const visible = new Set(rows.value.map(item => item.id))
+      unselect([...selected.value.keys()].filter(id => !visible.has(id)))
+    }
+    refreshSelectedRows(rows.value)
     total.value = data.total
   } catch {
     if (ticket === request) error.value = isHistory.value ? '历史读取失败，请重试。' : '收藏读取失败，请重试。'
@@ -101,6 +148,8 @@ async function load(page = filters.value.page) {
 async function initialize() {
   clearTimeout(searchTimer)
   const ticket = ++request
+  bulkBusy.value = false
+  resetSelection()
   ready.value = false
   busy.value = true
   error.value = ''
@@ -141,7 +190,8 @@ async function initialize() {
 }
 
 function changeView(next) {
-  if (!ready.value || next === view.value || deleteItem.value) return
+  if (!ready.value || next === view.value || actionsLocked.value) return
+  resetSelection()
   view.value = next
   rows.value = []
   total.value = 0
@@ -151,7 +201,10 @@ function changeView(next) {
 }
 
 function changeFilter(key, value) {
-  filters.value[key] = value ?? ''
+  const next = value ?? ''
+  if (actionsLocked.value || filters.value[key] === next) return
+  resetSelection()
+  filters.value[key] = next
   filters.value.page = 1
   notice.value = ''
   actionError.value = ''
@@ -164,6 +217,8 @@ function changeFilter(key, value) {
 }
 
 function resetFilters() {
+  if (actionsLocked.value) return
+  resetSelection()
   Object.assign(filters.value, defaults, { page_size: filters.value.page_size })
   notice.value = ''
   actionError.value = ''
@@ -180,7 +235,7 @@ function favoriteActionRunning(item, action) {
 }
 
 async function favoriteAction(item, action) {
-  if (pendingAction.value || busy.value || deleteItem.value) return
+  if (selectionLocked.value) return
   const pending = { view: view.value, id: item.id, action }
   pendingAction.value = pending
   notice.value = ''
@@ -201,13 +256,13 @@ async function favoriteAction(item, action) {
     if (response?.success === false || data?.success !== true || (action === 'save' && !data.favorite_id)) {
       throw new Error('操作响应无效')
     }
+    if (action === 'remove' && !isHistory.value) unselect([item.id])
     const result = action === 'save' ? '已收藏' : action === 'remove' ? '已取消收藏' : data.message || '已提交重新下载'
     notice.value = `「${item.title}」${result}。`
   } catch (reason) {
     if (pendingAction.value !== pending) return
-    const detail = reason?.response?.data?.detail
-    actionError.value = typeof detail === 'string' ? detail : action === 'redownload'
-      ? '未能确认重新下载结果，请先检查下载器中的任务。' : '收藏操作失败，请重试。'
+    actionError.value = safeApiDetail(reason) || (action === 'redownload'
+      ? '未能确认重新下载结果，请先检查下载器中的任务。' : '收藏操作失败，请重试。')
   } finally {
     if (pendingAction.value === pending) {
       pendingAction.value = null
@@ -228,6 +283,7 @@ function detailLink(value) {
 }
 
 function askDelete(item, button) {
+  if (selectionLocked.value) return
   deleteButton.value = button
   deleteMode.value = 'record'
   deleteItem.value = item
@@ -236,22 +292,12 @@ function askDelete(item, button) {
   notice.value = ''
 }
 
-function safeApiDetail(reason) {
-  const body = reason?.response?.data ?? reason?.data ?? reason?.response ?? reason
-  const detail = body?.detail
-  return typeof detail === 'string' && detail.trim() && !/[/?#&=%<>\\\r\n]/.test(detail) ? detail : ''
-}
-
 function deleteErrorMessage(reason, mode) {
   const detail = safeApiDetail(reason)
   if (detail) return detail
   if (mode !== 'record') return '未能确认删除结果，请先核对下载器中的任务和文件。'
   return (reason?.response?.status ?? reason?.status) === 409
     ? '相关任务正在处理中，请稍后重试。' : '未能确认删除结果，请重试。'
-}
-
-function previewFieldValid(value) {
-  return typeof value === 'string' && value.trim() && !/(?:https?:\/\/|magnet:\?|[?&][^\s&=]+=)/i.test(value)
 }
 
 async function refreshTaskPreview() {
@@ -264,15 +310,7 @@ async function refreshTaskPreview() {
   try {
     const target = await read(`history/${item.id}/task`, { generation: item.task_generation })
     if (ticket !== previewRequest) return
-    if (typeof target?.confirmation !== 'string' || !target.confirmation.trim() ||
-        !['present', 'missing'].includes(target.status)) throw target
-    if (target.status === 'present' && (
-      !previewFieldValid(target.name) || !previewFieldValid(target.save_path) ||
-      !Number.isSafeInteger(target.added_at) || target.added_at <= 0 ||
-      !Number.isFinite(new Date(target.added_at * 1000).valueOf())
-    )) {
-      throw target
-    }
+    if (!validTaskPreview(target)) throw target
     taskPreview.value = target
   } catch (reason) {
     if (ticket === previewRequest) {
@@ -301,6 +339,10 @@ async function confirmDelete() {
       (mode !== 'record' && !(data.deleted ? ['removed', 'missing'] : ['record_missing']).includes(data.task_status))) {
       throw response
     }
+    const digest = typeof item.torrent_hash === 'string' ? item.torrent_hash.trim().toLowerCase() : ''
+    const related = data.deleted && digest ? selectedItems.value.filter(row =>
+      typeof row.torrent_hash === 'string' && row.torrent_hash.trim().toLowerCase() === digest) : []
+    unselect([item.id, ...related.map(row => row.id)])
     notice.value = data.deleted ? `已删除 ${data.deleted} 条历史记录。` : '该历史记录已不存在。'
     if (mode !== 'record' && data.deleted) {
       if (data.task_status === 'missing') {
@@ -330,7 +372,7 @@ function recordTime(item) {
   return isHistory.value ? item.submitted_at || item.updated_at : item.updated_at
 }
 watch([deleteItem, needsTaskPreview], refreshTaskPreview, { flush: 'sync' })
-watch(() => props.pluginId, initialize, { immediate: true })
+watch([() => props.pluginId, () => props.api], initialize, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => {
   ++request
   clearTimeout(searchTimer)
@@ -343,25 +385,25 @@ onBeforeUnmount(() => {
   <section class="rss-history">
     <header>
       <h2>RSS 订阅记录</h2>
-      <VBtn variant="text" size="small" @click="emit('close')">关闭</VBtn>
+      <VBtn variant="text" size="small" :disabled="actionsLocked" @click="emit('close')">关闭</VBtn>
     </header>
     <VTabs :model-value="view" aria-label="订阅记录视图" color="primary" @update:model-value="changeView">
-      <VTab value="history" :disabled="!ready">运行历史</VTab>
-      <VTab value="favorites" :disabled="!ready">收藏</VTab>
+      <VTab value="history" :disabled="!ready || actionsLocked">运行历史</VTab>
+      <VTab value="favorites" :disabled="!ready || actionsLocked">收藏</VTab>
     </VTabs>
-    <form class="filters" @submit.prevent="load(1)">
+    <form class="filters" @submit.prevent="!actionsLocked && load(1)">
       <VTextField :model-value="filters.search" label="搜索标题、订阅、哈希等" clearable hide-details density="compact"
-        :disabled="!ready" @update:model-value="changeFilter('search', $event)" @keydown.enter.prevent="load(1)" />
+        :disabled="!ready || actionsLocked" @update:model-value="changeFilter('search', $event)" @keydown.enter.prevent="!actionsLocked && load(1)" />
       <VSelect :model-value="filters.feed_id" label="RSS 订阅" :menu-props="selectMenu('RSS 订阅')" :items="[{ id: '', name: '全部订阅' }, ...feeds]"
-        item-title="name" item-value="id" hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('feed_id', $event)" />
+        item-title="name" item-value="id" hide-details density="compact" :disabled="!ready || actionsLocked" @update:model-value="changeFilter('feed_id', $event)" />
       <VSelect :model-value="filters.status" :label="statusLabel" :menu-props="selectMenu(statusLabel)"
-        :items="statusOptions" hide-details density="compact" :disabled="!ready"
+        :items="statusOptions" hide-details density="compact" :disabled="!ready || actionsLocked"
         @update:model-value="changeFilter('status', $event)" />
       <VSelect :model-value="filters.tag || null" label="标签" :menu-props="selectMenu('标签')" :items="tags"
-        clearable hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('tag', $event)" />
+        clearable hide-details density="compact" :disabled="!ready || actionsLocked" @update:model-value="changeFilter('tag', $event)" />
       <VSelect :model-value="filters.category || null" label="分类" :menu-props="selectMenu('分类')" :items="categories"
-        clearable hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('category', $event)" />
-      <VBtn type="button" variant="text" :disabled="!ready || !hasFilters" @click="resetFilters">重置筛选</VBtn>
+        clearable hide-details density="compact" :disabled="!ready || actionsLocked" @update:model-value="changeFilter('category', $event)" />
+      <VBtn type="button" variant="text" :disabled="!ready || actionsLocked || !hasFilters" @click="resetFilters">重置筛选</VBtn>
     </form>
     <VAlert v-if="error" type="error" variant="tonal" role="alert">
       {{ error }} <VBtn variant="text" size="small" @click="ready ? load() : initialize()">重新加载</VBtn>
@@ -372,8 +414,29 @@ onBeforeUnmount(() => {
     </p>
     <VAlert v-if="actionError" type="error" variant="tonal" role="alert">{{ actionError }}</VAlert>
     <p v-if="notice" role="status">{{ notice }}</p>
+    <template v-if="ready">
+      <div v-if="(rows.length && !error) || selected.size" class="selection">
+        <label>
+          <input type="checkbox" aria-label="全选本页" :disabled="selectionLocked || !rows.length"
+            :checked="rows.length > 0 && selectedOnPage === rows.length"
+            :indeterminate="selectedOnPage > 0 && selectedOnPage < rows.length"
+            @change="changeSelection(rows, $event.target.checked)" />
+          全选本页
+        </label>
+        <span aria-live="polite">已选 {{ selected.size }} 条</span>
+        <VBtn v-if="selected.size" variant="text" size="small" :disabled="actionsLocked"
+          @click="resetSelection">清空选择</VBtn>
+      </div>
+      <BulkActions :key="selectionContext" :api="api" :plugin-id="pluginId" :view="view" :items="selectedItems"
+        :disabled="busy || !!error || !!deleteItem || !!pendingAction"
+        @busy-change="bulkBusy = $event" @completed="bulkCompleted" />
+    </template>
     <div v-if="rows.length && !error" class="entries">
       <div v-for="item in rows" :key="item.id" class="entry">
+        <label class="row-check">
+          <input type="checkbox" :checked="selected.has(item.id)" :disabled="selectionLocked"
+            :aria-label="`选择「${item.title}」`" @change="changeSelection([item], $event.target.checked)" />
+        </label>
         <details>
           <summary>
             <strong>{{ item.title }}</strong>
@@ -403,15 +466,15 @@ onBeforeUnmount(() => {
             variant="text" color="primary" size="small">种子详情</VBtn>
           <VBtn v-if="isHistory && !item.favorite_id"
             variant="text" color="primary" size="small" :loading="favoriteActionRunning(item, 'save')"
-            :disabled="busy || !!pendingAction || deleting" :aria-label="`收藏「${item.title}」`"
+            :disabled="selectionLocked" :aria-label="`收藏「${item.title}」`"
             @click="favoriteAction(item, 'save')">收藏</VBtn>
           <VBtn v-if="!isHistory" variant="tonal" color="primary" size="small"
-            :disabled="busy || !!pendingAction || !item.torrent_hash" :loading="favoriteActionRunning(item, 'redownload')"
+            :disabled="selectionLocked || !item.torrent_hash" :loading="favoriteActionRunning(item, 'redownload')"
             :aria-label="`重新下载「${item.title}」`" @click="favoriteAction(item, 'redownload')">重新下载</VBtn>
           <VBtn v-if="!isHistory || item.favorite_id" variant="text" size="small" :loading="favoriteActionRunning(item, 'remove')"
-            :disabled="busy || !!pendingAction || deleting" :aria-label="`取消收藏「${item.title}」`"
+            :disabled="selectionLocked" :aria-label="`取消收藏「${item.title}」`"
             @click="favoriteAction(item, 'remove')">取消收藏</VBtn>
-          <VBtn v-if="isHistory" variant="text" color="error" size="small" :disabled="busy || !!pendingAction || deleting" aria-haspopup="dialog"
+          <VBtn v-if="isHistory" variant="text" color="error" size="small" :disabled="selectionLocked" aria-haspopup="dialog"
             :aria-label="`删除「${item.title}」的历史记录`" @click="askDelete(item, $event.currentTarget)">删除</VBtn>
         </div>
         <small v-if="!isHistory && !item.torrent_hash" class="hash-note">缺少种子哈希，无法校验并重新下载。</small>
@@ -458,11 +521,11 @@ onBeforeUnmount(() => {
     </VDialog>
     <footer>
       <VSelect :model-value="filters.page_size" label="每页条数" :menu-props="selectMenu('每页条数')" :items="[...new Set([25, 50, 100, 200, filters.page_size])]"
-        hide-details density="compact" :disabled="!ready" @update:model-value="changeFilter('page_size', $event)" />
+        hide-details density="compact" :disabled="!ready || actionsLocked" @update:model-value="changeFilter('page_size', $event)" />
       <span>共 {{ total }} 条 · 第 {{ filters.page }} / {{ pageCount }} 页</span>
-      <VBtn size="small" variant="text" :disabled="busy || !!error || filters.page <= 1"
+      <VBtn size="small" variant="text" :disabled="selectionLocked || filters.page <= 1"
         @click="load(filters.page - 1)">上一页</VBtn>
-      <VBtn size="small" variant="text" :disabled="busy || !!error || filters.page >= pageCount"
+      <VBtn size="small" variant="text" :disabled="selectionLocked || filters.page >= pageCount"
         @click="load(filters.page + 1)">下一页</VBtn>
     </footer>
   </section>
@@ -477,7 +540,12 @@ h2 { font-size: 1.2rem; }
 .filters { display: grid; grid-template-columns: minmax(12rem, 2fr) repeat(auto-fit, minmax(7.5rem, 1fr)); gap: 8px; align-items: center; }
 footer > :first-child { flex: 0 1 7rem; }
 footer > span { margin-inline-end: auto; }
-.entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .15); }
+.selection, .selection label, .row-check { display: flex; align-items: center; }
+.selection { flex-wrap: wrap; gap: 8px 16px; }
+.selection label { gap: 8px; cursor: pointer; min-height: 32px; }
+.row-check { justify-content: center; width: 32px; min-height: 44px; cursor: pointer; }
+input[type="checkbox"] { appearance: auto; width: 18px; height: 18px; accent-color: rgb(var(--v-theme-primary)); cursor: pointer; }
+.entry { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .15); }
 .entry-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding-block: 5px; }
 .hash-note { grid-column: 1 / -1; margin-bottom: 8px; }
 .delete-confirm { padding: 20px; display: grid; gap: 12px; overflow-wrap: anywhere; }
@@ -490,8 +558,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .filters > :first-child { grid-column: 1 / -1; }
   .filters > button { grid-column: 1 / -1; }
-  .entry { grid-template-columns: minmax(0, 1fr); gap: 0; }
-  .entry-actions { justify-content: flex-end; }
+  .entry { grid-template-columns: auto minmax(0, 1fr); gap: 0 6px; }
+  .entry-actions { grid-column: 2; justify-content: flex-start; }
   summary time { display: block; margin-inline-start: 1rem; }
 }
 </style>

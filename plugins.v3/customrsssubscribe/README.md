@@ -102,6 +102,10 @@
 
 在「运行历史」或「收藏」输入关键词，可搜索标题、订阅、下载器、哈希等，也可以组合订阅、状态、标签和分类筛选。标签按单个完整标签匹配，分类按完整分类名匹配。筛选选项包含已停用或已删除订阅留下的历史和收藏。
 
+勾选条目可批量操作。「全选本页」勾选当前页，翻页会保留已选条目。更改筛选条件、每页条数或切换「运行历史」「收藏」会清空选择。
+
+运行历史可批量收藏、取消收藏或删除。批量删除默认仅删所选记录。同一种子还有其他提交记录时，后续订阅仍会去重。需要一并移除任务或文件时，请在确认窗口核对范围和旧任务的信息。收藏页可批量取消收藏或重新下载。操作结束后可查看每条结果，失败条目仍保持勾选。
+
 有可识别的同站种子详情地址时，点击「种子详情」即可在新标签页打开 PT 站点。旧记录可从含种子编号的链接补全，只有签名或磁力地址的记录需等待 RSS 再次提供可识别的详情地址。
 
 也可使用 MoviePilot 的管理员 JWT 或 `X-API-KEY` 请求头访问：
@@ -111,10 +115,12 @@ GET /api/v1/plugin/CustomRssSubscribe/history?search=1080p&status=success&page=1
 GET /api/v1/plugin/CustomRssSubscribe/history?feed_id=tv&page=2&page_size=25
 GET /api/v1/plugin/CustomRssSubscribe/history?tag=RSS&category=Movies&status=removed
 PUT /api/v1/plugin/CustomRssSubscribe/history/{record_id}/favorite
+DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}/favorite?generation={task_generation}
 GET /api/v1/plugin/CustomRssSubscribe/favorites
 POST /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}/redownload
 DELETE /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}
+DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}/selected?mode=record&generation={task_generation}
 GET /api/v1/plugin/CustomRssSubscribe/history/{record_id}/task?generation={task_generation}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task&generation={task_generation}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}?mode=task_files&generation={task_generation}

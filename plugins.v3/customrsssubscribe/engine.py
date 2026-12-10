@@ -1037,8 +1037,9 @@ class HistoryStore:
                 digest = alias['torrent_hash'].strip().lower()
         if not digest:
             return '', [record]
-        rows = db.execute("""SELECT id,kind,url_hash FROM downloads WHERE kind IN ('download','transfer')
-            AND (id=? OR lower(trim(torrent_hash))=? OR url_hash IN
+        rows = db.execute("""SELECT d.id,d.kind,d.url_hash,s.download_id IS NOT NULL AS submitted
+            FROM downloads d LEFT JOIN rss_submissions s ON s.download_id=d.id AND d.kind='download' AND d.status='success'
+            WHERE d.kind IN ('download','transfer') AND (d.id=? OR lower(trim(d.torrent_hash))=? OR d.url_hash IN
                 (SELECT url_hash FROM duplicate_urls WHERE lower(trim(torrent_hash))=?)) ORDER BY id""",
                           (record['id'], digest, digest)).fetchall()
         return digest, rows
@@ -1051,36 +1052,52 @@ class HistoryStore:
                 pass
             path.unlink()
 
-    def _forget(self, db, digest, related, held=()):
+    def _forget(self, db, digest, related, held=(), *, selected=None):
+        survivor = None
+        if selected is not None and digest:
+            survivor = next((row for row in related if row['id'] != selected['id'] and row['submitted']), None)
+        if survivor is not None:
+            related = [selected]
         for row in related:
             if row['id'] not in held:
                 self._ensure_idle(row['id'])
             if row['kind'] == 'feed':
                 db.execute('UPDATE rss_reads SET history_id=NULL,token=NULL,lease_until=NULL WHERE history_id=?',
                            (row['id'],))
-        if digest:
-            db.execute('DELETE FROM duplicate_urls WHERE lower(trim(torrent_hash))=?', (digest,))
-        db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
+        if survivor is not None:
+            # Signed enclosures and detail pages still identify a submitted torrent.
+            db.execute('INSERT OR IGNORE INTO duplicate_urls(url_hash,torrent_hash) VALUES (?,?)',
+                       (selected['url_hash'], digest))
+            db.execute('UPDATE rss_detail_ids SET download_id=? WHERE download_id=?', (survivor['id'], selected['id']))
+        else:
+            if digest:
+                db.execute('DELETE FROM duplicate_urls WHERE lower(trim(torrent_hash))=?', (digest,))
+            db.executemany('DELETE FROM duplicate_urls WHERE url_hash=?', [(r['url_hash'],) for r in related])
         ids = [(r['id'],) for r in related]
         db.executemany('DELETE FROM rss_detail_ids WHERE download_id=?', ids)
         db.executemany('DELETE FROM completed_transfers WHERE download_id=?', ids)
-        return db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
+        deleted = db.executemany('DELETE FROM downloads WHERE id=?', ids).rowcount
+        # The selection endpoint reports only the user-visible submission.
+        return min(1, deleted) if selected is not None else deleted
 
-    def delete_history(self, record_id: int) -> int:
+    def delete_history(self, record_id: int, *, selected_only=False, generation=None) -> int:
         """Forget plugin history and deduplication identities without contacting the downloader."""
         if type(record_id) is not int or not 1 <= record_id <= 2**63 - 1:
             raise ValueError('历史记录 ID 必须是正整数')
         with self._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
-            record = db.execute('SELECT id,kind,url_hash,torrent_hash FROM downloads WHERE id=?',
-                                (record_id,)).fetchone()
+            if selected_only:
+                record = self._removal_record(db, record_id, generation, require_task=False)
+            else:
+                record = db.execute('SELECT id,kind,url_hash,torrent_hash FROM downloads WHERE id=?',
+                                    (record_id,)).fetchone()
             if not record:
                 return 0
             digest, related = self._related_history(db, record)
-            return self._forget(db, digest, related)
+            return self._forget(db, digest, related, selected=record if selected_only else None)
 
     @staticmethod
-    def _removal_record(db, record_id, generation):
+    def _removal_record(db, record_id, generation, *, require_task=True):
         record = db.execute("""SELECT d.id,d.kind,d.url_hash,d.torrent_hash,d.downloader,
             d.task_generation,d.task_removed_at,d.replay_guard,s.submitted_at,
             (s.client_type IS NOT NULL AND s.added_at IS NULL) AS unconfirmed,
@@ -1091,10 +1108,14 @@ class HistoryStore:
             LEFT JOIN missing_downloads m ON m.download_id=d.id WHERE d.id=?""", (record_id,)).fetchone()
         if record is None:
             return None
-        if record['submitted_at'] is None or record['task_removed_at'] or record['replay_guard']:
-            raise HistoryBusy('该记录没有可移除的已提交任务，或正在重新下载。请刷新后核对。')
+        if record['submitted_at'] is None:
+            raise HistoryBusy('该记录不在已提交下载历史中，请刷新后核对。')
         if type(generation) is not int or generation != record['task_generation']:
             raise HistoryBusy('任务已发生变化，请刷新运行历史后重新确认。')
+        if not require_task:
+            return record
+        if record['task_removed_at'] or record['replay_guard']:
+            raise HistoryBusy('该记录没有可移除的已提交任务，或正在重新下载。请刷新后核对。')
         digest = record['torrent_hash'].strip().lower()
         if not re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', digest) or not record['downloader']:
             raise HistoryBusy('缺少原下载器或完整种子哈希，无法核对要移除的任务。')
@@ -1113,7 +1134,7 @@ class HistoryStore:
             record = self._removal_record(db, record_id, generation)
             return self._removal_target(record) if record else None
 
-    def delete_with_task(self, record_id, generation, remove):
+    def delete_with_task(self, record_id, generation, remove, *, selected_only=False):
         """Keep the dedup claim and serialize related jobs while the named downloader processes removal."""
         with ExitStack() as locks:
             with self._connection() as db, db:
@@ -1134,10 +1155,12 @@ class HistoryStore:
 
             with self._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
+                if selected_only and self._removal_record(db, record_id, generation) is None:
+                    return 0, 'record_missing'
                 _, related = self._related_history(db, record)
                 if any(row['kind'] == 'download' and row['id'] not in held for row in related):
                     raise HistoryBusy('关联记录已发生变化，请刷新后核对下载器和历史。')
-                return self._forget(db, digest, related, held), status
+                return self._forget(db, digest, related, held, selected=record if selected_only else None), status
 
     def add_favorite(self, record_id, feeds=()):
         with self._connection() as db, db:
@@ -1188,17 +1211,28 @@ class HistoryStore:
     def delete_favorite(self, favorite_id):
         with self._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
-            # After a process exit the durable reservation still protects RSS.
-            # Only a live replay needs its bookmark until the result is recorded.
-            active = db.execute("""SELECT d.id FROM downloads d JOIN rss_favorites f
-                ON lower(trim(d.torrent_hash))=lower(trim(f.torrent_hash))
-                WHERE f.id=? AND f.replay_status='submitting' AND d.replay_guard='submitting'""", (favorite_id,)).fetchall()
-            for row in active:
-                path = self._activity_path(row['id'])
-                if path.exists():
-                    with closing(self._lock_activity(path)):
-                        pass
-            return db.execute('DELETE FROM rss_favorites WHERE id=?', (favorite_id,)).rowcount
+            return self._delete_favorite(db, favorite_id)
+
+    def delete_history_favorite(self, record_id, generation):
+        with self._connection() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if self._removal_record(db, record_id, generation, require_task=False) is None:
+                return 0
+            favorite = db.execute('SELECT id FROM rss_favorites WHERE current_history_id=?', (record_id,)).fetchone()
+            return self._delete_favorite(db, favorite['id']) if favorite else 0
+
+    def _delete_favorite(self, db, favorite_id):
+        # After a process exit the durable reservation still protects RSS.
+        # Only a live replay needs its bookmark until the result is recorded.
+        active = db.execute("""SELECT d.id FROM downloads d JOIN rss_favorites f
+            ON lower(trim(d.torrent_hash))=lower(trim(f.torrent_hash))
+            WHERE f.id=? AND f.replay_status='submitting' AND d.replay_guard='submitting'""", (favorite_id,)).fetchall()
+        for row in active:
+            path = self._activity_path(row['id'])
+            if path.exists():
+                with closing(self._lock_activity(path)):
+                    pass
+        return db.execute('DELETE FROM rss_favorites WHERE id=?', (favorite_id,)).rowcount
 
     @contextmanager
     def _replaying(self, favorite_id):

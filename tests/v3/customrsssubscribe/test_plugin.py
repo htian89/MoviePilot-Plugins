@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import importlib.util
+import inspect
 import json
 import sqlite3
 from pathlib import Path
@@ -107,6 +109,170 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(self.plugin.delete_history(row,mode='task',generation=1)['task_status'],'missing')
             self.assertIs(remove.call_args.kwargs['delete_files'],False)
 
+    def delete_endpoint(self, path):
+        routes = {route['path']: route for route in self.plugin.get_api() if 'DELETE' in route['methods']}
+        self.assertIn(path, routes)
+        route = routes[path]
+        self.assertEqual((route['methods'], route['auth']), (['DELETE'], 'bear'))
+        administrator = inspect.signature(route['endpoint']).parameters['_user'].default.dependency
+        self.assertIs(administrator, self.plugin_module.get_current_active_superuser)
+        return route['endpoint']
+
+    def test_selected_record_preserves_other_submission_and_dedup_until_last_owner(self):
+        delete = self.delete_endpoint('/history/{record_id}/selected')
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        first, second = self.plugin._feeds
+        digest = 'a' * 40
+        selected_url = 'https://example.test/first.torrent'
+        selected_item = {'title': 'First', 'link': 'https://example.test/details.php?id=1'}
+        selected = store.prepare(first, selected_item, selected_url)
+        store.finish(selected, 'qb', digest)
+        keep_url = 'https://example.test/second.torrent'
+        keep = store.prepare(second, {'title': 'Second'}, keep_url)
+        store.finish(keep, 'tr', digest.upper())
+        hidden = store.prepare(first, {'title': 'Already present'}, 'https://example.test/hidden')
+        store.finish(hidden, 'qb', digest, submitted=False)
+        saved = store.add_favorite(selected)['id']
+        saved_keep = store.add_favorite(keep)['id']
+        alias = 'magnet:?xt=urn:btih:' + digest
+        self.assertIsNone(store.prepare(first, {}, alias))
+
+        with patch.object(self.plugin_module, 'TransferClient') as client:
+            self.assertEqual(delete(selected, generation=1), {'success': True, 'deleted': 1})
+            self.assertEqual(delete(selected, generation=1), {'success': True, 'deleted': 0})
+            self.assertEqual([row['id'] for row in self.plugin.history()['items']], [keep])
+            self.assertIsNone(store.get_favorite(saved)['current_history_id'])
+            self.assertEqual(store.get_favorite(saved_keep)['current_history_id'], keep)
+            for url in (selected_url, keep_url, alias):
+                self.assertIsNone(store.prepare(first, {}, url))
+            self.assertIsNone(store.prepare(first, selected_item, selected_url + '?new=1'))
+            self.assertEqual(delete(keep, generation=1), {'success': True, 'deleted': 1})
+            with store._connection() as db:
+                self.assertIsNone(db.execute('SELECT id FROM downloads WHERE id=?', (hidden,)).fetchone())
+            self.assertIsNone(store.get_favorite(saved_keep)['current_history_id'])
+            self.assertIsNotNone(store.prepare(first, selected_item, selected_url + '?new=1'))
+            self.assertIsNotNone(store.prepare(first, {}, alias))
+            client.assert_not_called()
+
+    def test_selected_delete_rejects_hidden_and_stale_rows_but_can_forget_removed_tasks(self):
+        delete = self.delete_endpoint('/history/{record_id}/selected')
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        feed = self.plugin._feeds[0]
+        visible = store.prepare(feed, {}, 'https://example.test/visible')
+        store.finish(visible, 'qb', 'b' * 40)
+        pending = store.prepare(feed, {}, 'https://example.test/pending')
+        hidden = store.prepare(feed, {}, 'https://example.test/hidden')
+        store.finish(hidden, 'qb', 'c' * 40, submitted=False)
+        with patch.object(self.plugin_module, 'TransferClient') as client:
+            for row, generation in ((visible, 0), (pending, 0), (hidden, 0)):
+                for mode in ('record', 'task', 'task_files'):
+                    with self.assertRaises(self.http_error) as error:
+                        delete(row, mode=mode, generation=generation, confirmation='token')
+                    self.assertEqual(error.exception.status_code, 409)
+            with store._connection() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM downloads').fetchone()[0], 3)
+                db.execute('UPDATE downloads SET task_removed_at=updated_at WHERE id=?', (visible,))
+            self.assertEqual(delete(visible, generation=1)['deleted'], 1)
+            client.assert_not_called()
+
+    def test_selected_task_removal_uses_legacy_confirmation_and_only_the_original_client(self):
+        delete = self.delete_endpoint('/history/{record_id}/selected')
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        selected = store.prepare(self.plugin._feeds[0], {}, 'https://example.test/first')
+        keep = store.prepare(self.plugin._feeds[1], {}, 'https://example.test/second')
+        digest = 'd' * 40
+        store.finish(selected, 'qb', digest)
+        store.finish(keep, 'tr', digest)
+        with patch.object(self.plugin_module, 'TransferClient') as factory:
+            client = factory.return_value
+            with self.assertRaises(self.http_error) as unconfirmed:
+                delete(selected, mode='task_files', generation=1)
+            self.assertEqual(unconfirmed.exception.status_code, 409)
+            client.remove_history_task.assert_not_called()
+
+            def remove(downloader, task_hash, *, delete_files, confirmation, **identity):
+                self.assertEqual((downloader, task_hash, delete_files, confirmation),
+                                 ('qb', digest, True, 'token'))
+                with self.assertRaises(self.http_error) as busy:
+                    delete(selected, generation=1)
+                self.assertEqual(busy.exception.status_code, 409)
+                return 'removed'
+
+            client.remove_history_task.side_effect = ['missing', TimeoutError()]
+            for code in (409, 502):
+                with self.assertRaises(self.http_error) as failure:
+                    delete(selected, mode='task_files', generation=1, confirmation='token')
+                self.assertEqual(failure.exception.status_code, code)
+                self.assertEqual(self.plugin.history()['total'], 2)
+            client.remove_history_task.side_effect = remove
+            response = delete(selected, mode='task_files', generation=1, confirmation='token')
+            self.assertEqual(response, {'success': True, 'deleted': 1, 'task_status': 'removed'})
+            self.assertEqual([row['id'] for row in self.plugin.history()['items']], [keep])
+            self.assertEqual(delete(selected, mode='task', generation=1)['task_status'], 'record_missing')
+            self.assertEqual(client.remove_history_task.call_count, 3)
+
+    def test_history_unfavorite_finds_replacement_id_and_concurrent_requests_are_idempotent(self):
+        remove = self.delete_endpoint('/history/{record_id}/favorite')
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        feed = self.plugin._feeds[0]
+        selected = store.prepare(feed, {}, 'https://example.test/selected')
+        keep = store.prepare(feed, {}, 'https://example.test/keep')
+        for row in (selected, keep):
+            store.finish(row, 'qb', 'e' * 40)
+        old = store.add_favorite(selected)['id']
+        keep_id = store.add_favorite(keep)['id']
+        store.delete_favorite(old)
+        current = store.add_favorite(selected)['id']
+        self.assertNotEqual(old, current)
+
+        barrier = threading.Barrier(2)
+        def remove_once():
+            barrier.wait(timeout=5)
+            return remove(selected, generation=1)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(remove_once) for _ in range(2)]
+            responses = [request.result(timeout=5) for request in requests]
+        self.assertCountEqual(responses, [{'success': True, 'deleted': 1}, {'success': True, 'deleted': 0}])
+        self.assertIsNone(store.get_favorite(current))
+        self.assertEqual(store.get_favorite(keep_id)['current_history_id'], keep)
+        self.assertEqual(self.plugin.history()['total'], 2)
+
+    def test_history_unfavorite_preserves_live_replay_stale_hidden_and_detached_favorites(self):
+        remove = self.delete_endpoint('/history/{record_id}/favorite')
+        self.plugin.init_plugin({'feeds': self.feeds})
+        store = self.plugin._store
+        feed = self.plugin._feeds[0]
+        row = store.prepare(feed, {}, 'https://example.test/submitted')
+        digest = 'f' * 40
+        store.finish(row, 'qb', digest)
+        saved = store.add_favorite(row)['id']
+        hidden = store.prepare(feed, {}, 'https://example.test/existing')
+        store.finish(hidden, 'qb', 'a' * 40, submitted=False)
+        hidden_saved = store.add_favorite(hidden)['id']
+
+        def replay(snapshot, verify):
+            verify(digest)
+            with self.assertRaises(self.http_error) as busy:
+                remove(row, generation=1)
+            self.assertEqual(busy.exception.status_code, 409)
+            return 'qb', digest
+
+        self.assertTrue(store.redownload_favorite(saved, replay)['success'])
+        for record_id, generation in ((row, 1), (hidden, 0)):
+            with self.assertRaises(self.http_error) as rejected:
+                remove(record_id, generation=generation)
+            self.assertEqual(rejected.exception.status_code, 409)
+        self.assertEqual(store.get_favorite(hidden_saved)['current_history_id'], hidden)
+        self.assertEqual(store.get_favorite(saved)['current_history_id'], row)
+        store.delete_history(row)
+        self.assertEqual(remove(row, generation=2), {'success': True, 'deleted': 0})
+        self.assertIsNone(store.get_favorite(saved)['current_history_id'])
+
     def test_legacy_task_deletion_requires_preview_of_actual_target(self):
         self.plugin.init_plugin({'feeds': self.feeds})
         rec = self.plugin._store.prepare(self.plugin._feeds[0],{'title':'Old'},'https://example.test/job')
@@ -132,10 +298,10 @@ class PluginTests(unittest.TestCase):
 
     def test_favorite_routes_remain_admin_only_and_survive_history_deletion(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
-        paths = {r['path']: r for r in self.plugin.get_api()}
+        paths = {(r['path'], method): r for r in self.plugin.get_api() for method in r['methods']}
         for path, method in [('/history/{record_id}/favorite','PUT'), ('/favorites','GET'),
                              ('/favorites/{favorite_id}','DELETE'), ('/favorites/{favorite_id}/redownload','POST')]:
-            self.assertEqual((paths[path]['auth'], paths[path]['methods']), ('bear', [method]))
+            self.assertEqual((paths[path, method]['auth'], paths[path, method]['methods']), ('bear', [method]))
         feed = self.plugin._feeds[0]
         url = 'magnet:?xt=urn:btih:' + 'd'*40
         store = self.plugin._store

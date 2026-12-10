@@ -24,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.11.0'
+    plugin_version = '1.12.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -303,10 +303,14 @@ class CustomRssSubscribe(_PluginBase):
              'summary': '按关键词、状态和RSS查询自动下载历史', 'auth': 'bear'},
             {'path': '/history/{record_id}', 'endpoint': self.delete_history, 'methods': ['DELETE'],
              'summary': '删除历史，可同时移除下载任务及文件', 'auth': 'bear'},
+            {'path': '/history/{record_id}/selected', 'endpoint': self.delete_selected_history, 'methods': ['DELETE'],
+             'summary': '删除勾选的已提交记录，可同时移除其下载任务及文件', 'auth': 'bear'},
             {'path': '/history/{record_id}/task', 'endpoint': self.history_task, 'methods': ['GET'],
              'summary': '核对下载器中将要移除的任务和保存位置', 'auth': 'bear'},
             {'path': '/history/{record_id}/favorite', 'endpoint': self.add_favorite, 'methods': ['PUT'],
              'summary': '收藏下载记录', 'auth': 'bear'},
+            {'path': '/history/{record_id}/favorite', 'endpoint': self.delete_history_favorite, 'methods': ['DELETE'],
+             'summary': '取消所选下载记录当前的收藏', 'auth': 'bear'},
             {'path': '/favorites', 'endpoint': self.favorites, 'methods': ['GET'],
              'summary': '搜索和筛选收藏', 'auth': 'bear'},
             {'path': '/favorites/{favorite_id}', 'endpoint': self.delete_favorite, 'methods': ['DELETE'],
@@ -356,10 +360,18 @@ class CustomRssSubscribe(_PluginBase):
 
     def delete_history(self, record_id: int, _user: Any = Depends(get_current_active_superuser), *,
                        mode: str = 'record', generation: int | None = None, confirmation: str = ''):
+        return self._delete_history(record_id, mode, generation, confirmation, selected_only=False)
+
+    def delete_selected_history(self, record_id: int, generation: int,
+                                _user: Any = Depends(get_current_active_superuser), *,
+                                mode: str = 'record', confirmation: str = ''):
+        return self._delete_history(record_id, mode, generation, confirmation, selected_only=True)
+
+    def _delete_history(self, record_id, mode, generation, confirmation, *, selected_only):
         store = self._require_store(record_id)
         if mode not in ('record', 'task', 'task_files'):
             raise HTTPException(status_code=400, detail='未知的删除方式')
-        if mode != 'record' and (type(generation) is not int or generation < 0):
+        if (selected_only or mode != 'record') and (type(generation) is not int or generation < 0):
             raise HTTPException(status_code=400, detail='请刷新运行历史，重新选择需要移除的任务')
 
         def remove(target):
@@ -385,8 +397,9 @@ class CustomRssSubscribe(_PluginBase):
 
         try:
             if mode == 'record':
-                return {'success': True, 'deleted': store.delete_history(record_id)}
-            deleted, status = store.delete_with_task(record_id, generation, remove)
+                deleted = store.delete_history(record_id, selected_only=selected_only, generation=generation)
+                return {'success': True, 'deleted': deleted}
+            deleted, status = store.delete_with_task(record_id, generation, remove, selected_only=selected_only)
         except HistoryBusy as error:
             raise HTTPException(status_code=409, detail=str(error) or '关联任务正在处理，请稍后再试') from None
         except (sqlite3.Error, OSError):
@@ -418,6 +431,17 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=404, detail='下载记录不存在') from None
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail='收藏暂时不可用，请稍后重试') from None
+
+    def delete_history_favorite(self, record_id: int, generation: int, _user: Any = Depends(get_current_active_superuser)):
+        store = self._require_store(record_id)
+        if type(generation) is not int or generation < 0:
+            raise HTTPException(status_code=400, detail='请刷新运行历史，重新选择需要取消收藏的记录')
+        try:
+            return {'success': True, 'deleted': store.delete_history_favorite(record_id, generation)}
+        except HistoryBusy as error:
+            raise HTTPException(status_code=409, detail=str(error) or '正在重新下载，请稍后取消收藏') from None
         except (sqlite3.Error, OSError):
             raise HTTPException(status_code=503, detail='收藏暂时不可用，请稍后重试') from None
 
