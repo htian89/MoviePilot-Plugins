@@ -57,6 +57,43 @@ class SubmissionHistoryTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in self.store.query()['items']], [one,two])
         self.assertEqual(self.store.query(status='removed')['items'][0]['submitted_at'], '2026-01-02T01:00:00+00:00')
 
+    def test_search_saved_task_name_before_pagination_and_after_removal(self):
+        ids = []
+        for n in range(3):
+            row = self.reserve(n, 'Tag' if n != 1 else 'Other')
+            digest = str(n) * 40
+            receipt = engine.CreatedTask('qb', digest, 100, 'qbittorrent', task_name=f'纪录片.Assignment_% {n}')
+            self.store.finish(row, 'qb', digest, receipt=receipt)
+            ids.append(row)
+        self.store.add_favorite(ids[0])
+        with self.store._connection() as db:
+            db.execute("UPDATE downloads SET task_removed_at=updated_at WHERE id=?", (ids[0],))
+        reopened = engine.HistoryStore(self.path)
+        results = reopened.query(search='assignment_%', tag='Tag', category='Movies', page_size=1, page=2)
+        self.assertEqual(results['total'], 2)
+        self.assertEqual([(r['id'], r['task_name']) for r in results['items']], [(ids[0], '纪录片.Assignment_% 0')])
+        self.assertEqual(reopened.query(search='纪录片', status='removed')['total'], 1)
+        self.assertEqual(reopened.query(search='assignment?%')['total'], 0)
+        self.assertEqual(reopened.query_favorites(search='assignment')['total'], 0)
+
+    def test_name_backfill_guards_generation_and_skips_unsafe_or_empty_names(self):
+        row = self.reserve(1)
+        self.store.finish(row, 'qb', 'a'*40)
+        original, = self.store.history_name_targets()
+        self.store.save_history_names([(original, 'Old Name')])
+        self.store.save_history_names([(original, 'Stale Read')])
+        target, = self.store.history_name_targets()
+        for invalid in ('', None, 'https://example.invalid/?secret=x', 'magnet:?xt=urn', 'one\ntwo'):
+            self.store.save_history_names([(target, invalid)])
+        self.assertEqual(self.store.query()['items'][0]['task_name'], 'Old Name')
+        with self.store._connection() as db:
+            db.execute('UPDATE downloads SET task_generation=task_generation+1 WHERE id=?', (row,))
+        self.store.save_history_names([(target, 'Wrong generation')])
+        self.assertEqual(self.store.query(search='Old Name')['total'], 1)
+        self.store.delete_history(row)
+        self.store.save_history_names([(target, 'Deleted')])
+        self.assertEqual(self.store.query()['total'], 0)
+
     def test_upgrade_preserves_proven_submission_and_recognizes_detached_favorite_reuse(self):
         original = self.reserve(1)
         self.store.finish(original, 'qb', 'a'*40)

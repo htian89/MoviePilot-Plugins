@@ -1,6 +1,7 @@
 """Observe accepted RSS tasks and retry local errors on their original downloader."""
 from collections import defaultdict
 from datetime import datetime, timedelta
+from threading import Lock
 import re
 import time
 
@@ -13,6 +14,32 @@ class TransferMonitor:
         self.client = client
         self.on_event = on_event
         self.log = log
+        self._name_lock = Lock()
+        self._next_name_refresh = 0
+
+    def refresh_history_names(self, current=lambda: True):
+        # Search and the minute job share the same batch, including its offline results.
+        if time.monotonic() < self._next_name_refresh:
+            return
+        with self._name_lock:
+            if not current() or time.monotonic() < self._next_name_refresh:
+                return
+            clients = defaultdict(list)
+            for row in self.store.history_name_targets():
+                clients[row['downloader']].append(row)
+            for downloader, targets in clients.items():
+                for start in range(0, len(targets), 100):
+                    if not current():
+                        return
+                    batch = targets[start:start + 100]
+                    try:
+                        names = self.client.history_task_names(downloader, batch)
+                    except Exception:
+                        break  # Keep the last names and continue with the other downloaders.
+                    if not current():
+                        return
+                    self.store.save_history_names((row, names[row['id']]) for row in batch if row['id'] in names)
+            self._next_name_refresh = time.monotonic() + 60
 
     def configure(self, feeds, *, configured=None):
         by_id = {feed['id']: feed for feed in feeds}

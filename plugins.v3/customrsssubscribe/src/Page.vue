@@ -432,6 +432,9 @@ function timestamp(value) {
 function recordTime(item) {
   return isHistory.value ? item.submitted_at || item.updated_at : item.updated_at
 }
+function normalizedName(value) {
+  return (value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+}
 watch([deleteItem, needsTaskPreview], refreshTaskPreview, { flush: 'sync' })
 watch([() => props.pluginId, () => props.api], initialize, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => {
@@ -454,7 +457,7 @@ onBeforeUnmount(() => {
       <VTab value="favorites" :disabled="!ready || actionsLocked">收藏</VTab>
     </VTabs>
     <form class="filters" @submit.prevent="!actionsLocked && load(1)">
-      <VTextField :model-value="filters.search" label="搜索标题、订阅、哈希等" clearable hide-details density="compact"
+      <VTextField :model-value="filters.search" :label="isHistory ? '搜索任务名、标题、订阅、哈希等' : '搜索标题、订阅、哈希等'" clearable hide-details density="compact"
         :disabled="!ready || actionsLocked" @update:model-value="changeFilter('search', $event)" @keydown.enter.prevent="!actionsLocked && load(1)" />
       <VSelect :model-value="filters.feed_id" label="RSS 订阅" :menu-props="selectMenu('RSS 订阅')" :items="[{ id: '', name: '全部订阅' }, ...feeds]"
         item-title="name" item-value="id" hide-details density="compact" :disabled="!ready || actionsLocked" @update:model-value="changeFilter('feed_id', $event)" />
@@ -505,6 +508,8 @@ onBeforeUnmount(() => {
             <span v-if="!isHistory">{{ item.feed_name }} · 收藏时{{ labels[item.status] || item.status }}</span>
             <span v-else>{{ item.feed_name }} · {{ item.task_removed_at ? removed.title : '已提交' }}</span>
             <time :datetime="recordTime(item)">{{ timestamp(recordTime(item)) }}</time>
+            <span v-if="isHistory && item.task_name && normalizedName(item.task_name) !== normalizedName(item.title)"
+              class="task-name">已记录的任务名：{{ item.task_name }}</span>
           </summary>
           <dl>
             <template v-if="isHistory">
@@ -625,6 +630,7 @@ input[type="checkbox"] { appearance: auto; width: 18px; height: 18px; accent-col
 .delete-confirm .v-card-actions { justify-content: flex-end; padding: 0; min-height: auto; }
 summary { cursor: pointer; padding: 10px 0; overflow-wrap: anywhere; }
 summary span, summary time { margin-inline-start: .7rem; font-size: .85rem; opacity: .8; }
+.task-name { display: block; margin-inline-start: 1rem; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; }
 dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 800px) {

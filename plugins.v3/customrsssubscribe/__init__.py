@@ -25,7 +25,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.13.0'
+    plugin_version = '1.14.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -251,6 +251,11 @@ class CustomRssSubscribe(_PluginBase):
                         self._log_summary(feed, label, result)
                 except Exception:
                     self._log_event(feed, f'{label}失败，请检查历史数据库和下载器状态', error=True)
+        if current():
+            try:
+                monitor.refresh_history_names(current)
+            except (sqlite3.Error, OSError):
+                self._log_event(None, '无法更新历史下载任务名称，请检查历史数据库', error=True)
 
     def _submit(self, feed, item, url, generation=None):
         def ensure_current():
@@ -374,8 +379,13 @@ class CustomRssSubscribe(_PluginBase):
         latest = current_target()
         if latest['task_removed_at']:
             return {'status': 'removed'}
-        if latest != target:
+        if any(latest[key] != value for key, value in target.items() if key != 'task_name'):
             raise HTTPException(status_code=409, detail='任务已变化，请刷新运行历史。')
+        if result.get('status') == 'present':
+            try:
+                store.save_history_names([(target, result['name'])])
+            except (sqlite3.Error, OSError):
+                self._log_event(None, '无法保存历史下载任务名称', record_id=record_id, error=True)
         return result
 
     def history_task(self, record_id: int, generation: int, _user: Any = Depends(get_current_active_superuser)):
@@ -559,12 +569,18 @@ class CustomRssSubscribe(_PluginBase):
     def history(self, search: str = '', status: str = '', feed_id: str = '',
                 page: int = 1, page_size: int = 50, kind: str = '', tag: str = '', category: str = '',
                 _user: Any = Depends(get_current_active_superuser)):
-        if self._store is None:
+        store, monitor, generation = self._store, self._monitor, self._generation
+        if store is None:
             return {'items': [], 'total': 0, 'page': 1, 'page_size': 50,
                     'error': '历史数据库不可用'}
         try:
-            return self._store.query(search=search, status=status, feed_id=feed_id, kind=kind, tag=tag, category=category,
-                                     page=page, page_size=page_size)
+            if search and monitor and monitor.store is store:
+                try:
+                    monitor.refresh_history_names(lambda: self._generation == generation)
+                except (sqlite3.Error, OSError):
+                    self._log_event(None, '无法更新下载任务名称，继续搜索已保存的历史', error=True)
+            return store.query(search=search, status=status, feed_id=feed_id, kind=kind, tag=tag, category=category,
+                               page=page, page_size=page_size)
         except ValueError:
             raise HTTPException(status_code=400, detail='历史查询参数无效，请检查状态、页码及每页数量')
 

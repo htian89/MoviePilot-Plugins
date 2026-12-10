@@ -1,5 +1,5 @@
 """Inspect and manage accepted torrents on their original downloader."""
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 import hashlib
 import json
@@ -32,6 +32,17 @@ def _submission_second(value):
         return int(instant.timestamp())
     except (TypeError, ValueError, OverflowError, OSError):
         raise ManualRemovalConflict('无法核对历史记录中的提交时间') from None
+
+
+def _qb_full_hashes(task_hash, v1, v2):
+    # Pure v2 torrents can use a 40-character prefix as their action key.
+    declared = {alias for alias in (v1, v2) if alias.strip('0')}
+    if any(alias in declared and (len(alias) != length or not _HASH.fullmatch(alias))
+           for alias, length in ((v1, 40), (v2, 64))):
+        raise ManualRemovalConflict('下载器返回了无效的完整种子哈希')
+    if declared and task_hash not in declared and task_hash != v2[:40]:
+        raise ManualRemovalConflict('下载器任务标识与完整种子哈希不符')
+    return declared or {task_hash}
 
 
 def _qb_state(row):
@@ -92,8 +103,17 @@ class TransferClient:
     def __init__(self, service_helper):
         self.services = service_helper
 
+    def _service(self, downloader):
+        try:
+            service = self.services.get_service(name=downloader)
+            if not service or service.name != downloader or not service.config.enabled:
+                raise ValueError
+            return service
+        except Exception:
+            raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+
     def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False, manual=False,
-                service_key=None, name_only=False, client_type=None, size_policy=False):
+                service_key=None, client_type=None, size_policy=False):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -102,11 +122,9 @@ class TransferClient:
         # candidates only: require a complete returned identity before recovery.
         query = sorted({value[:40] for value in wanted})
         full_v2 = {value for value in wanted if len(value) == 64}
-        single = manual or name_only or size_policy
+        single = manual or size_policy
         try:
-            service = self.services.get_service(name=downloader)
-            if not service or service.name != downloader or not service.config.enabled:
-                raise ValueError
+            service = self._service(downloader)
             if service_key:
                 from .engine import downloader_service_key
                 if downloader_service_key(service) != service_key:
@@ -124,8 +142,6 @@ class TransferClient:
                           else ['hashString', 'status', 'error', 'percentDone'])
                 if size_policy:
                     fields = ['hashString', 'addedDate', 'status', 'totalSize', 'metadataPercentComplete']
-                if name_only:
-                    fields = ['hashString', 'name', 'addedDate']
                 if manual:
                     fields = ['hashString', 'addedDate', 'id', 'name', 'downloadDir']
                 if expiry:
@@ -147,12 +163,7 @@ class TransferClient:
                     v1, v2 = (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()
                     aliases = {task_hash, v1, v2}
                     if single:
-                        # For pure v2 torrents qB's action key can be just a 40-character prefix.
-                        declared = {alias for alias in (v1, v2) if alias.strip('0')}
-                        if declared:
-                            if task_hash not in declared and task_hash != v2[:40]:
-                                raise ManualRemovalConflict('下载器任务标识与完整种子哈希不符')
-                            aliases = declared
+                        aliases = _qb_full_hashes(task_hash, v1, v2)
                 else:
                     task_hash = row.hash_string.lower()
                     aliases = {task_hash}
@@ -178,7 +189,7 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    if expiry or content or name_only or size_policy:
+                    if expiry or content or size_policy:
                         info = row
                     elif statistics:
                         info = _statistics(kind, row)
@@ -193,28 +204,62 @@ class TransferClient:
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
 
-    def history_task_name(self, downloader, digest, *, added_at=None, client_type=None, service_key=None, submitted_at=None):
-        """Read the live display name without requiring a deletion receipt or a save path."""
-        digest = digest.strip().lower() if isinstance(digest, str) else ''
-        if not _HASH.fullmatch(digest) or not isinstance(downloader, str) or not downloader.strip():
-            return {'status': 'unavailable'}
+    @staticmethod
+    def _name_candidates(service, prefixes, single):
+        """Index candidate rows by the selectors actually sent to this daemon."""
+        query = sorted(prefixes)
         try:
-            service, _, matched = self._lookup(downloader, [digest], name_only=True,
-                                               client_type=client_type, service_key=service_key)
-        except ManualRemovalConflict:
+            if service.type == 'qbittorrent':
+                rows = service.instance.qbc.torrents_info(torrent_hashes=query, requests_args={'timeout': 2})
+            elif service.type == 'transmission':
+                rows = service.instance.trc.get_torrents(ids=query, arguments=['hashString', 'name', 'addedDate'], timeout=2)
+            else:
+                raise ValueError
+            if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+                raise ValueError
+        except Exception:
+            raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
+        if single and len(rows) > 1:
+            return dict.fromkeys(prefixes)
+        candidates = {}
+        for row in rows:
+            if service.type == 'qbittorrent':
+                if not isinstance(row, Mapping):
+                    continue
+                raw = [row.get('hash'), row.get('infohash_v1'), row.get('infohash_v2')]
+                fields, added_field = row, 'added_on'
+            else:
+                try:
+                    raw = [row.hash_string]
+                except (AttributeError, KeyError, TypeError):
+                    continue
+                fields, added_field = getattr(row, 'fields', None), 'addedDate'
+            hashes = [value.lower() if isinstance(value, str) else '' for value in raw]
+            keys = prefixes.intersection(h[:40] for h in hashes if _HASH.fullmatch(h))
+            candidate = None
+            if (keys and isinstance(fields, Mapping) and _HASH.fullmatch(hashes[0])
+                    and all(value is None or isinstance(value, str) for value in raw)):
+                try:
+                    aliases = _qb_full_hashes(*hashes) if service.type == 'qbittorrent' else {hashes[0]}
+                    candidate = aliases, fields.get('name'), fields.get(added_field)
+                except ManualRemovalConflict:
+                    pass
+            for key in keys:
+                candidates[key] = None if key in candidates else candidate
+        return candidates
+
+    @staticmethod
+    def _verified_name(candidate, digest, added_at, submitted_at):
+        from .engine import safe_task_name
+        if candidate is None:
             return {'status': 'unavailable'}
-        if digest not in matched:
+        aliases, name, live_added = candidate
+        if digest not in aliases:
+            if len(digest) == 64 and digest[:40] in aliases:
+                return {'status': 'unavailable'}
             return {'status': 'missing'}
-        _, row = matched[digest]
-        if row is None:
-            # A matching v2 prefix alone cannot identify a task.
-            return {'status': 'unavailable'}
-        if service.type == 'qbittorrent':
-            name, live_added = row.get('name'), row.get('added_on')
-        else:
-            name, live_added = row.fields.get('name'), row.fields.get('addedDate')
         if added_at is not None:
-            if type(live_added) is not int or live_added <= 0:
+            if type(added_at) is not int or type(live_added) is not int or live_added <= 0:
                 return {'status': 'unavailable'}
             if live_added != added_at:
                 return {'status': 'missing'}
@@ -224,9 +269,60 @@ class TransferClient:
                     return {'status': 'missing'}
             except ManualRemovalConflict:
                 pass  # Legacy records can lack a usable submission time.
-        if not isinstance(name, str) or not name.strip() or re.search(r'\w+://|magnet:\?|[?&][^\s&=]+=|[\r\n]', name, re.I):
+        name = safe_task_name(name)
+        if not name:
             return {'status': 'unavailable'}
         return {'status': 'present', 'name': name}
+
+    def _history_name_results(self, downloader, targets, *, single=False):
+        from .engine import downloader_service_key
+        if not isinstance(downloader, str) or not downloader.strip():
+            return {}
+        eligible = []
+        for record_id, target in targets.items():
+            if target is None:
+                continue
+            value = target.get('torrent_hash')
+            digest = value.strip().lower() if isinstance(value, str) else ''
+            if _HASH.fullmatch(digest):
+                eligible.append((record_id, target, digest))
+        if not eligible:
+            return {}
+        service = self._service(downloader)
+        endpoint = downloader_service_key(service)
+        eligible = [(record_id, target, digest) for record_id, target, digest in eligible
+                    if target.get('client_type') in (None, service.type)
+                    and target.get('service_key') in (None, '', endpoint)]
+        if not eligible:
+            return {}
+        candidates = self._name_candidates(service, {digest[:40] for _, _, digest in eligible}, single)
+        results = {}
+        for record_id, target, digest in eligible:
+            key = digest[:40]
+            if key in candidates:
+                results[record_id] = self._verified_name(candidates[key], digest, target.get('added_at'),
+                                                         target.get('submitted_at'))
+            else:
+                results[record_id] = {'status': 'missing'}
+        return results
+
+    def history_task_name(self, downloader, digest, *, added_at=None, client_type=None, service_key=None, submitted_at=None):
+        """Read the live display name without requiring a deletion receipt or a save path."""
+        target = dict(torrent_hash=digest, added_at=added_at, client_type=client_type, service_key=service_key,
+                      submitted_at=submitted_at)
+        return self._history_name_results(downloader, {None: target}, single=True).get(None, {'status': 'unavailable'})
+
+    def history_task_names(self, downloader, targets):
+        """Read names for up to 100 history records on one downloader in one request."""
+        if len(targets) > 100:
+            raise ValueError('每次最多核对 100 条历史记录')
+        by_id = {}
+        for target in targets:
+            record_id = target.get('id') if isinstance(target, Mapping) else None
+            if type(record_id) is int and record_id > 0:
+                by_id[record_id] = None if record_id in by_id else target
+        results = self._history_name_results(downloader, by_id)
+        return {record_id: result['name'] for record_id, result in results.items() if result['status'] == 'present'}
 
     def _size_target(self, downloader, digest, added_at, client_type, service_key):
         if (not isinstance(digest, str) or not _HASH.fullmatch(digest.lower())

@@ -11,7 +11,9 @@ import zlib
 from uuid import uuid4
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, _rss_number, downloader_service_key
+from .engine import (
+    CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, _rss_number, downloader_service_key, safe_task_name,
+)
 
 
 _MAX_METAINFO_BYTES = 20 * 1024 * 1024
@@ -324,10 +326,9 @@ class DownloaderAdapter:
             # An RSS enclosure's length can describe the .torrent document itself.
             pending_size = payload_size is None and not paused
         verify_birth = capture_receipt or cleanup_enabled or pending_size
-        if kind == 'qbittorrent':
-            task_id, added, added_at = self._qb_submit(client, feed, content, torrent_hash, str(mapped), verify_birth, paused)
-        else:
-            task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped), verify_birth, paused)
+        submit = self._qb_submit if kind == 'qbittorrent' else self._tr_submit
+        task_id, added, added_at, task_name = submit(
+            client, feed, content, torrent_hash, str(mapped), verify_birth, paused)
         if not added:
             return ExistingTask(name, task_id)
         if type(added_at) is not int or added_at <= 0:
@@ -337,7 +338,7 @@ class DownloaderAdapter:
             reason = f'文件大小超过 {threshold} GiB，已暂停添加，请在下载器中手动开始' if paused else ''
             return CreatedTask(name, task_id, added_at if verify_birth else None, kind, service_key,
                                cleanup_verified=cleanup_verified, pause_reason=reason, size_check_pending=pending_size,
-                               payload_size=_rss_number(size, minimum=0))
+                               payload_size=_rss_number(size, minimum=0), task_name=task_name)
         return name, task_id
 
     def check_absent(self, downloader, digest):
@@ -391,7 +392,7 @@ class DownloaderAdapter:
         except Exception:
             raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
-            return str(existing.get('hash') or torrent_hash), False, None
+            return str(existing.get('hash') or torrent_hash), False, None, ''
 
         marker = 'MP-RSS-' + uuid4().hex
         try:
@@ -450,7 +451,7 @@ class DownloaderAdapter:
             if row:
                 task_id = str(row.get('hash') or torrent_hash)
                 if conflict or rejected or no_additions:
-                    return task_id, False, None
+                    return task_id, False, None, ''
                 tagged = marker in _labels(row.get('tags'))
                 if isinstance(result, dict) and result.get('added_torrent_ids'):
                     added_ids = {str(value).lower() for value in result['added_torrent_ids']}
@@ -458,7 +459,7 @@ class DownloaderAdapter:
                         raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
                 elif not tagged:
                     # Older qB returns "Ok." even when another caller wins an add race.
-                    return task_id, False, None
+                    return task_id, False, None, ''
                 if 'autoTMM' in data and row.get('auto_tmm') is not (data['autoTMM'] == 'true'):
                     raise RuntimeError('任务已出现，但自动种子管理设置未生效，请人工确认')
                 if ((mapped and not _same_path(row.get('save_path'), mapped))
@@ -466,6 +467,7 @@ class DownloaderAdapter:
                         or not configured_tags.issubset(_labels(row.get('tags')))):
                     raise RuntimeError('任务已出现，但目录或标签分类未按配置生效，请人工确认')
                 added_at = row.get('added_on') if tagged else None
+                task_name = safe_task_name(row.get('name'))
                 if verify_birth and type(added_at) is int and added_at > 0:
                     # qB timestamps have second precision. Keep the tag until a new
                     # incarnation can no longer acquire the original timestamp.
@@ -477,7 +479,9 @@ class DownloaderAdapter:
                     if (not verified or verified.get('added_on') != added_at
                             or marker not in _labels(verified.get('tags'))):
                         added_at = None
-                return task_id, True, added_at
+                    else:
+                        task_name = safe_task_name(verified.get('name')) or task_name
+                return task_id, True, added_at, task_name
             if attempt < 2:
                 time.sleep(0.5)
         if rejected:
@@ -486,7 +490,8 @@ class DownloaderAdapter:
 
     @staticmethod
     def _find_tr(client, torrent_hash):
-        rows = client.get_torrents(ids=torrent_hash[:40], arguments=['hashString', 'downloadDir', 'labels', 'addedDate'])
+        rows = client.get_torrents(ids=torrent_hash[:40],
+                                   arguments=['hashString', 'downloadDir', 'labels', 'addedDate', 'name'])
         return next((row for row in rows if row.hash_string.lower() in (torrent_hash, torrent_hash[:40])), None)
 
     def _tr_submit(self, client, feed, content, torrent_hash, mapped, verify_birth, paused):
@@ -495,7 +500,7 @@ class DownloaderAdapter:
         except Exception:
             raise SubmissionRejected.known('无法查询下载器已有任务，未提交下载请求') from None
         if existing:
-            return existing.hash_string.lower(), False, None
+            return existing.hash_string.lower(), False, None, ''
 
         labels = _labels(feed.get('tags'))
         if not labels:
@@ -537,7 +542,7 @@ class DownloaderAdapter:
         if task_hash not in (torrent_hash, torrent_hash[:40]):
             raise RuntimeError('下载器返回的任务身份与种子不符，请人工确认')
         if duplicate:
-            return task_hash, False, None
+            return task_hash, False, None, ''
         try:
             row = self._find_tr(client, torrent_hash)
             if not row or row.id != task['id'] or (mapped and not _same_path(row.download_dir, mapped)):
@@ -550,7 +555,9 @@ class DownloaderAdapter:
                     raise ValueError
         except Exception:
             raise RuntimeError('任务已添加，但目录或标签未能确认，请人工确认') from None
-        added_at = getattr(row, 'fields', {}).get('addedDate')
+        fields = getattr(row, 'fields', {})
+        added_at = fields.get('addedDate')
+        task_name = safe_task_name(fields.get('name')) or safe_task_name(task.get('name'))
         if verify_birth and type(added_at) is int and added_at > 0:
             # Transmission can renumber IDs when it restarts. Use its original
             # numeric ID to establish the incarnation across the timestamp tick.
@@ -561,4 +568,6 @@ class DownloaderAdapter:
                 verified = None
             if not verified or verified.id != task['id'] or verified.fields.get('addedDate') != added_at:
                 added_at = None
-        return task_hash, True, added_at
+            else:
+                task_name = safe_task_name(verified.fields.get('name')) or task_name
+        return task_hash, True, added_at, task_name

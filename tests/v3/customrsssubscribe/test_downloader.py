@@ -34,6 +34,7 @@ class Qb:
         self.added = []
         self.response = 'Ok.'
         self.appear = True
+        self.new_task_fields = {}
 
     def torrents_delete_tags(self, *, tags):
         for row in self.rows:
@@ -50,7 +51,7 @@ class Qb:
         if self.appear:
             self.rows = [{'hash': HASH, 'save_path': data.get('savepath', '/qb/default'),
                           'category': data['category'], 'tags': data['tags'],
-                          'added_on': 123, 'auto_tmm': data.get('autoTMM') == 'true'}]
+                          'added_on': 123, 'auto_tmm': data.get('autoTMM') == 'true', **self.new_task_fields}]
         result = self.response if isinstance(self.response, str) else json.dumps(self.response)
         return types.SimpleNamespace(text=result)
 
@@ -61,12 +62,18 @@ class Transmission:
         self.added = []
         self.changed = []
         self.ignore_labels_on_add = False
+        self.new_task_fields = {}
         self.response = {'result': 'success', 'arguments': {
             'torrent-added': {'id': 42, 'hashString': HASH.upper(), 'name': 'title'}}}
 
     def get_torrents(self, *, ids, arguments):
         assert ids == HASH
-        return list(self.rows)
+        result = []
+        for source in self.rows:
+            row = types.SimpleNamespace(**vars(source))
+            row.fields = {k: v for k, v in getattr(source, 'fields', {}).items() if k in arguments}
+            result.append(row)
+        return result
 
     def _http_query(self, query):
         assert query['method'] == 'torrent-add'
@@ -75,8 +82,10 @@ class Transmission:
         if isinstance(self.response, Exception):
             raise self.response
         if not self.rows:
-            self.rows = [types.SimpleNamespace(id=42, hash_string=HASH, fields={'addedDate': 234}, download_dir=args.get('download-dir', '/tr/default'),
-                        labels=[] if self.ignore_labels_on_add else args.get('labels', []))]
+            self.rows = [types.SimpleNamespace(
+                id=42, hash_string=HASH, fields={'addedDate': 234, **self.new_task_fields},
+                download_dir=args.get('download-dir', '/tr/default'),
+                labels=[] if self.ignore_labels_on_add else args.get('labels', []))]
         return json.dumps(self.response)
 
     def change_torrent(self, *, ids, labels):
@@ -392,6 +401,57 @@ class AdapterTests(unittest.TestCase):
                 self.assertTrue(receipt.service_key)
                 self.assertFalse(receipt.cleanup_verified)
                 self.assertIsInstance(duplicate, self.module.ExistingTask)
+
+    def test_new_and_favorite_receipts_capture_the_display_name_on_existing_reads(self):
+        for kind in ('qbittorrent', 'transmission'):
+            self.service.type = kind
+            client = self.qb if kind == 'qbittorrent' else Transmission()
+            self.service.instance.trc = client
+            lookup = 'torrents_info' if kind == 'qbittorrent' else 'get_torrents'
+            client.new_task_fields = {'name': '  独立任务名 S01  '}
+            for expected_hash in (None, HASH):
+                with self.subTest(kind=kind, favorite=bool(expected_hash)):
+                    client.rows.clear()
+                    with patch.object(self.module.time, 'sleep'), patch.object(
+                            client, lookup, wraps=getattr(client, lookup)) as reads:
+                        receipt = self.adapter().submit(self.feed, {'title': 'RSS title'}, URL,
+                                                        expected_hash=expected_hash, capture_receipt=True)
+                    self.assertEqual(receipt.task_name, '独立任务名 S01')
+                    self.assertEqual(reads.call_count, 4 if expected_hash else 3)
+
+    def test_unsafe_or_missing_downloader_names_never_fall_back_to_rss_title(self):
+        for kind in ('qbittorrent', 'transmission'):
+            self.service.type = kind
+            client = self.qb if kind == 'qbittorrent' else Transmission()
+            self.service.instance.trc = client
+            if kind == 'transmission':
+                client.response['arguments']['torrent-added']['name'] = URL
+            for fields in ({}, {'name': URL}):
+                with self.subTest(kind=kind, fields=fields), patch.object(self.module.time, 'sleep'):
+                    client.rows.clear()
+                    client.new_task_fields = fields
+                    receipt = self.adapter().submit(self.feed, {'title': 'RSS title'}, URL, capture_receipt=True)
+                    self.assertEqual(receipt.task_name, '')
+
+    def test_transmission_uses_torrent_added_name_when_lookup_omits_it(self):
+        client = self.transmission()
+        client.response['arguments']['torrent-added']['name'] = 'Added torrent'
+        with patch.object(self.module.time, 'sleep'):
+            receipt = self.adapter().submit(self.feed, {'title': 'RSS title'}, URL, capture_receipt=True)
+        self.assertEqual(receipt.task_name, 'Added torrent')
+
+    def test_verified_row_can_supply_a_name_after_magnet_metadata_arrives(self):
+        for kind in ('qbittorrent', 'transmission'):
+            self.service.type = kind
+            tr = self.service.instance.trc = Transmission()
+
+            def metadata_ready(_):
+                fields = self.qb.rows[0] if kind == 'qbittorrent' else tr.rows[0].fields
+                fields['name'] = 'Late metadata'
+
+            with self.subTest(kind=kind), patch.object(self.module.time, 'sleep', side_effect=metadata_ready):
+                receipt = self.adapter().submit(self.feed, {'title': 'RSS title'}, URL, capture_receipt=True)
+                self.assertEqual(receipt.task_name, 'Late metadata')
 
     def test_modern_qb_manual_receipt_keeps_service_without_borrowing_an_unmarked_birth(self):
         self.service.config.config = {'host': 'http://127.0.0.1', 'port': 12345}

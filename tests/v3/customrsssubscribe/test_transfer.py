@@ -183,6 +183,79 @@ class TransferTests(unittest.TestCase):
             read_name('qb', digest)
         self.assertNotIn('EXAMPLE', str(error.exception))
 
+    def test_history_names_batch_verifies_each_receipt_and_requests_only_matching_endpoints(self):
+        v2, old, moved, wrong_type = 'a' * 64, 'b' * 40, 'c' * 40, 'd' * 40
+        receipt = self.size_receipt('qb')
+        legacy = dict(added_at=None, submitted_at='1970-01-01T00:02:00+00:00')
+        targets = [dict(id=1, task_generation=0, torrent_hash=v2.upper(), **receipt),
+                   dict(id=2, task_generation=0, torrent_hash=old, **legacy),
+                   dict(id=3, task_generation=1, torrent_hash=v2[:40], **receipt),
+                   dict(id=4, task_generation=0, torrent_hash=v2, **dict(receipt, added_at=124)),
+                   dict(id=5, task_generation=0, torrent_hash=moved, **dict(receipt, service_key='other-daemon')),
+                   dict(id=6, task_generation=0, torrent_hash=wrong_type, **dict(receipt, client_type='transmission')),
+                   dict(id=7, task_generation=0, torrent_hash=v2, **legacy)]
+        self.qb.torrents_info.return_value = [
+            dict(hash=v2[:40], infohash_v2=v2, added_on=123, name='当前任务'),
+            dict(hash=old, added_on=120, name='旧任务')]
+        names = self.client.history_task_names('qb', targets)
+        self.assertEqual(names, {1: '当前任务', 2: '旧任务'})
+        self.qb.torrents_info.assert_called_once_with(torrent_hashes=sorted([old, v2[:40]]),
+                                                     requests_args={'timeout': 2})
+        self.assertEqual(len(self.qb.mock_calls), 1)
+
+    def test_history_names_isolates_ambiguous_invalid_unsafe_and_missing_candidates(self):
+        good, duplicate, conflict, unsafe, missing, bad_row = [c * 40 for c in 'abcdef']
+        targets = [dict(id=i, task_generation=0, torrent_hash=digest, added_at=123)
+                   for i, digest in enumerate((good, duplicate, conflict, unsafe, missing, bad_row), 1)]
+        targets.extend([dict(id=7, task_generation=0, torrent_hash=good),
+                        dict(id=7, task_generation=1, torrent_hash=missing),
+                        dict(id=8, task_generation=0, torrent_hash='all'), None])
+        self.qb.torrents_info.return_value = [
+            dict(hash=good, name='家庭 👨‍👩‍👧', added_on=123),
+            dict(hash=duplicate, name='first', added_on=123),
+            dict(hash=duplicate, name='second', added_on=123),
+            dict(hash='1' * 40, infohash_v1=conflict, name='wrong identity', added_on=123),
+            dict(hash=unsafe, name='movie https://tracker.test/path?passkey=secret', added_on=123),
+            dict(hash=bad_row, infohash_v2=123, name='malformed', added_on=123), None]
+        self.assertEqual(self.client.history_task_names('qb', targets), {1: '家庭 👨‍👩‍👧'})
+
+    def test_transmission_history_names_requests_minimal_fields_and_propagates_connection_failure(self):
+        v1, v2 = 'a' * 40, 'b' * 64
+        targets = [dict(id=1, task_generation=0, torrent_hash=v1, added_at=123),
+                   dict(id=2, task_generation=0, torrent_hash=v2, added_at=123)]
+        self.tr.get_torrents.return_value = [
+            SimpleNamespace(hash_string=v1, fields={'addedDate': 123, 'name': 'A'}),
+            SimpleNamespace(hash_string=v2[:40], fields={'addedDate': 123, 'name': 'unverified'})]
+        self.assertEqual(self.client.history_task_names('tr', targets), {1: 'A'})
+        self.tr.get_torrents.assert_called_once_with(ids=[v1, v2[:40]], arguments=['hashString', 'name', 'addedDate'],
+                                                    timeout=2)
+        self.assertEqual(len(self.tr.mock_calls), 1)
+        self.tr.get_torrents.side_effect = TimeoutError('private endpoint')
+        with self.assertRaises(RuntimeError) as caught:
+            self.client.history_task_names('tr', targets)
+        self.assertNotIn('private', str(caught.exception))
+
+    def test_history_names_ignores_malformed_reported_hashes_and_keeps_other_results(self):
+        digest, other = 'a' * 40, 'b' * 40
+        targets = [dict(id=1, task_generation=0, torrent_hash=digest),
+                   dict(id=2, task_generation=0, torrent_hash=other)]
+        # A 40-character "v2" declaration cannot establish a v1 identity.
+        self.qb.torrents_info.return_value = [
+            dict(hash=digest, infohash_v2=digest, name='invalid v2'),
+            dict(hash=other, name='OK')]
+        self.assertEqual(self.client.history_task_names('qb', targets), {2: 'OK'})
+
+        class IncompleteTorrent:
+            fields = {}
+
+            @property
+            def hash_string(self):
+                return self.fields['hashString']
+
+        self.tr.get_torrents.return_value = [IncompleteTorrent(),
+                                            SimpleNamespace(hash_string=other, fields={'name': 'OK'})]
+        self.assertEqual(self.client.history_task_names('tr', targets), {2: 'OK'})
+
     def test_preview_binds_the_preexisting_qb_task_the_admin_sees(self):
         digest = 'a' * 40
         evidence = dict(submitted_at='1970-01-01T00:10:00+00:00', started_at='1970-01-01T00:09:55+00:00')

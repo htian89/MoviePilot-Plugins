@@ -109,6 +109,32 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(read_name(item, generation), {'status': 'removed'})
             self.assertEqual(qb.torrents_info.call_count, 3)
 
+    def test_first_name_search_backfills_old_history_and_can_use_offline_snapshot(self):
+        self.plugin.init_plugin({'enabled': False, 'feeds': self.feeds})
+        store = self.plugin._store
+        for index, feed in enumerate(self.plugin._feeds):
+            record = store.prepare(feed, {'title': f'RSS {index}'}, f'https://example.test/{index}.torrent')
+            store.finish(record, feed['downloader'], str(index + 1)*40)
+
+        def resolve(client, targets):
+            if client == 'tr':
+                raise OSError('offline')
+            return {r['id']: '下载器中改过的名称' for r in targets}
+
+        resolver = Mock(side_effect=resolve)
+        self.plugin._monitor.client.history_task_names = resolver
+        result = self.plugin.history(search='改过', page_size=1)
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['items'][0]['title'], 'RSS 0')
+        self.assertEqual(result['items'][0]['task_name'], '下载器中改过的名称')
+        self.assertEqual(resolver.call_count, 2)
+        self.assertEqual(self.plugin.history(search='RSS')['total'], 2)
+        self.assertEqual(resolver.call_count, 2)
+        self.plugin.init_plugin({'enabled': False, 'feeds': []})
+        self.assertEqual(self.plugin.history(search='改过')['total'], 1)
+        with patch.object(self.plugin._monitor, 'refresh_history_names', side_effect=sqlite3.OperationalError('locked')):
+            self.assertEqual(self.plugin.history(search='改过')['total'], 1)
+
     def test_manual_removal_modes_forward_only_stored_identity_and_keep_record_on_failure(self):
         self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
         feed=self.plugin._feeds[0]

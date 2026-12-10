@@ -60,6 +60,14 @@ class CreatedTask(NamedTuple):
     pause_reason: str = ''
     size_check_pending: bool = False
     payload_size: int | None = None
+    task_name: str = ''
+
+
+def safe_task_name(value):
+    """Downloader names can contain signed links, including raw magnet URLs."""
+    if not isinstance(value, str) or re.search(r'\w+://|magnet:\?|[?&][^\s&=]+=|[\x00-\x1f\x7f\ud800-\udfff]', value, re.I):
+        return ''
+    return value.strip()
 
 
 def downloader_service_key(service):
@@ -418,6 +426,7 @@ class HistoryStore:
                 ('favorite_settings', 'TEXT'), ('replay_guard', "TEXT NOT NULL DEFAULT ''"),
                 ('feed_url_hash', "TEXT NOT NULL DEFAULT ''"), ('retry_policy', "TEXT NOT NULL DEFAULT ''"),
                 ('detail_url', "TEXT NOT NULL DEFAULT ''"),
+                ('task_name', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE downloads ADD COLUMN {name} {definition}')
@@ -952,6 +961,8 @@ class HistoryStore:
             pending = db.execute("""SELECT 1 FROM downloads d JOIN size_policies p
                 ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=?""", (identifier,)).fetchone() is not None
         reason = (receipt.pause_reason if receipt else '') or ('已开始下载，等待下载器上报大小' if pending else '')
+        db.execute('UPDATE downloads SET task_name=? WHERE id=?',
+                   (safe_task_name(receipt.task_name) if receipt else '', identifier))
         if receipt is not None:
             added_at, client_type = receipt.added_at, receipt.client_type
             if _rss_number(receipt.payload_size, 0) is not None:
@@ -1130,7 +1141,7 @@ class HistoryStore:
 
     @staticmethod
     def _removal_record(db, record_id, generation, *, require_task=True):
-        record = db.execute("""SELECT d.id,d.kind,d.url_hash,d.torrent_hash,d.downloader,
+        record = db.execute("""SELECT d.id,d.kind,d.url_hash,d.torrent_hash,d.downloader,d.task_name,
             d.task_generation,d.task_removed_at,d.replay_guard,s.submitted_at,
             (s.client_type IS NOT NULL AND s.added_at IS NULL) AS unconfirmed,
             coalesce(s.added_at,d.expiry_added_at,m.added_at) AS added_at,
@@ -1167,7 +1178,31 @@ class HistoryStore:
             if record is None:
                 return None
             return {key: record[key] for key in
-                    ('downloader', 'torrent_hash', 'added_at', 'client_type', 'service_key', 'submitted_at', 'task_removed_at')}
+                    ('id', 'task_generation', 'task_name', 'downloader', 'torrent_hash', 'added_at', 'client_type',
+                     'service_key', 'submitted_at', 'task_removed_at')}
+
+    def history_name_targets(self):
+        with self._connection() as db:
+            rows = db.execute("""SELECT d.id,d.task_generation,d.task_name,d.downloader,d.torrent_hash,s.submitted_at,
+                coalesce(s.added_at,d.expiry_added_at,m.added_at) AS added_at,
+                coalesce(s.client_type,d.expiry_client_type,m.client_type) AS client_type,s.service_key
+                FROM downloads d JOIN rss_submissions s ON s.download_id=d.id
+                LEFT JOIN missing_downloads m ON m.download_id=d.id
+                WHERE d.kind='download' AND d.status='success' AND d.task_removed_at IS NULL
+                ORDER BY d.downloader,d.id""")
+            return [dict(row) for row in rows]
+
+    def save_history_names(self, observations):
+        updates = []
+        for row, value in observations:
+            name = safe_task_name(value)
+            if name and name != row['task_name']:
+                updates.append((name, row['id'], row['task_generation'], row['torrent_hash'], row['downloader'], row['task_name']))
+        if updates:
+            # The record can be renamed, replayed or deleted while the RPC is in flight.
+            with self._connection() as db, db:
+                db.executemany("""UPDATE downloads SET task_name=? WHERE id=? AND task_generation=?
+                    AND torrent_hash=? AND downloader=? AND task_name=? AND task_removed_at IS NULL""", updates)
 
     def removal_target(self, record_id, generation):
         with self._connection() as db:
@@ -1429,6 +1464,8 @@ class HistoryStore:
         clauses, parameters = [], []
         if search:
             fields = ('title', 'url', 'feed_name', 'feed_id', 'torrent_hash', 'downloader', 'category')
+            if history:
+                fields += ('task_name',)
             clauses.append('(' + ' OR '.join(f"instr(lower({col}), lower(?)) > 0" for col in fields) + ')')
             parameters.extend([search] * len(fields))
         if history and status == 'removed':
@@ -1462,7 +1499,7 @@ class HistoryStore:
         with self._connection() as db:
             db.execute('BEGIN')
             total = db.execute('SELECT count(*) FROM submitted_downloads' + where, parameters).fetchone()[0]
-            rows = db.execute("""SELECT id,title,feed_id,feed_name,downloader,save_path,tags,category,
+            rows = db.execute("""SELECT id,title,task_name,feed_id,feed_name,downloader,save_path,tags,category,
                 torrent_hash,kind,status,created_at,updated_at,d.submitted_at,task_generation,task_removed_at,size,seeders,leechers,
                 (r.added_at IS NULL OR coalesce(r.service_key,'')='') AS needs_task_preview,
                 (r.client_type IS NOT NULL AND r.added_at IS NULL) AS task_identity_unconfirmed,
