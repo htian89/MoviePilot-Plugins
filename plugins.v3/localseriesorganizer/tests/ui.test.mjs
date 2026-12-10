@@ -436,3 +436,17 @@ test('title dialog lists each selected source once and retains the published tit
   assert.equal(reviewTitle({...selected[0],name:'基础'}).rename,true)
   assert.equal(reviewTitle({...selected[0],name:' ../题'}).invalid,true)
 })
+
+test('bulk approval uses the previewed number and preserves individual decisions', async () => {
+  const {previewApproval} = await import('../src/organizer.mjs')
+  const row = {rel:'作文/第2段.mp4',status:'conflict',show:'作文',season:0,episode:32,can_accept_current:true,
+    title:'识别标题',decision:{title:'已核实的标题'}}
+  assert.deepEqual(previewApproval(row), {show:'作文',season:0,episode:32,title:'已核实的标题',skip:false,accept:true})
+  assert(!('title' in previewApproval({...row, decision:undefined})))
+  for (const change of [{status:'missing'},{status:'duplicate'},{isStandalone:true},{can_accept_current:false},{episode:0}]) {
+    assert.equal(previewApproval({...row,...change}),null)
+  }
+  for (const pending of [{accept:true,title:'另外的手工标题'}, {skip:true}, {reset:true}]) {
+    assert.equal(previewApproval(row,pending),null)
+  }
+})

@@ -44,6 +44,7 @@ EXPLICIT = re.compile(
 LEADING = re.compile(rf'^\s*(?:(?P<plain>{NUM})(?=$|[.、：:\s_\-—])|'
                      rf'[\[【(（]\s*(?P<bracket>{NUM})\s*[\]】)）])')
 BRACKET = re.compile(rf'[\[【(]\s*({NUM})\s*[\]】)]')
+TITLE_PARAGRAPH = re.compile(rf'[\[【(]\s*{NUM}\s*[\]】)][\s._·:—-]*第\s*({NUM})\s*段\s*$')
 SEASON = re.compile(rf'(?<![a-z0-9])(?:season|s)\s*(\d+)(?![a-z0-9])|第\s*({NUM})\s*季', re.I)
 MULTI = re.compile(r'(?:e\d+\s*[-~至到&+]\s*(?:s\d+e|e)?\d+|e\d+\s*e\d+'
                    rf'|第?{NUM}\s*[-~至到&+]\s*第?{NUM}\s*[讲集课节]|合集|合订|合辑)', re.I)
@@ -154,6 +155,8 @@ def extra_ordinals(text):
         if not ordinary_number(text, first.start(), first.end(), n):
             yield first.start(), first.end(), n, True
     for match in BRACKET.finditer(text):
+        if first and match.end() == first.end():
+            continue
         n = number(match[1])
         if not ordinary_number(text, match.start(), match.end(), n):
             yield match.start(), match.end(), n, False
@@ -171,7 +174,17 @@ def recognize(item):
         matches.append((begin, end, n))
         if leading:
             item.lead = True
-    for begin, end, n in sorted(set(matches)):
+    matches = sorted(set(matches))
+    paragraph = TITLE_PARAGRAPH.search(text)
+    if paragraph and item.lead and len(matches) == 2:
+        _, prefix_end, prefix_number = matches[0]
+        if matches[1][0] == paragraph.start() and text[prefix_end:paragraph.start()].strip(SEP):
+            # “(2)观察（一）第二段”中，首序号与段号相互印证，保留课名里的“（一）”。
+            if prefix_number > 0 and prefix_number == number(paragraph[1]):
+                matches = matches[:1]
+            else:
+                item.problems.append('文件首序号与段号不一致，请核对')
+    for begin, end, n in matches:
         start, stop = offsets[begin], offsets[end - 1] + 1
         item.candidates.append((n, start, stop))
     if not item.candidates:
@@ -1809,6 +1822,8 @@ def plan(task: dict, previous: list[dict], overrides: dict | None = None, reorde
         elif item.blockers or item.problems and not accepted and not (item.pinned and published(prior) and not item.changed):
             reasons = item.blockers + item.problems
             row.update(status='conflict', reason='；'.join(dict.fromkeys(reasons)))
+            if not item.blockers:
+                row['can_accept_current'] = True
         elif published(prior) and prior['dest'] == row['dest'] and not item.changed and prior['rel'] == row['rel']:
             row.update(status='existing', reason='沿用已发布映射')
         elif item.changed and accepted:

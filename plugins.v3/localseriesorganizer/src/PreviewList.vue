@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
-import { actionLabels, aiReviewBlockers, aiReviewFilter, byteSize, canPublish, displayValue, editOverride, executionCounts, groupRows, numbered, previewRows, rowNeedsReview, rowState } from './organizer.mjs'
+import { actionLabels, aiReviewBlockers, aiReviewFilter, byteSize, canPublish, displayValue, editOverride, executionCounts, groupRows, numbered, previewApproval, previewRows, rowNeedsReview, rowState } from './organizer.mjs'
 import AttachmentList from './AttachmentList.vue'
 const props = defineProps({ preview:{type:Object, required:true}, busy:Boolean, ordering:{type:String,default:'rules'} })
 const emit = defineEmits(['scan','execute','poster'])
@@ -15,6 +15,8 @@ const overrides = ref({})
 const reorder = ref(false)
 const editing = ref(null)
 const editError = ref('')
+const selectedRows = ref(new Set())
+const lastBatchCount = ref(0)
 const size = 25
 const seasonKey = (show, number) => JSON.stringify([show, number])
 const rows = computed(() => previewRows(props.preview))
@@ -90,6 +92,37 @@ const groups = computed(() => {
   })
 })
 const totalReady = computed(() => rows.value.filter(r => r.status === 'ready').length)
+const availableApprovals = computed(() => {
+  const choices = new Map()
+  for (const show of groups.value) {
+    for (const season of show.seasons) {
+      for (const row of season.rows) {
+        const choice = previewApproval(row, overrides.value[row.rel], props.preview.overrides?.[row.rel])
+        if (choice) choices.set(row.rel, choice)
+      }
+    }
+  }
+  return choices
+})
+const selectedCount = computed(() => {
+  let count = 0
+  for (const rel of selectedRows.value) if (availableApprovals.value.has(rel)) count++
+  return count
+})
+function selectAll(checked) {
+  selectedRows.value = checked ? new Set(availableApprovals.value.keys()) : new Set()
+}
+function approveSelected() {
+  if (props.busy || editing.value || !selectedCount.value) return
+  const changes = {...overrides.value}
+  for (const rel of selectedRows.value) {
+    const choice = availableApprovals.value.get(rel)
+    if (choice) changes[rel] = choice
+  }
+  lastBatchCount.value = selectedCount.value
+  overrides.value = changes
+  selectedRows.value.clear()
+}
 const canExecutePreview = computed(() => rows.value.some(canPublish) || (!rows.value.length && props.preview.skipped?.downloading > 0))
 const executable = computed(() => {
   const scopes = new Set()
@@ -111,11 +144,13 @@ const dirty = computed(() => reorder.value !== (!retryOnly.value && Boolean(prop
   || JSON.stringify(overrides.value) !== JSON.stringify(props.preview.overrides || {}))
 const skipLabels = {delegated_dirs:'由其他任务整理的目录',downloading:'未下载完成',duplicate:'重复忽略',document:'文档',nonvideo:'非视频',non_video:'非视频',empty_dirs:'无视频目录',empty:'无视频目录', disc:'光盘来源',hidden:'隐藏文件',symlink:'符号链接',unsupported:'不支持的格式',ignored_dirs:'已忽略目录',ignored:'隐藏或特殊文件',probe:'探测失败',manual:'人工跳过'}
 watch(() => props.preview.token, () => {
+  lastBatchCount.value = 0
   overrides.value = JSON.parse(JSON.stringify(props.preview.overrides || {}))
   reorder.value = !retryOnly.value && Boolean(props.preview.reorder)
   editing.value = null
 }, {immediate:true})
 watch([search,category,showFilter,seasonFilter, () => props.preview.token], () => {
+  selectedRows.value.clear()
   pages.value = {}
   const first = groups.value[0]
   openShows.value = new Set(first ? [first.name] : [])
@@ -145,6 +180,7 @@ function beginEdit(row) {
 }
 function clearChoice(row) {
   if (row.status === 'duplicate') return
+  lastBatchCount.value = 0
   if (props.preview.overrides?.[row.rel] || row.decision) overrides.value[row.rel] = {reset:true}
   else delete overrides.value[row.rel]
 }
@@ -156,6 +192,8 @@ function stageEdit() {
     return
   }
   overrides.value[edit.rel] = decision
+  lastBatchCount.value = 0
+  selectedRows.value.delete(edit.rel)
   editing.value = null
 }
 function manualTitleNote(row) {
@@ -221,8 +259,14 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
         <select v-model="category" aria-label="筛选状态"><option value="">全部状态</option><option value="ready">待整理</option><option value="review">待确认 / 冲突</option><option v-if="strictAI" value="ai_unresolved">AI 复核后仍需核对</option><option value="existing">已整理</option><option value="duplicate">重复忽略</option><option value="renamed">目标改名</option><option value="other">其他 / 跳过</option></select>
       </div>
     </div>
+    <div v-if="availableApprovals.size" class="lso-bulk">
+      <label class="lso-check"><input type="checkbox" :checked="selectedCount === availableApprovals.size"
+        :indeterminate="selectedCount > 0 && selectedCount < availableApprovals.size" :disabled="busy || !!editing"
+        @change="selectAll($event.target.checked)"/>全选筛选结果中的可确认项（{{availableApprovals.size}}）</label>
+      <button type="button" class="lso-btn" :disabled="busy || !!editing || !selectedCount" @click="approveSelected">批量允许调整（{{selectedCount}}）</button>
+    </div>
     <div class="lso-recheck"><div><label class="lso-check"><input type="checkbox" v-model="reorder" :disabled="busy || retryOnly" />{{ ordering === 'ai' ? '重新建议隐式季与模糊集序' : '重新按小课排列' }}</label><p v-if="retryOnly">重试模式不会重排已有季集。</p><p v-else-if="reorder">{{ ordering === 'ai' ? 'AI 将重新建议隐式季与模糊集序；明确编号及人工选择优先。重新预览并核对后再执行，重排可能影响播放记录。' : '重排将重新计算已有集号和文件名，可能影响播放记录。' }}</p>
-      <p v-if="editing">正在调整 {{ editing.rel }} <button type="button" class="lso-text" @click="editing=null">放弃本项编辑</button></p><p v-if="dirty" role="status">有待重新预览的修改，重新扫描后可以执行。</p></div>
+      <p v-if="editing">正在调整 {{ editing.rel }} <button type="button" class="lso-text" @click="editing=null">放弃本项编辑</button></p><p v-if="dirty" role="status">{{lastBatchCount ? '刚刚已允许调整 ' + lastBatchCount + ' 项，请重新生成预览。' : '有待重新预览的修改，重新扫描后可以执行。'}}</p></div>
       <button type="button" class="lso-btn" :disabled="busy || editing" @click="scan">{{retryOnly ? '重新生成重试预览' : '重新生成预览'}}</button></div>
     <div v-if="!groups.length" class="lso-empty"><strong>{{ rows.length ? '没有匹配的项目' : retryOnly ? '暂无待重试的候选项目' : '没有可预览的视频或独立资料' }}</strong><p>{{ rows.length ? '请调整关键词或状态筛选。' : retryOnly ? '已成功映射的项目不会出现在此清单；系统过滤项请查看扫描提示。' : '请核对源目录、扩展名和扫描提示。' }}</p></div>
     <section v-for="show in groups" :key="String(show.name)" class="lso-show" :class="{'lso-show-complete':show.complete && !blockerCount(show.name)}">
@@ -251,9 +295,15 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
               <button type="button" class="lso-text" :disabled="busy || dirty || editing || !executable.has(seasonKey(show.name,season.number)) || blockerCount(show.name,season.number) > 0" @click="askExecute(show.name,season.number)">执行整季</button></div>
           </div>
           <div v-if="openSeasons.has(seasonKey(show.name,season.number))">
-            <details v-for="row in pageRows(season,seasonKey(show.name,season.number))" :key="row.rel" class="lso-row" :class="{'lso-standalone-row':row.isStandalone,'lso-duplicate-row':row.status === 'duplicate'}">
+            <div v-for="row in pageRows(season,seasonKey(show.name,season.number))" :key="row.rel" :class="{'lso-pickable-row':row.status === 'conflict' && row.can_accept_current}">
+              <label v-if="row.status === 'conflict' && row.can_accept_current" class="lso-row-check">
+                <input type="checkbox" :aria-label="'选择 ' + row.rel" :checked="selectedRows.has(row.rel)"
+                  :disabled="busy || !!editing || !availableApprovals.has(row.rel)" @change="toggle(selectedRows,row.rel)"/>
+              </label>
+            <details class="lso-row" :class="{'lso-standalone-row':row.isStandalone,'lso-duplicate-row':row.status === 'duplicate'}">
               <summary><span class="lso-code">{{ row.isStandalone ? '独立资料' : numbered(row) }}</span><span class="lso-row-title"><strong>{{ row.title || row.rel }}</strong><small><template v-if="needsAIReview(row)">AI 复核后仍需核对 · </template><template v-else-if="strictAI && row.ai_acknowledged">人工确认已忽略 · </template><template v-else-if="strictAI && row.ai_reviewed">AI 已复核 · </template>{{ row.rel }}</small></span>
-                <span class="lso-badge" :class="[rowState(row).category,{review:needsAIReview(row) || row.status === 'duplicate' && row.duplicate_blocked === true}]">{{ rowState(row).label }}</span><VIcon icon="mdi-chevron-down" size="16"/></summary>
+                <span v-if="row.can_accept_current && row.status === 'conflict' && overrides[row.rel]?.accept && !availableApprovals.has(row.rel)" class="lso-badge">已允许调整 · 待预览</span>
+                <span v-else class="lso-badge" :class="[rowState(row).category,{review:needsAIReview(row) || row.status === 'duplicate' && row.duplicate_blocked === true}]">{{ rowState(row).label }}</span><VIcon icon="mdi-chevron-down" size="16"/></summary>
               <div v-if="row.status === 'duplicate'" class="lso-row-detail">
                 <dl><dt>重复源文件</dt><dd>{{row.rel}}</dd><dt>重复于源文件</dt><dd>{{row.duplicate_of || '—'}}</dd><dt>引用目标路径</dt><dd>{{row.dest || '—'}}</dd><dt>归属季集</dt><dd>{{numbered(row)}}</dd>
                   <dt>登记状态</dt><dd>{{rowState(row).label}}</dd><template v-if="row.duplicate_canonical_status"><dt>原视频状态</dt><dd>{{rowState({status:row.duplicate_canonical_status}).label}}</dd></template><dt>SHA-256</dt><dd>{{row.sha256 || '—'}}</dd><dt>预计写入</dt><dd>{{byteSize(row.estimate_bytes)}}</dd>
@@ -299,10 +349,11 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
                     <small v-if="editing.savedTitle && !editing.title.trim()">留空不会删除已保存的人工标题；如需删除，请取消调整、移除手工选择后重新扫描。</small>
                   </label>
                   <p v-if="editError" class="lso-alert error" role="alert">{{ editError }}</p>
-                  <div class="lso-buttons"><button type="button" class="lso-btn primary" :disabled="busy" @click="stageEdit">暂存调整</button><button type="button" class="lso-text" @click="editing=null">取消调整</button></div>
+                  <div class="lso-buttons"><button type="button" class="lso-btn primary" :disabled="busy" @click="stageEdit">允许调整</button><button type="button" class="lso-text" @click="editing=null">取消调整</button></div>
                 </div>
               </div>
             </details>
+            </div>
             <div v-if="season.rows.length > size" class="lso-pagination">
               <button type="button" class="lso-btn" :disabled="pageOf(seasonKey(show.name,season.number)) <= 1" @click="changePage($event,seasonKey(show.name,season.number),-1)">上一页</button>
               <span>第 {{ pageOf(seasonKey(show.name,season.number)) }} / {{ Math.ceil(season.rows.length/size) }} 页</span>

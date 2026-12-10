@@ -275,6 +275,12 @@ export function editOverride(edit) {
   return {show,season,episode,skip:false,accept:true,...(title ? {title} : {})}
 }
 
+export function previewApproval(row, draft, original) {
+  if (row.status !== 'conflict' || row.can_accept_current !== true || row.isStandalone || row.season == null) return null
+  if (draft && JSON.stringify(draft) !== JSON.stringify(original)) return null
+  return editOverride({show:row.show || '', season:row.season, episode:row.episode, title:row.decision?.title})
+}
+
 export function artworkScope(show, season, confirmed) {
   if (season !== '' && typeof season !== 'number') return null
   const scope = coverRefreshScope(show,season)

@@ -1199,3 +1199,52 @@ def test_textbook_ai_review_does_not_receive_nonadjacent_or_contradictory_class_
     put(task, *files)
     assert all(row['status'] == 'conflict' and '课程顺序待核对：' not in row['reason']
                for row in plan(task)['rows'])
+
+
+def test_bulk_accept_keeps_reviewed_numbers_and_excludes_physical_conflicts(task):
+    names = ['课程/第1课 ' + lesson + '.mp4' for lesson in ('入门', '写作', '进阶')]
+    put(task, *names, '课程/第10课 正常.mp4')
+    rows = by_rel(plan(task))
+    blocked = Path(task['target']) / rows[names[-1]]['dest']
+    blocked.parent.mkdir(parents=True)
+    blocked.write_bytes(b'foreign')
+    rows = by_rel(plan(task))
+    allowed = {key: row for key, row in rows.items() if row.get('can_accept_current')}
+    assert set(allowed) == set(names[:2])
+    choices = {key: dict(show=r['show'], season=r['season'], episode=r['episode'], accept=True)
+               for key, r in allowed.items()}
+    reviewed = by_rel(plan(task, overrides=choices))
+    assert all(reviewed[key]['status'] == 'ready' and reviewed[key]['dest'] == rows[key]['dest'] for key in allowed)
+    assert reviewed[names[-1]]['status'] == 'conflict' and blocked.read_bytes() == b'foreign'
+
+
+def test_course_title_number_and_matching_paragraph_ordinals(task):
+    names = []
+    for lesson, unit in ((2,'一'),(3,'二')):
+        folder = f'课程/写作课/第{lesson}讲 观察（{unit}）'
+        files = [f'{folder}/（{i}）观察（{unit}）第{han}段.mp4' for i, han in enumerate('一二三四', 1)]
+        put(task, *files, f'{folder}/课程导读.mp4')
+        names.extend(files)
+    rows = by_rel(plan(task))
+    assert all(rows[n]['status'] == 'ready' for n in names)
+    assert [rows[n]['original'] for n in names] == [1,2,3,4] * 2
+    assert all(Path(n).stem[3:] in rows[n]['title'] for n in names)
+    assert [rows[n]['episode'] for n in names] == [1,2,3,4,6,7,8,9]
+
+
+@pytest.mark.parametrize('stem', ['(2)观察（一）第三段','(2)观察（一）第二段 Part 1',
+                                  '(2)观察（一）EP03第二段','(2)观察（一）第二段合集',
+                                  '(2)观察（一）第二段 v2'])
+def test_course_paragraph_ambiguity_is_still_reviewed(task, stem):
+    put(task, '课程/写作课/课程说明.mp4', f'课程/写作课/{stem}.mp4')
+    assert by_rel(plan(task))[f'课程/写作课/{stem}.mp4']['status'] == 'conflict'
+
+
+def test_course_paragraph_keeps_title_with_spacing_and_detects_contradictory_label(task):
+    valid = '课程/  （０２） 观察（二十） - 第２段.mp4'
+    wrong = '课程/（一） 观察（一） 第三段.mp4'
+    put(task, valid, wrong, '课程/导读.mp4')
+    rows = by_rel(plan(task))
+    assert rows[valid]['status'] == 'ready' and rows[valid]['original'] == 2
+    assert '观察（二十）' in rows[valid]['title']
+    assert rows[wrong]['status'] == 'conflict' and '段号' in rows[wrong]['reason']
