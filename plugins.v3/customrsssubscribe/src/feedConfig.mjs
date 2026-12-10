@@ -27,18 +27,19 @@ function readFeed(raw, index, legacyId) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('订阅记录格式有误。')
   const {
     id = legacyId, name = `RSS ${index + 1}`, url = '', enabled = true, proxy = false,
-    interval_minutes = 5, max_new_per_refresh = 0, auto_remove_hours = 0, retry_count = 1, retry_interval_minutes = 10,
+    interval_minutes = 5, max_new_per_refresh = 0, auto_remove_hours = 0, remove_missing_content = false, retry_count = 1, retry_interval_minutes = 10,
     whitelist = [], blacklist = [], downloader = '', save_path = '', tags, category = '',
   } = raw
   if (!text(id, '原订阅标识')) throw new Error('无法读取原订阅标识。')
   if (typeof enabled !== 'boolean' || typeof proxy !== 'boolean') throw new Error('订阅开关或代理设置格式有误。')
   if (typeof interval_minutes !== 'number' && typeof interval_minutes !== 'string') throw new Error('刷新周期格式有误。')
   if (!Number.isInteger(max_new_per_refresh) || max_new_per_refresh < 0 || max_new_per_refresh > 10000) throw new Error('单次新增上限格式有误。')
+  if (typeof remove_missing_content !== 'boolean') throw new Error('下载内容删除后的清理开关格式有误。')
   if (!Number.isInteger(auto_remove_hours) || auto_remove_hours < 0 || auto_remove_hours > 87600) throw new Error('自动删种时间必须为 0 至 87600 的整数小时。')
   if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
     id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy, notify: notificationFlag(raw.notify, true),
-    interval_minutes, max_new_per_refresh, auto_remove_hours, retry_count, retry_interval_minutes,
+    interval_minutes, max_new_per_refresh, auto_remove_hours, remove_missing_content, retry_count, retry_interval_minutes,
     whitelist: words(whitelist, '白名单', '\n'), blacklist: words(blacklist, '黑名单', '\n'),
     downloader: text(downloader, '下载器'), save_path: text(save_path, '保存目录'),
     ...(tags == null ? {} : { tags: words(tags, '标签', ',').join(',') }), category: text(category, '分类'),

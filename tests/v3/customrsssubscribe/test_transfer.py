@@ -39,10 +39,10 @@ class TransferTests(unittest.TestCase):
         self.qb._request.assert_called_once()
         self.assertEqual(self.qb._request.call_args.args, ('post', 'torrents', 'delete'))
         self.assertEqual(self.qb._request.call_args.kwargs['data'], {'hashes': digest, 'deleteFiles': 'false'})
-        self.tr.remove_torrent.assert_called_once_with(ids=17, delete_data=False)
+        self.tr.remove_torrent.assert_called_once_with(ids=digest, delete_data=False)
         tr_row.id = 18
         self.assertTrue(self.client.remove_expired('tr', digest, 100, 200, lambda: True, client_type='transmission'))
-        self.tr.remove_torrent.assert_called_with(ids=18, delete_data=False)
+        self.tr.remove_torrent.assert_called_with(ids=digest, delete_data=False)
         self.assertFalse(self.client.remove_expired('tr', digest, 100, 200, lambda: True, client_type='qbittorrent'))
         for state, progress, completed in [('downloading', .5, 200), ('moving', 1, 200),
                                            ('checkingUP', 1, 200), ('stalledUP', 1, 0)]:

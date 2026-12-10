@@ -340,6 +340,9 @@ function backupOriginal() {
                 <VTextField :model-value="feedTags(feed, downloaderType(feed))" @update:model-value="feed.tags = $event ?? ''"
                   v-bind="field" label="标签（选填）" clearable :hint="openQb ? '可修改或清空默认标签，多个标签用英文逗号分隔。' : '多个标签用英文逗号分隔。'"
                   persistent-hint data-field="tags" :error-messages="errors.get(feed.id)?.tags" />
+                <VSwitch v-model="feed.remove_missing_content" color="primary" density="compact" label="下载内容删除后移除任务"
+                  hint="仅跟踪开启后新建并已完成的任务。种子目录或单文件连续两次确认已删除时移除任务，保留历史和收藏。"
+                  persistent-hint data-field="remove_missing_content" />
               </div>
             </fieldset>
             <div class="edit-actions">

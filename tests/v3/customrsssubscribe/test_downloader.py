@@ -96,6 +96,36 @@ class AdapterTests(unittest.TestCase):
     def adapter(self, **kwargs):
         return self.module.DownloaderAdapter(self.helper, **kwargs)
 
+    def test_bookmarks_cache_original_tracker_metadata_and_keep_magnets(self):
+        from unittest.mock import Mock
+        self.qb.torrents_export = Mock(return_value=b'same info, other tracker')
+        source = {'torrent_hash': HASH, 'downloader': 'qb-main', 'url': 'https://example.test/seed',
+                  'feed_url':'https://example.test', 'proxy':False}
+        fetch = Mock(return_value=b'original tracker')
+        provider = self.adapter(fetch_content=fetch, hash_content=lambda b: HASH)
+        self.assertEqual(provider.favorite_metainfo(source), b'original tracker')
+        fetch.side_effect = OSError()
+        self.assertIsNone(provider.favorite_metainfo(source))
+        self.assertIsNone(provider.favorite_metainfo(dict(source, url=URL)))
+        self.qb.torrents_export.assert_not_called()
+
+    def test_favorite_replay_validates_cached_bytes_and_avoids_fetch_for_existing_task(self):
+        from unittest.mock import Mock
+        fetch = Mock(side_effect=AssertionError('unexpected network access'))
+        provider = self.adapter(fetch_content=fetch, hash_content=lambda content: HASH if content == b'right' else 'b'*40)
+        with self.assertRaises(self.module.SubmissionRejected):
+            provider.submit(self.feed, {}, 'https://example.test/x', expected_hash=HASH, metainfo=b'wrong')
+        self.assertFalse(self.qb.added)
+        verified = []
+        result = provider.submit(self.feed, {}, 'https://example.test/x', expected_hash=HASH,
+                                 metainfo=b'right', claim_hash=verified.append)
+        self.assertEqual(result, ('qb-main', HASH))
+        result = provider.submit(self.feed, {}, 'https://example.test/x', expected_hash=HASH, claim_hash=verified.append)
+        self.assertIsInstance(result,self.module.ExistingTask)
+        self.assertEqual(verified, [HASH,HASH])
+        self.assertEqual(len(self.qb.added),1)
+        fetch.assert_not_called()
+
     def test_expiry_receipt_only_for_new_tasks_on_opted_in_feed(self):
         feed = dict(self.feed, auto_remove_hours=24)
         for kind, expected_time in [('qbittorrent', 123), ('transmission', 234)]:

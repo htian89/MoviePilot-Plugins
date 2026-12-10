@@ -67,6 +67,35 @@ class PluginTests(unittest.TestCase):
             time.sleep(.005)
         self.assertEqual(self.plugin.post_message.call_count, count)
 
+    def test_favorite_routes_remain_admin_only_and_survive_history_deletion(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        paths = {r['path']: r for r in self.plugin.get_api()}
+        for path, method in [('/history/{record_id}/favorite','PUT'), ('/favorites','GET'),
+                             ('/favorites/{favorite_id}','DELETE'), ('/favorites/{favorite_id}/redownload','POST')]:
+            self.assertEqual((paths[path]['auth'], paths[path]['methods']), ('bear', [method]))
+        feed = self.plugin._feeds[0]
+        url = 'magnet:?xt=urn:btih:' + 'd'*40
+        store = self.plugin._store
+        row = store.prepare(feed, {'title':'A saved film'}, url)
+        store.finish(row, 'qb', 'd'*40)
+        with patch.object(self.plugin_module.DownloaderAdapter, 'favorite_metainfo', return_value=b'fixture'):
+            saved = self.plugin.add_favorite(row)
+        fid = saved['favorite_id']
+        self.assertEqual(self.plugin.history(kind='download')['items'][0]['favorite_id'], fid)
+        self.plugin.delete_history(row)
+        self.assertEqual(self.plugin.favorites(search='film', feed_id='first')['total'], 1)
+        class Provider:
+            def submit(_, snapshot, item, url, *, expected_hash, metainfo, claim_hash):
+                self.assertEqual(metainfo, b'fixture')
+                self.assertEqual(expected_hash,'d'*40)
+                claim_hash(expected_hash)
+                return 'qb', expected_hash
+        with patch.object(self.plugin_module, 'DownloaderAdapter', return_value=Provider()):
+            self.assertTrue(self.plugin.redownload_favorite(fid)['success'])
+        self.assertTrue(self.plugin.delete_favorite(fid)['success'])
+        self.assertEqual(self.plugin.favorites()['total'],0)
+        self.assertEqual(store.query()['total'],1)
+
     def test_refresh_limit_blocks_whole_batch_and_notifies_once_until_recovered(self):
         config = {'enabled': True, 'notify': True, 'feeds': [dict(self.feeds[0], max_new_per_refresh=10)]}
         entries = [{'title': f'Item {i}', 'link': f'https://example.test/torrent/{i}'} for i in range(20)]

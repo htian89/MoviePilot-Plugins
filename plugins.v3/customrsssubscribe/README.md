@@ -18,6 +18,7 @@
 | 过滤规则 | 包含词任一匹配即入选，排除词优先。按字面匹配标题及去除 HTML 后的简介，忽略大小写。 |
 | 下载设置 | 选择 MoviePilot 中已启用的下载器实例，保存目录、标签和分类均为选填。填写目录时使用 MoviePilot 侧的绝对路径，提交时按该实例的路径映射转换。 |
 | 下载完成后自动删种 | 每条订阅单独填写保留小时数，默认 0（关闭）。例如填 72，下载器报告完成 72 小时后，插件在下一次分钟检查时移除任务，保留下载文件。 |
+| 下载内容删除后移除任务 | 每条订阅单独开启，默认关闭。下载完成后，插件先核实该种子的独立目录或单个文件存在，再跟踪删除。 |
 | 单次新增上限 | 在「下载设置」中填写。新建订阅默认 10 条，旧订阅默认为 0（不限）。 |
 | 失败重试 | 填写最多额外重试次数和两次尝试之间的分钟数。默认重试 1 次，间隔 10 分钟。 |
 
@@ -80,15 +81,28 @@
 
 正在提交或恢复的任务请等本次操作结束后再删除。对中断或结果待确认的记录，请先到下载器核对实际任务。历史包含完整签名链接，仅管理员可访问。
 
+## 下载内容删除后的处理
+
+在订阅的「下载设置」中开启「下载内容删除后移除任务」。对于开启后由该订阅新建、且已完成下载的任务，插件每分钟检查下载器实际保存的位置。多文件种子检查整部种子的独立目录，单文件种子检查文件本身。首次需要在 MoviePilot 能访问的本地路径中核对下载内容。检测到目标消失后，间隔至少一分钟再次确认，并在移除前复核任务身份和路径。挂载或父目录不可用、路径映射无法验证、任务正在移动或校验时会跳过。保留下载历史、收藏和去重记录。
+
+## 收藏和重新下载
+
+在详情页的下载记录旁点击「收藏」。收藏会保存当时的下载器、目录、分类及标签。删除历史、移除下载任务或条目从 RSS 消失后，仍可在「收藏」中手动重新下载。插件优先保留哈希匹配的种子文件，无法缓存时沿用原始下载链接；链接已过期且无种子副本时会提示失败。重新下载会核对种子哈希，下载器中已存在相同任务时沿用原任务。取消收藏只移除该收藏。
+
 ## 查询历史
 
-在插件详情页按关键词、订阅和状态查询，支持翻页。展开记录可查看目录、分类、标签及种子哈希。搜索覆盖标题、完整链接和 RSS 名称。
+在「运行历史」或「收藏」输入关键词，可匹配标题、链接、订阅、哈希、下载器或分类，并与订阅和状态筛选叠加。「运行历史」还能按下载、RSS 读取和下载器任务记录筛选。
 
 也可使用 MoviePilot 的管理员 JWT 或 `X-API-KEY` 请求头访问：
 
 ```text
 GET /api/v1/plugin/CustomRssSubscribe/history?search=1080p&status=success&page=1&page_size=50
 GET /api/v1/plugin/CustomRssSubscribe/history?feed_id=tv&page=2&page_size=25
+GET /api/v1/plugin/CustomRssSubscribe/history?status=removed&kind=download
+PUT /api/v1/plugin/CustomRssSubscribe/history/{record_id}/favorite
+GET /api/v1/plugin/CustomRssSubscribe/favorites
+POST /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}/redownload
+DELETE /api/v1/plugin/CustomRssSubscribe/favorites/{favorite_id}
 DELETE /api/v1/plugin/CustomRssSubscribe/history/{record_id}
 POST /api/v1/plugin/CustomRssSubscribe/preview
 POST /api/v1/plugin/CustomRssSubscribe/run?feed_id=tv

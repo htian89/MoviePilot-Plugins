@@ -65,7 +65,7 @@ class TransferClient:
     def __init__(self, service_helper):
         self.services = service_helper
 
-    def _lookup(self, downloader, requested, *, statistics=False, expiry=False):
+    def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -89,6 +89,8 @@ class TransferClient:
                           else ['hashString', 'status', 'error', 'percentDone'])
                 if expiry:
                     fields.extend(['addedDate', 'doneDate'])
+                if content:
+                    fields.extend(['addedDate', 'downloadDir', 'name'])
                 options = {'timeout': 2} if statistics else {}
                 rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
@@ -110,14 +112,14 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    if expiry:
+                    if expiry or content:
                         info = row
                     elif statistics:
                         info = _statistics(kind, row)
                     else:
                         info = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
                     matched[identity] = task_hash, info
-            return kind, client, matched
+            return service, client, matched
         except Exception:
             raise RuntimeError('无法读取下载器任务状态，请检查下载器连接') from None
 
@@ -142,7 +144,7 @@ class TransferClient:
 
     def expiry_states(self, downloader, tasks, cutoff):
         """Compare the recorded birth time with exact hashes returned by the original downloader."""
-        kind, _, matched = self._lookup(downloader, tasks, expiry=True)
+        service, _, matched = self._lookup(downloader, tasks, expiry=True)
         states = {}
         for digest, (added, client_type) in tasks.items():
             if digest not in matched:
@@ -150,29 +152,58 @@ class TransferClient:
                 continue
             _, row = matched[digest]
             if row is not None:
-                states[digest] = self._expiry_state(kind, row, added, cutoff, client_type)
+                states[digest] = self._expiry_state(service.type, row, added, cutoff, client_type)
         return states
 
     def remove_expired(self, downloader, digest, added, cutoff, current, *, client_type):
-        kind, client, matched = self._lookup(downloader, [digest], expiry=True)
+        service, client, matched = self._lookup(downloader, [digest], expiry=True)
         task_hash, row = matched.get(digest, (None, None))
-        if row is None or self._expiry_state(kind, row, added, cutoff, client_type) != 'due' or not current():
+        if row is None or self._expiry_state(service.type, row, added, cutoff, client_type) != 'due' or not current():
             return False
+        self._remove(service.type, client, task_hash)
+        return True
+
+    @staticmethod
+    def _remove(kind, client, task_hash):
         if kind == 'qbittorrent':
             reply = client._request('post', 'torrents', 'delete', data={'hashes': task_hash, 'deleteFiles': 'false'},
                                     requests_args={'allow_redirects': False})
             if reply.status_code != 200 or reply.text.strip().lower() not in ('', 'ok.', 'ok'):
                 raise RuntimeError('qBittorrent 未确认移除任务')
         else:
-            client.remove_torrent(ids=row.id, delete_data=False)
+            client.remove_torrent(ids=task_hash, delete_data=False)
+
+    def _content_observations(self, downloader, tasks):
+        from .missing_content import observe_content
+        service, client, matched = self._lookup(downloader, tasks, content=True)
+        for digest, (added, kind, baseline) in tasks.items():
+            task_hash, row = matched.get(digest, (None, None))
+            if digest not in matched:
+                observation = ('detached', None)
+            elif row is None:
+                observation = ('unknown', None)
+            else:
+                observation = observe_content(service, client, task_hash, row, digest, added, kind, baseline)
+            yield digest, observation, client, task_hash, row
+
+    def content_states(self, downloader, tasks):
+        """Observe original tasks in one daemon lookup and return evidence for persistence."""
+        return {digest: observation for digest, observation, *_ in self._content_observations(downloader, tasks)}
+
+    def remove_missing(self, downloader, digest, added, baseline, current, *, client_type):
+        tasks = {digest: (added, client_type, baseline)}
+        _, observation, client, task_hash, _ = next(self._content_observations(downloader, tasks))
+        if not baseline or observation != ('missing', baseline) or not current():
+            return False
+        self._remove(client_type, client, task_hash)
         return True
 
     def statistics(self, downloader, torrent_hash, *, on_partial=None):
-        kind, client, matched = self._lookup(downloader, [torrent_hash], statistics=True)
+        service, client, matched = self._lookup(downloader, [torrent_hash], statistics=True)
         task_hash, stats = matched.get(torrent_hash.lower(), (None, None))
         if not task_hash or stats is None:
             return {}
-        if kind != 'qbittorrent':
+        if service.type != 'qbittorrent':
             return stats
         # The torrent summary may show 0/0 before the tracker has replied.
         missing = {key: field for key, field in (('seeders', 'num_seeds'), ('leechers', 'num_leeches'))
@@ -208,14 +239,14 @@ class TransferClient:
         return observations
 
     def recover(self, downloader, torrent_hash, *, current=lambda: True):
-        kind, client, matched = self._lookup(downloader, [torrent_hash])
+        service, client, matched = self._lookup(downloader, [torrent_hash])
         task_hash, state = matched.get(str(torrent_hash).lower(), (None, _MISSING))
         if not state or state[0] != 'error':
             raise RuntimeError('未找到完整哈希匹配且仍然出错的任务')
         if not current():
             return
         try:
-            if kind == 'qbittorrent':
+            if service.type == 'qbittorrent':
                 # The public recheck method retries ambiguous POST failures.
                 reply = client._request('post', 'torrents', 'recheck', data={'hashes': task_hash},
                                         requests_args={'allow_redirects': False})

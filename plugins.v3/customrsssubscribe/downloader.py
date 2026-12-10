@@ -90,13 +90,17 @@ def _same_path(actual, wanted):
     return bool(actual) and posixpath.normpath(str(actual)) == posixpath.normpath(str(wanted))
 
 
+def _tracks_cleanup(feed):
+    return feed.get('auto_remove_hours') or feed.get('remove_missing_content')
+
+
 class DownloaderAdapter:
     def __init__(self, service_helper, fetch_content=None, hash_content=None):
         self.services = service_helper
         self.fetch_content = fetch_content
         self.hash_content = hash_content or _torrent_hash
 
-    def submit(self, feed, item, url, *, claim_hash=None):
+    def submit(self, feed, item, url, *, claim_hash=None, expected_hash=None, metainfo=None):
         try:
             service = self.services.get_service(name=feed['downloader'])
             if not service or not service.config or not service.config.enabled:
@@ -111,6 +115,22 @@ class DownloaderAdapter:
             raise SubmissionRejected.known('无法读取所选下载器，未提交下载请求') from None
         if client is None:
             raise SubmissionRejected.known('所选下载器未连接，未提交下载请求')
+        if expected_hash is not None:
+            if not isinstance(expected_hash, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', expected_hash):
+                raise SubmissionRejected.known('收藏缺少有效的种子哈希')
+            try:
+                if service.type == 'qbittorrent':
+                    row = self._find_qb(client, expected_hash)
+                    aliases = {str(row.get(k, '')).lower() for k in ('hash', 'infohash_v1', 'infohash_v2')} if row else set()
+                else:
+                    row = self._find_tr(client, expected_hash)
+                    aliases = {row.hash_string.lower()} if row else set()
+            except Exception:
+                raise SubmissionRejected.known('无法核对下载器已有任务，请稍后再试') from None
+            if expected_hash in aliases:
+                if claim_hash:
+                    claim_hash(expected_hash)
+                return ExistingTask(service.name, expected_hash)
         mapped = ''
         if feed.get('save_path'):
             try:
@@ -120,7 +140,11 @@ class DownloaderAdapter:
             if not mapped:
                 raise SubmissionRejected.known('下载目录映射失败，请检查下载器的路径映射配置')
         try:
-            if urlsplit(url).scheme.lower() == 'magnet':
+            if metainfo is not None:
+                if not isinstance(metainfo, bytes) or not 0 < len(metainfo) <= 20 * 1024 * 1024:
+                    raise SubmissionRejected.known('收藏的种子文件无效')
+                content = metainfo
+            elif urlsplit(url).scheme.lower() == 'magnet':
                 content = 'magnet:' + url.split(':', 1)[1]
             elif self.fetch_content is None:
                 content = _fetch_content(url, feed.get('proxy', False), feed.get('url'))
@@ -137,6 +161,8 @@ class DownloaderAdapter:
         if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?', identity):
             raise SubmissionRejected.known('无法解析种子哈希，请检查种子内容或磁力链接')
         torrent_hash = identity.lower()
+        if expected_hash is not None and expected_hash != torrent_hash:
+            raise SubmissionRejected.known('种子哈希与收藏不一致，未提交下载请求')
         if claim_hash is not None:
             claim_hash(torrent_hash)
         if service.type == 'qbittorrent':
@@ -145,9 +171,45 @@ class DownloaderAdapter:
             task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped))
         if not added:
             return ExistingTask(service.name, task_id)
-        if feed.get('auto_remove_hours') and type(added_at) is int and added_at > 0:
+        if _tracks_cleanup(feed) and type(added_at) is int and added_at > 0:
             return CreatedTask(service.name, task_id, added_at, service.type)
         return service.name, task_id
+
+    def check_absent(self, downloader, digest):
+        """An explicit replay must also honor known owners on other downloaders."""
+        try:
+            service = self.services.get_service(name=downloader)
+            if not service or service.name != downloader or not service.config.enabled:
+                raise ValueError
+            if service.type == 'qbittorrent':
+                existing = self._find_qb(service.instance.qbc, digest)
+            elif service.type == 'transmission':
+                existing = self._find_tr(service.instance.trc, digest)
+            else:
+                raise ValueError
+        except Exception:
+            raise SubmissionRejected.known('无法核对其他下载器中的相同种子，请检查连接后再试') from None
+        if existing is not None:
+            raise SubmissionRejected.known('另一个下载器仍有相同种子的任务，已跳过重新下载')
+
+    def favorite_metainfo(self, favorite):
+        """Keep a verified local .torrent when available, so a signed enclosure may expire."""
+        digest = favorite['torrent_hash']
+        url = favorite['url']
+        if not digest:
+            return None
+        # Tracker credentials and web seeds live outside the hashed info dictionary.
+        # Preserve the original enclosure or magnet even if another source shares its hash.
+        if urlsplit(url).scheme.lower() not in ('https', 'http'):
+            return None
+        try:
+            content = (self.fetch_content(url, favorite['proxy']) if self.fetch_content
+                       else _fetch_content(url, favorite['proxy'], favorite['feed_url']))
+            if isinstance(content, bytes) and 0 < len(content) <= 20 * 1024 * 1024 and self.hash_content(content) == digest:
+                return content
+        except Exception:
+            pass
+        return None
 
     @staticmethod
     def _find_qb(client, torrent_hash):
@@ -166,7 +228,7 @@ class DownloaderAdapter:
         if existing:
             return str(existing.get('hash') or torrent_hash), False, None
 
-        marker = 'MP-RSS-' + uuid4().hex if feed.get('auto_remove_hours') else ''
+        marker = 'MP-RSS-' + uuid4().hex if _tracks_cleanup(feed) else ''
         try:
             return self._qb_add(client, feed, content, torrent_hash, mapped, marker)
         finally:
@@ -327,7 +389,7 @@ class DownloaderAdapter:
         except Exception:
             raise RuntimeError('任务已添加，但目录或标签未能确认，请人工确认') from None
         added_at = getattr(row, 'fields', {}).get('addedDate')
-        if feed.get('auto_remove_hours') and type(added_at) is int and added_at > 0:
+        if _tracks_cleanup(feed) and type(added_at) is int and added_at > 0:
             # Transmission can renumber IDs when it restarts. Use its original
             # numeric ID to establish the incarnation across the timestamp tick.
             time.sleep(1.05)

@@ -45,6 +45,72 @@ class TransferMonitorTests(unittest.TestCase):
         with self.store._connection() as db:
             db.execute("UPDATE downloads SET next_retry_at='2000-01-01T00:00:00+00:00' WHERE kind='transfer'")
 
+    def test_missing_payload_requires_a_positive_baseline_two_scans_and_current_policy(self):
+        from unittest.mock import Mock
+        from _rss_monitor_test.engine import CreatedTask, RssEngine, parse_feeds
+        feed, = parse_feeds([dict(self.feed, remove_missing_content=True)])
+        self.assertTrue(feed['remove_missing_content'])
+        self.monitor.configure([feed])
+        digest = 'b' * 40
+        url = 'https://example.test/owned'
+        engine = RssEngine(self.store, lambda f: [{'title': 'owned', 'enclosure': url}],
+                           lambda *args: CreatedTask('Qb', digest, 100, 'qbittorrent'))
+        self.assertEqual(engine.refresh(feed)['downloaded'], 1)
+        observation = ('missing', None)
+        self.client.content_states = Mock(side_effect=lambda n, tasks: {digest: observation})
+        self.client.remove_missing = Mock(return_value=True)
+        def observe(now):
+            self.monitor.clean_missing(feed, now=now)
+        observe(10)
+        observation = ('present', 'verified')
+        observe(70)
+        observation = ('missing', 'verified')
+        observe(130)
+        observation = ('unknown', None)
+        observe(190)
+        observation = ('missing', 'verified')
+        observe(250)
+        observe(251)
+        self.client.remove_missing.assert_not_called()
+        self.monitor.configure([dict(feed, remove_missing_content=False)])
+        observe(315)
+        self.client.remove_missing.assert_not_called()
+        self.monitor.configure([feed])
+        observe(400)
+        observe(465)
+        self.client.remove_missing.assert_called_once()
+        observe(530)
+        self.client.remove_missing.assert_called_once()
+        record = next(r for r in self.store.query()['items'] if r['title']=='owned')
+        self.assertEqual(record['status'], 'success')
+        self.assertIn('移除', record['message'])
+        self.assertEqual(self.store.query(status='removed')['items'][0]['id'], record['id'])
+        self.assertEqual(engine.refresh(feed)['duplicate'], 1)
+
+    def test_lost_cleanup_response_keeps_history_and_records_uncertainty(self):
+        from _rss_monitor_test.engine import CreatedTask, RssEngine
+        digest = 'c' * 40
+        feed = dict(self.feed, remove_missing_content=True)
+        self.monitor.configure([feed])
+        engine = RssEngine(self.store, lambda f: [{'title': 'lost reply', 'enclosure':'https://example.test/lost'}],
+                           lambda *args: CreatedTask('Qb', digest, 123, 'qbittorrent'))
+        engine.refresh(feed)
+        states = iter([('present','baseline'),('missing','baseline'),('missing','baseline'),('detached',None)])
+        self.client.content_states = lambda *args: {digest: next(states)}
+        def lost(name, digest, added, baseline, authorize, **kwargs):
+            self.assertTrue(authorize())
+            raise TimeoutError()
+        self.client.remove_missing = lost
+        for when in [100,160]:
+            self.monitor.clean_missing(feed, now=when)
+        with self.assertRaises(RuntimeError):
+            self.monitor.clean_missing(feed, now=220)
+        self.monitor.clean_missing(feed, now=280)
+        record = next(r for r in self.store.query()['items'] if r['title']=='lost reply')
+        self.assertIn('自动移除结果待确认',record['message'])
+        self.assertIsNone(record['task_removed_at'])
+        self.assertEqual(engine.refresh(feed)['duplicate'],1)
+
     def test_expiry_keeps_dedup_and_skips_legacy_foreign_and_disabled_tasks(self):
         from unittest.mock import Mock
         from _rss_monitor_test.engine import CreatedTask, RssEngine, parse_feeds

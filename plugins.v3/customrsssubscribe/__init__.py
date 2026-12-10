@@ -12,7 +12,7 @@ from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
 
 from .downloader import DownloaderAdapter
-from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, parse_feeds
+from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, _digest, parse_feeds
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
 from .swarm_notifications import SwarmNotifications
@@ -24,7 +24,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.8.0'
+    plugin_version = '1.9.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -217,6 +217,8 @@ class CustomRssSubscribe(_PluginBase):
             if not feed['enabled']:
                 continue
             phases = retry_and_scan if feed['retry_count'] else (scan,)
+            if feed.get('remove_missing_content'):
+                phases += (('下载内容检查', lambda f: monitor.clean_missing(f, current=current)),)
             if feed.get('auto_remove_hours'):
                 phases += (('自动删种检查', lambda f: monitor.expire(f, current=current)),)
             for label, action in phases:
@@ -285,6 +287,14 @@ class CustomRssSubscribe(_PluginBase):
              'summary': '按关键词、状态和RSS查询自动下载历史', 'auth': 'bear'},
             {'path': '/history/{record_id}', 'endpoint': self.delete_history, 'methods': ['DELETE'],
              'summary': '删除历史和对应的去重记录', 'auth': 'bear'},
+            {'path': '/history/{record_id}/favorite', 'endpoint': self.add_favorite, 'methods': ['PUT'],
+             'summary': '收藏下载记录', 'auth': 'bear'},
+            {'path': '/favorites', 'endpoint': self.favorites, 'methods': ['GET'],
+             'summary': '搜索和筛选收藏', 'auth': 'bear'},
+            {'path': '/favorites/{favorite_id}', 'endpoint': self.delete_favorite, 'methods': ['DELETE'],
+             'summary': '取消收藏', 'auth': 'bear'},
+            {'path': '/favorites/{favorite_id}/redownload', 'endpoint': self.redownload_favorite, 'methods': ['POST'],
+             'summary': '从收藏手动重新下载', 'auth': 'bear'},
             {'path': '/history-options', 'endpoint': self.history_options, 'methods': ['GET'],
              'summary': '查询可筛选的订阅及历史页初始条件', 'auth': 'bear'},
             {'path': '/run', 'endpoint': self.run, 'methods': ['POST'],
@@ -319,6 +329,87 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=503, detail='无法删除记录，请检查历史数据库后再试') from None
         return {'success': True, 'deleted': deleted}
 
+    def _favorite_store(self, identifier=None):
+        if identifier is not None and (type(identifier) is not int or not 1 <= identifier <= 2**63 - 1):
+            raise HTTPException(status_code=400, detail='记录编号无效')
+        if self._store is None:
+            raise HTTPException(status_code=503, detail='历史数据库不可用')
+        return self._store
+
+    def add_favorite(self, record_id: int, _user: Any = Depends(get_current_active_superuser)):
+        store = self._favorite_store(record_id)
+        try:
+            saved = store.add_favorite(record_id, self._feeds)
+            item = store.get_favorite(saved['id'])
+            if item and not item.get('metainfo') and item.get('torrent_hash'):
+                content = DownloaderAdapter(DownloaderHelper()).favorite_metainfo(item)
+                if content:
+                    store.save_metainfo(saved['id'], item['torrent_hash'], content)
+            return {'success': True, 'favorite_id': saved['id']}
+        except KeyError:
+            raise HTTPException(status_code=404, detail='下载记录不存在') from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail='收藏暂时不可用，请稍后重试') from None
+
+    def delete_favorite(self, favorite_id: int, _user: Any = Depends(get_current_active_superuser)):
+        store = self._favorite_store(favorite_id)
+        try:
+            store.delete_favorite(favorite_id)
+        except HistoryBusy:
+            raise HTTPException(status_code=409, detail='正在重新下载，请稍后取消收藏') from None
+        return {'success': True}
+
+    def favorites(self, search: str = '', status: str = '', feed_id: str = '',
+                  page: int = 1, page_size: int = 50, _user: Any = Depends(get_current_active_superuser)):
+        store = self._favorite_store()
+        try:
+            return store.query_favorites(search=search, status=status, feed_id=feed_id, page=page, page_size=page_size)
+        except ValueError:
+            raise HTTPException(status_code=400, detail='收藏查询条件无效') from None
+
+    def redownload_favorite(self, favorite_id: int, _user: Any = Depends(get_current_active_superuser)):
+        store = self._favorite_store(favorite_id)
+        generation = self._generation
+        if not self._enabled or self._stopped or self._error:
+            raise HTTPException(status_code=409, detail='请先启用插件并检查订阅配置')
+
+        def submit(item, verify_hash):
+            adapter = DownloaderAdapter(DownloaderHelper())
+            def verify(digest):
+                if self._stopped or generation != self._generation:
+                    raise SubmissionRejected.known('配置已变更，请重新操作')
+                others = item.get('other_downloaders', ())
+                for downloader in others:
+                    adapter.check_absent(downloader, digest)
+                if self._stopped or generation != self._generation:
+                    raise SubmissionRejected.known('配置已变更，请重新操作')
+                verify_hash(digest, absent_downloaders=others)
+
+            snapshot = {key: item[key] for key in ('downloader', 'tags', 'category', 'save_path', 'proxy')}
+            snapshot['url'] = item['feed_url']
+            feed = next((f for f in self._feeds if f['id'] == item['feed_id'] and f['enabled']
+                         and _digest(f['url']) == item['feed_url_hash']), None)
+            if feed:
+                snapshot.update(auto_remove_hours=feed['auto_remove_hours'], remove_missing_content=feed['remove_missing_content'])
+            return adapter.submit(snapshot, {'title': item['title']}, item['url'],
+                    claim_hash=verify, expected_hash=item['torrent_hash'], metainfo=item.get('metainfo'))
+
+        try:
+            result = store.redownload_favorite(favorite_id, submit)
+        except HistoryBusy as error:
+            raise HTTPException(status_code=409, detail=str(error) or '相关下载正在处理中，请稍后再试') from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail='收藏不存在') from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        except (sqlite3.Error, OSError):
+            raise HTTPException(status_code=503, detail='无法确认下载结果，请先核对下载器') from None
+        if not result['success']:
+            raise HTTPException(status_code=409 if result['status'] == 'uncertain' else 502, detail=result['message'])
+        return result
+
     def categories(self, downloader: str, _user: Any = Depends(get_current_active_superuser)):
         try:
             service = DownloaderHelper().get_service(name=downloader, type_filter='qbittorrent')
@@ -332,13 +423,13 @@ class CustomRssSubscribe(_PluginBase):
             raise HTTPException(status_code=502, detail='无法读取 qBittorrent 分类') from None
 
     def history(self, search: str = '', status: str = '', feed_id: str = '',
-                page: int = 1, page_size: int = 50,
+                page: int = 1, page_size: int = 50, kind: str = '',
                 _user: Any = Depends(get_current_active_superuser)):
         if self._store is None:
             return {'items': [], 'total': 0, 'page': 1, 'page_size': 50,
                     'error': '历史数据库不可用'}
         try:
-            return self._store.query(search=search, status=status, feed_id=feed_id,
+            return self._store.query(search=search, status=status, feed_id=feed_id, kind=kind,
                                      page=page, page_size=page_size)
         except ValueError:
             raise HTTPException(status_code=400, detail='历史查询参数无效，请检查状态、页码及每页数量')
