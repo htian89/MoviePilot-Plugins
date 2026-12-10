@@ -165,9 +165,10 @@ def _scope(task, target):
 
 
 class _Store:
-    def __init__(self, conn, scope, root, target, source=None, duplicate_scope="season"):
+    def __init__(self, conn, scope, root, target, source=None, duplicate_scope="season", title_uids=None):
         self.conn, self.scope, self.root, self.target = conn, scope, root, target
         self.source = str(source) if source is not None else ""
+        self.title_uids = title_uids or {}
         self.duplicate_scope = duplicate_scope
         self.objects = {(kind, name): json.loads(data) for kind, name, data in conn.execute(
             "SELECT kind,name,data FROM series_objects WHERE scope=?", (scope,))}
@@ -276,7 +277,8 @@ def _session(db, task):
     with _locks(db, task, target), _directory(target, create=True) as root:
         with closing(sqlite3.connect(db, timeout=10)) as conn:
             conn.executescript(_SCHEMA)
-            store = _Store(conn, _scope(task, target), root, target, source, task.get("duplicate_scope", "season"))
+            store = _Store(conn, _scope(task, target), root, target, source, task.get("duplicate_scope", "season"),
+                           task.get("_title_uids"))
             _recover(store)
             yield store
 
@@ -665,11 +667,15 @@ def _pin_for(store, row):
         raise ValueError("预览引用的来源身份已改变")
     if not old and old_rel != rel:
         raise ValueError("更名前的来源映射已改变")
-    return uid or uuid.uuid4().hex, old
+    return uid or store.title_uids.get(rel) or uuid.uuid4().hex, old
 
 
 def _stage_owned(tx, path, meta, stage, cancelled):
-    with _directory(path.parent, start=tx.store.root) as parent, _open_file(parent, path.name) as stream:
+    _stage_owned_from(tx.store.root, tx, path, meta, stage, cancelled)
+
+
+def _stage_owned_from(root, tx, path, meta, stage, cancelled):
+    with _directory(path.parent, start=root) as parent, _open_file(parent, path.name) as stream:
         if _signature(os.fstat(stream.fileno())) != meta["sig"]:
             raise ValueError(f"已发布文件在重排前改变：{path}")
         _link_or_copy(stream.fileno(), parent, path.name, tx, stage, "link_copy", cancelled)
@@ -1738,7 +1744,8 @@ def publish(db: Path, task: dict, rows: list[dict], run_id: str, on_progress, ca
                     installed = tx.prepared_count if durable else 0
                     try:
                         _recover(store)
-                        store = _Store(store.conn, store.scope, store.root, store.target, store.source, store.duplicate_scope)
+                        store = _Store(store.conn, store.scope, store.root, store.target, store.source,
+                                       store.duplicate_scope, store.title_uids)
                         if durable and season_reorder:
                             _verify_committed_group(store, tx.work)
                     except (OSError, ValueError, RuntimeError, sqlite3.Error) as recovery:
@@ -1923,7 +1930,17 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
                                        and after is None for kind, key, before, after in changes)
                 promoted_source = any(kind == "duplicate" and before and after is None for kind, _, before, after in changes)
                 moved_pin = any(kind == "pin" and before and after for kind, _, before, after in changes)
-                if moved_attachment or promoted_source or moved_pin:
+                directory_change = next((after for kind, _, _, after in changes if kind == "directory_title"), None)
+                if directory_change:
+                    recorded = {(kind, key) for kind, key, _, _ in changes}
+                    for (kind, key), row in store.objects.items():
+                        if kind in ("pin", "duplicate") or kind == "file" and row["kind"] == "standalone":
+                            first, sep, _ = row["rel"].partition("/")
+                            if ((first if sep else "") == directory_change["directory"]
+                                    and row.get("source_root") in (None, "", directory_change["source_root"])
+                                    and (kind, key) not in recorded):
+                                raise ValueError("改名后有新增的整理记录，请先撤销后续批次")
+                if moved_attachment or promoted_source or moved_pin or directory_change:
                     for kind, key, before, after in journal["changes"]:
                         if store.objects.get((kind, key)) != after:
                             raise ValueError(f"映射在发布后已改变，保留整批：{key}")
@@ -1937,7 +1954,7 @@ def rollback(db: Path, task: dict, run_id: str) -> dict:
                                 raise ValueError(f"副本登记受后续批次影响，请先核对或回滚后续变更：{key}")
                             skipped += 1
                             continue
-                        if kind in ("pin", "duplicate"):
+                        if kind in ("pin", "duplicate", "directory_title"):
                             tx.change(kind, key, before)
                             continue
                         path = Path(key)

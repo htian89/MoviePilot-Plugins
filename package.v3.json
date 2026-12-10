@@ -3,7 +3,7 @@
     "name": "通用视频剧集整理",
     "description": "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。",
     "labels": "媒体库,整理,Emby",
-    "version": "1.9.4",
+    "version": "1.10.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/localseriesorganizer/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": false,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.10.0": "执行前可为每个源目录设置剧名，长名称、数字或特殊字符会提示复核。已整理目录改名时整目录重建，仅清理可核实的旧文件，并列出保留的旧目录。",
       "v1.9.4": "仅跳过 .!qB 未完成文件，显示数量，同目录其余文件照常整理。允许多个任务共用或嵌套目标目录；子任务接管的源目录置灰，父任务自动跳过。",
       "v1.9.3": "扫描发现 .!qB 下载文件时暂停所属目录的手动和定时整理，执行前复查，保留已存记录。",
       "v1.9.2": "选择目录只分页显示已存记录，点击「扫描此目录」才生成新预览，切换目录可复用已有预览。",

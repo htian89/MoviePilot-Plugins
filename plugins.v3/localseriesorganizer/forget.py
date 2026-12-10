@@ -30,7 +30,9 @@ def _group(objects, show):
         folders.add(show)  # 旧清单可能只剩剧级文件，其映射显示名就是目标一级目录。
     members = {}
     for (kind, key), row in objects.items():
-        if kind == "duplicate":
+        if kind == "directory_title":
+            belongs = _folder(row["dest"]) in folders
+        elif kind == "duplicate":
             pin = objects.get(("pin", row.get("canonical_uid")))
             folder = _folder(pin["dest"] if pin else row["canonical_dest"])
             belongs = folder in folders or (not pin and row.get("show") == show)
@@ -62,19 +64,43 @@ def _check_remaining_videos(root, folders, task):
             os.close(fd)
 
 
-def _journals(con, scope, folders, members):
+def _journals(con, scope, folders, members, objects):
     """历史更名和撤销日志同样可能恢复旧映射。保留整笔跨剧事务的原子性。"""
+    current = set(folders)
+    folders = set(folders)
+    aliases = {key for kind, key in members if kind == "directory_title"}
+    origins = {(row["source_root"], row["directory"]) for (kind, _), row in members.items()
+               if kind == "directory_title"}
+    if aliases:
+        occupied = {_folder(key if kind == "file" else row["dest"]) for (kind, key), row in objects.items()
+                    if (kind, key) not in members and (kind == "pin" or kind == "file" and row.get("kind") == "standalone")}
+        for (raw,) in con.execute("SELECT journal FROM series_changes WHERE scope=? AND journal LIKE '%directory_title%'", (scope,)):
+            changes = json.loads(raw)["changes"]
+            if any(kind == "directory_title" and key in aliases for kind, key, _, _ in changes):
+                for kind, key, before, after in changes:
+                    if kind == "file" and _folder(key) not in occupied:
+                        folders.add(_folder(key))
     ids = []
     for jid, raw in con.execute("SELECT id,journal FROM series_changes WHERE scope=?", (scope,)):
         journal = json.loads(raw)
         sides = {_folder(op["path"]) in folders for op in journal["ops"]}
         for kind, key, before, after in journal["changes"]:
+            if folders != current and kind in ("pin", "file"):
+                for data in (before, after):
+                    if not data or not data.get("rel"):
+                        continue
+                    path = key if kind == "file" else data["dest"]
+                    first, sep, _ = data["rel"].partition("/")
+                    if _folder(path) in folders - current and not any(
+                            (first if sep else "") == directory and data.get("source_root") in (None, "", root)
+                            for root, directory in origins):
+                        raise ValueError("旧剧名曾由其他源目录使用，无法单独清理其撤销记录")
             if kind == "file":
                 sides.add(_folder(key) in folders)
             else:
                 for data in (before, after):
                     if data:
-                        path = data["dest" if kind == "pin" else "canonical_dest"]
+                        path = data["canonical_dest" if kind == "duplicate" else "dest"]
                         sides.add(_folder(path) in folders)
                 if (kind, key) in members:
                     sides.add(True)
@@ -123,7 +149,7 @@ def check_or_forget(db, control, task, control_scope, show, token):
         if pending.fetchone():
             raise ValueError("有未完成的发布事务，请先完成恢复")
         objects = {(kind, key): json.loads(raw) for kind, key, raw in con.execute(
-            "SELECT kind,name,data FROM series_objects WHERE scope=? AND kind IN ('file','pin','duplicate')", (scope,))}
+            "SELECT kind,name,data FROM series_objects WHERE scope=? AND kind IN ('file','pin','duplicate','directory_title')", (scope,))}
         folders, members = _group(objects, show)
         media = {row["dest"] for (kind, _), row in members.items() if kind == "pin"}
         media.update(key for (kind, key), row in members.items() if kind == "file"
@@ -131,13 +157,13 @@ def check_or_forget(db, control, task, control_scope, show, token):
         for path in sorted(media):
             if writer._signature_at(root, path) is not None:
                 raise ValueError(f"目标库仍有视频或独立资料：{path}")
-        physical = {_folder(key if kind == "file" else row["dest"] if kind == "pin" else row["canonical_dest"])
+        physical = {_folder(key if kind == "file" else row["canonical_dest"] if kind == "duplicate" else row["dest"])
                     for (kind, key), row in members.items()}
         _check_remaining_videos(root, physical, task)
-        ids = _journals(con, scope, folders, members)
+        ids = _journals(con, scope, folders, members, objects)
         digest = hashlib.sha256(writer._dump([control_scope, show, ids,
             [[*key, value] for key, value in sorted(members.items())]]).encode()).hexdigest()
-        files = sum(kind != "pin" for kind, _ in members)
+        files = sum(kind in ("file", "duplicate") for kind, _ in members)
         if token is None:
             return {"token": digest, "files": files}
         if token != digest:

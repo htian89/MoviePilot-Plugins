@@ -413,3 +413,26 @@ test('tasks can share or nest their output directories', () => {
   }
   assert.equal(configIssue({tasks:[task,{...task,id:'two',source:'/out/input',target:'/elsewhere'}]}, '').field,'source')
 })
+
+test('directory title warning counts Unicode characters and distinguishes digits and special characters', async () => {
+  const {titleWarnings} = await import('../src/organizer.mjs')
+  assert.deepEqual(titleWarnings('一'.repeat(10)),[])
+  assert.equal(titleWarnings('一'.repeat(11)).length,1)
+  assert.equal(titleWarnings('第１２课').length,1)
+  assert.equal(titleWarnings('初级（上）').length,1)
+  assert.equal(titleWarnings('课2026-上').length,2)
+})
+
+test('title dialog lists each selected source once and retains the published title', async () => {
+  const {executionDirectories,reviewTitle} = await import('../src/organizer.mjs')
+  const preview = {directory_names:{A:{folder:'A',current:'语言课',organized:true,previous:['语言课']},B:{folder:'B',current:'B'}},
+    rows:[{rel:'A/part/1.mp4',show:'语言课',season:1},{rel:'A/part/2.mp4',show:'语言课',season:1}],
+    standalone_files:[{rel:'B/notes.pdf',show:'B'}]}
+  assert.deepEqual(executionDirectories(preview,{}).map(e=>e.key),['A','B'])
+  const selected=executionDirectories(preview,{show:'语言课',season:1})
+  assert.equal(selected.length,1)
+  assert.equal(selected[0].name,'语言课')
+  assert.equal(reviewTitle(selected[0]).rename,false)
+  assert.equal(reviewTitle({...selected[0],name:'基础'}).rename,true)
+  assert.equal(reviewTitle({...selected[0],name:' ../题'}).invalid,true)
+})

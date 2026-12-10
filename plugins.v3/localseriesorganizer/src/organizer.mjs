@@ -184,7 +184,7 @@ export function displayValue(item) {
   return String(item)
 }
 
-const resultLabels = { downloading:'未下载完成，已跳过', paused_directories:'旧版暂停目录', written:'已写入', existing:'已存在', skipped:'跳过', failed:'失败', generated:'已生成', removed:'已撤销', restored:'已恢复', kept:'保留', processed:'已处理', attachments_planned:'附件计划', attachments_written:'附件已写入', attachments_existing:'附件已存在', attachments_failed:'附件失败', standalone_planned:'独立资料计划', standalone_written:'独立资料已写入', standalone_existing:'独立资料已存在', standalone_failed:'独立资料失败', duplicates_planned:'重复计划', duplicates_recorded:'重复已登记', duplicates_existing:'重复已有', duplicates_failed:'重复登记失败' }
+const resultLabels = { renamed_directories:'已按剧名整理目录', downloading:'未下载完成，已跳过', paused_directories:'旧版暂停目录', written:'已写入', existing:'已存在', skipped:'跳过', failed:'失败', generated:'已生成', removed:'已撤销', restored:'已恢复', kept:'保留', processed:'已处理', attachments_planned:'附件计划', attachments_written:'附件已写入', attachments_existing:'附件已存在', attachments_failed:'附件失败', standalone_planned:'独立资料计划', standalone_written:'独立资料已写入', standalone_existing:'独立资料已存在', standalone_failed:'独立资料失败', duplicates_planned:'重复计划', duplicates_recorded:'重复已登记', duplicates_existing:'重复已有', duplicates_failed:'重复登记失败' }
 export function resultSummary(result) {
   return Object.entries(result || {}).filter(([key,n]) => resultLabels[key] && Number.isFinite(n)).map(([key,n]) => resultLabels[key] + ' ' + n).join(' · ')
 }
@@ -318,4 +318,33 @@ export function aiReviewFilter(preview, scope = {}) {
   const blockers = aiReviewBlockers(preview,scope)
   if (blockers.some(row=>!row.show)) return {show:'',season:''}
   return {show:scope.show || '',season:blockers.some(row=>row.ai_scope_unknown === true) ? '' : scope.season ?? ''}
+}
+
+export function titleWarnings(name) {
+  const warnings = []
+  if ([...name].length > 10) warnings.push('超过 10 个字')
+  if (/\p{Nd}/u.test(name)) warnings.push('含阿拉伯数字')
+  if (/[^\p{L}\p{M}\p{N}]/u.test(name)) warnings.push('含空格或特殊字符')
+  return warnings
+}
+
+export function executionDirectories(preview, scope) {
+  const keys = new Set()
+  for (const row of [...preview.rows, ...(preview.standalone_files || [])]) {
+    if ((scope.show && scope.show !== row.show) || (scope.season != null && scope.season !== row.season)
+      || (scope.episode != null && scope.episode !== row.episode)) continue
+    keys.add(row.rel.includes('/') ? row.rel.split('/')[0] : '')
+  }
+  if (preview.source_dir && !scope.show) keys.add(preview.source_dir)
+  return Object.entries(preview.directory_names || {}).filter(([key]) => keys.has(key))
+    .map(([key,info]) => ({key,...info,name:info.current}))
+}
+
+export function reviewTitle(entry) {
+  const name = entry.name.trim()
+  const oldNames = entry.previous || []
+  const reasons = [...new Set([...titleWarnings(entry.folder), ...titleWarnings(name)])]
+  const rename = entry.organized && (name !== entry.current || oldNames.some(old => old !== name))
+  const invalid = !name || name.startsWith('.') || /[\/\\\p{Cc}\p{Cs}]/u.test(name)
+  return {reasons, rename, invalid}
 }

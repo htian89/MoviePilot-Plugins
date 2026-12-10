@@ -19,7 +19,7 @@ from pathlib import Path
 from PIL import ImageOps
 
 from . import artwork as art
-from . import backup_cleanup, directory_status, forget, mappings, ordering, planner, poster_preview, retry, writer
+from . import backup_cleanup, directory_status, forget, mappings, ordering, planner, poster_preview, retry, titles, writer
 
 
 def overlaps(a, b):
@@ -601,6 +601,8 @@ class Engine:
                     or preview["token"] != args.get("token")
                 ):
                     raise ValueError("预览已失效，请重新扫描")
+                if kind == "execute":
+                    args = dict(args, _title_changes=titles.requested(preview, args))
                 directory = args.get("source_dir")
                 if kind == "execute":
                     if "source_dir" in args and directory != preview.get("source_dir"):
@@ -740,13 +742,15 @@ class Engine:
             rel: choice for rel, choice in choices.items() if rel not in resets
         }
         previous_standalone = writer.previous_standalone(self.db, task)
-        scan_task = dict(task, _cancelled=self.stop_flag.is_set)
+        saved_names = titles.aliases(self.db, task)
+        scan_task = dict(task, _cancelled=self.stop_flag.is_set, _directory_titles=saved_names)
         data = planner.plan(
             scan_task, previous, effective, reorder,
             ranker=ranker, preserve_titles=preserve_titles,
             previous_standalone=previous_standalone,
             previous_duplicates=writer.previous_duplicates(self.db, task),
         )
+        data["directory_names"] = titles.describe(task, data, owned, previous_standalone, saved_names, retry_only)
         # 先使用完整清单编号和检查冲突，再缩小至待重试文件，不能按子集重新定季集。
         if retry_only and not self.stop_flag.is_set():
             by_rel = {r["rel"]: r for r in owned}
@@ -761,6 +765,8 @@ class Engine:
                 scan_task["_retry_art_marks"] = self.state(task, "artwork")
             subset = retry.select_retry(self.db, scan_task, data, owned, previous_standalone)
             subset["_directory_records"] = directory_status.records(data, subset)
+            if task.get("_title_rebuild"):
+                subset["_full_plan"] = data
             return subset
         return data
 
@@ -817,6 +823,10 @@ class Engine:
                 return None
             return session.rank(kind, context, candidates)
 
+        changes = args.get("_title_changes", {}) if kind == "execute" else {}
+        if changes:
+            task = dict(task, _title_rebuild=True, _other_targets=[t["target"] for t in self.config["tasks"]
+                                                                  if t["id"] != task["id"]])
         data = self.scan(task, choices, reorder, ranker if session else None, preserve_titles, retry_only)
         if self.stop_flag.is_set():
             return {}
@@ -871,6 +881,62 @@ class Engine:
                             errors=[f"{row['rel']} · {row['reason']}" for row in unresolved],
                             **material_report(data, rows, args), **ordering_report, **download_report,
                             **({"retry_only": True} if retry_only else {}))
+        title_results = []
+        if changes:
+            full = data.pop("_full_plan", data)
+            if session is not None:
+                ai_review_report(full, None)
+            # 先校验整批的来源，再逐目录提交。改名会扩大到源目录里的所有季和独立资料。
+            plans = {}
+            for key, name in changes.items():
+                if data["directory_names"].get(key) != preview["directory_names"].get(key):
+                    raise ValueError("目录剧名或整理映射已变化，请重新预览")
+                if not retry_only:
+                    for field in ("rows", "standalone_files", "unassigned_attachments"):
+                        current = [r for r in full.get(field, ()) if titles.folder(r["rel"]) == key]
+                        reviewed = [r for r in preview.get(field, ()) if titles.folder(r["rel"]) == key]
+                        if current != reviewed:
+                            raise ValueError("整目录的文件自预览后已变化，请重新扫描")
+                if full["directory_names"][key]["organized"]:
+                    plans[key] = full
+                else:
+                    plans[key] = dict(full, rows=rows, standalone_files=standalone,
+                                      unassigned_attachments=material_report(data, rows, args)["unassigned_attachments"])
+            marks = self.state(task, "artwork")
+            for key, plan in plans.items():
+                name = changes[key]
+                def stage_images(db, staging):
+                    return self.images(staging, writer.previous(db, staging), False, db=db, staged_marks=marks)
+                def manual_art(path):
+                    return marks.get(art_signature(path)) == "manual"
+                try:
+                    videos, documents = titles.renamed_plan(plan, key, name)
+                    result = titles.rebuild(self.db, task, key, name, videos, documents, self.job["id"],
+                                            self.progress, self.stop_flag.is_set, stage_images, manual_art)
+                except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                    title_results.append(dict(failed=1, errors=[f"{key or name} · {exc}"]))
+                    if self.stop_flag.is_set():
+                        break
+                    continue
+                title_results.append(result)
+                self.state(task, "artwork", marks)
+                for rel, choice in saved.items():
+                    if titles.folder(rel) == key:
+                        choice.pop("show", None)
+                self.state(task, "choices", saved)
+                completed = directory_status.records(dict(rows=videos, standalone_files=documents))
+                for record in completed.get(key, ()):
+                    if record["state"] in ("pending", "duplicate_pending"):
+                        record["state"] = "done" if record["state"] == "pending" else "duplicate_done"
+                updated = {r["rel"]: r for r in completed.get(key, ())}
+                records[key] = [updated.get(r["rel"], dict(r, show=name)) for r in records.get(key, [])]
+                if key:
+                    self.save_directory_records(dict(task, _source_dir=key), records)
+            rows = [r for r in rows if titles.folder(r["rel"]) not in changes]
+            standalone = [r for r in standalone if titles.folder(r["rel"]) not in changes]
+            if not rows and not standalone:
+                return titles.merge(dict(run_id=self.job["id"], affected_directories=list(changes), **download_report),
+                                    title_results)
         if not rows and not standalone:
             report = material_report(data, rows, args)
             if report["unassigned_attachments"] or retry_only or downloading or data["skipped"].get("delegated_dirs"):
@@ -927,7 +993,7 @@ class Engine:
         ):
             try:
                 image_rows = select_rows(writer.previous(self.db, task), args)
-                image_rows = [r for r in image_rows if planner.in_scan_scope(r["rel"], task)]
+                image_rows = [r for r in image_rows if planner.in_scan_scope(r["rel"], task) and titles.folder(r["rel"]) not in changes]
                 if retry_only:
                     selected_files = {r["rel"] for r in rows if r["status"] in ("ready", "existing")
                                       and any(r.get("retry_assets", {}).get(kind) for kind in ("art", "ai_art"))}
@@ -946,9 +1012,10 @@ class Engine:
                 result["art_errors"] = [str(exc)]
         if not self.stop_flag.is_set() and directory_status.confirm_published(records, selected_items, result):
             self.save_directory_records(task, records)
-        return result
+        result["affected_directories"] = sorted(set(affected) | changes.keys())
+        return titles.merge(result, title_results)
 
-    def images(self, task, rows, refresh, covers_only=False, only_paths=None):
+    def images(self, task, rows, refresh, covers_only=False, only_paths=None, *, db=None, staged_marks=None):
         """
         生成或重做任务范围内的受管图片。
 
@@ -963,7 +1030,8 @@ class Engine:
             raise ValueError("图片已锁定")
         if covers_only and task["art"] != "local":
             raise ValueError("仅本地生图模式可重做自动生成的剧、季封面")
-        marks = self.state(task, "artwork")
+        db = self.db if db is None else db
+        marks = self.state(task, "artwork") if staged_marks is None else staged_marks
         cache = self.directory / "covers"
         cache.mkdir(exist_ok=True)
         seen, calls, written, errors = set(), 0, 0, []
@@ -999,7 +1067,7 @@ class Engine:
                     with tempfile.TemporaryDirectory(dir=self.directory) as temp:
                         file = art.save_jpeg(im, Path(temp))
                         out = writer.install_art(
-                            self.db,
+                            db,
                             task,
                             row,
                             self.job["id"],
@@ -1041,7 +1109,7 @@ class Engine:
                         art.save_jpeg(cover, cache).replace(image_file)
                     except (ValueError, OSError) as exc:
                         errors.append(str(exc))
-                        if pending_marks:
+                        if pending_marks and staged_marks is None:
                             self.state(task, "artwork", marks)
                         return dict(
                             generated=calls, written=written, failed=1, errors=errors
@@ -1049,15 +1117,16 @@ class Engine:
                 if self.stop_flag.is_set():
                     break
                 outcome = writer.install_art(
-                    self.db, task, row, self.job["id"], {rel: image_file}, replace=True
+                    db, task, row, self.job["id"], {rel: image_file}, replace=True
                 )
                 errors.extend(outcome["errors"])
                 if outcome["written"]:
                     marks[art_signature(dest)] = key
-                    self.state(task, "artwork", marks)
+                    if staged_marks is None:
+                        self.state(task, "artwork", marks)
                     pending_marks = False
                     written += 1
-        if pending_marks:
+        if pending_marks and staged_marks is None:
             self.state(task, "artwork", marks)
         return dict(generated=calls, written=written, failed=len(errors), errors=errors)
 

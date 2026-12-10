@@ -352,6 +352,8 @@ def base_entry(rel, st, task):
                season=0, episode=0, season_name=folder or '默认季', group=group, title=stem,
                original=None, action=task.get('transfer', 'link'), status='ready', reason='',
                estimate_bytes=0, **source_identity(st))
+    key = parts[0] if len(parts) >= 2 else ''
+    row['show'] = task.get('_directory_titles', {}).get(key, row['show'])
     return Entry(row, folder, group_path, stem, ctime_ns=st.st_ctime_ns)
 
 
@@ -1630,10 +1632,10 @@ def assign_standalone(rows, materials, unassigned, previous, previous_standalone
                 if len(names) > 1:
                     remaining.append(dict(rel=rel, reason='父目录对应多个剧，无法确定独立资料归属'))
                     continue
-                show = next(iter(names)) if names else parts[0]
+                show = next(iter(names)) if names else task.get('_directory_titles', {}).get(parts[0], parts[0])
                 subpath = Path(*parts[1:])
-            elif task.get('root_show'):
-                show, subpath = task['root_show'], path
+            elif task.get('_directory_titles', {}).get('') or task.get('root_show'):
+                show, subpath = task.get('_directory_titles', {}).get('', task.get('root_show')), path
             else:
                 remaining.append(dict(rel=rel, reason='源根目录的资料没有对应剧，请设置根目录剧名'))
                 continue

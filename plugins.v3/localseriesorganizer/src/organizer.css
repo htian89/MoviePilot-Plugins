@@ -140,3 +140,7 @@
 .lso-saved-list li {display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:8px 0;border-bottom:1px solid rgba(var(--v-theme-on-surface),.12)}
 .lso-saved-list li > div {flex:1 1 240px;min-width:0}
 .lso-saved-list small {display:block;opacity:.76}
+.lso-dialog.lso-title-dialog{width:min(36rem,calc(100% - 1.5rem));max-height:90dvh;grid-template-rows:auto auto minmax(0,1fr) auto}
+.lso-title-list{display:grid;gap:1rem;overflow:auto;overscroll-behavior:contain;padding:.25rem}
+.lso-title-list .lso-alert{margin-top:.3rem;font-weight:400}
+.lso-warning-mark{color:rgb(var(--v-theme-warning,177,109,0));margin-inline-end:.4rem}

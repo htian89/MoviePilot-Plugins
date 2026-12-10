@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { aiReviewBlockers, apiData, displayValue, previewRequest, resultSummary, runKinds, runStates } from './organizer.mjs'
+import { aiReviewBlockers, apiData, displayValue, executionDirectories, reviewTitle, previewRequest, resultSummary, runKinds, runStates } from './organizer.mjs'
 import PreviewList from './PreviewList.vue'
 import SourceDirectories from './SourceDirectories.vue'
 import DirectoryRecords from './DirectoryRecords.vue'
@@ -22,6 +22,9 @@ const loading = ref(false)
 const sending = ref(false)
 const confirming = ref(null)
 const dialog = ref(null)
+const titleEntries = computed(() => (confirming.value?.directories || []).map(reviewTitle))
+const needsTitleReview = computed(() => titleEntries.value.some(e => e.rename || e.reasons.length))
+const invalidTitle = computed(() => titleEntries.value.some(e => e.invalid))
 const poster = ref(null)
 const posterReadOnly = ref(false)
 const artworkPanel = ref(null)
@@ -138,6 +141,10 @@ function execute({scope,count,existing,standaloneCount=0,standaloneExisting=0,du
   const scopeNote = retryOnly ? '仅执行本次重试预览中可整理的候选（包含被筛选隐藏的候选）；未纳入重试的已成功映射保持不变，待确认或系统过滤的文件不会强行复制。' : '此范围包含被筛选隐藏的项目。'
   const duplicateNote = duplicatePending || duplicateRegistered ? '重复忽略：待登记 ' + duplicatePending + ' 项、已登记 ' + duplicateRegistered + ' 项（保持不变）。仅登记重复关系，不新增视频或删除源文件。' : ''
   ask('execute',{...scope,token},retryOnly ? '执行重试整理？' : '执行整理？','将在「' + label + '」写入 ' + count + ' 个待整理项目，并核对 ' + existing + ' 个已有项目。' + (standaloneCount || standaloneExisting ? '其中独立资料：待写入 ' + standaloneCount + ' 项、已存在 ' + standaloneExisting + ' 项。' : '') + duplicateNote + (duplicateBlocked ? '另有 ' + duplicateBlocked + ' 项重复待核对，本次不登记。' : '') + scopeNote + (preview.value?.ai_review_required ? '所选范围无 AI 复核遗留阻断项。' : '') + (reorder && !retryOnly ? '这次重排可能改变已有集号和文件名。' : ''),'确认执行')
+  if (confirming.value?.name === 'execute') {
+    confirming.value.directories = executionDirectories(preview.value, scope)
+    confirming.value.reviewing = false
+  }
 }
 function undoName(run) {
   return ['art_replace','artwork'].includes(run.kind) ? '撤销本次图片操作' : '撤销本次整理'
@@ -172,6 +179,19 @@ function confirmAction() {
     error.value='该执行范围仍有需人工核对的项目，请先处理并重新预览。'
     return
   }
+  if (choice.name === 'execute' && choice.directories?.length) {
+    if (invalidTitle.value) return
+    if (needsTitleReview.value && !choice.reviewing) {
+      choice.reviewing = true
+      nextTick(() => dialog.value?.querySelector('[data-review-back]')?.focus())
+      return
+    }
+    choice.body.directory_titles = Object.fromEntries(choice.directories.map(e => [e.key,e.name.trim()]))
+    if (choice.reviewing) {
+      choice.body.confirm_titles = true
+      choice.body.confirm_reorganize = titleEntries.value.some(e => e.rename)
+    }
+  }
   confirming.value=null
   post(choice.name,choice.body)
 }
@@ -204,6 +224,7 @@ function openPoster(scope, contextReadOnly = false) {
           <progress :value="job.total ? job.done : undefined" :max="job.total || 1"></progress><p>{{ job.message }} <span v-if="job.total">{{ job.done }} / {{ job.total }}</span></p></div>
         <div v-else-if="job && job.task_id === selected" :class="['lso-alert',job.status === 'error' ? 'error' : '']" role="status">
           <strong>{{runName(job)}} · {{stateName(job)}}</strong> <span v-if="job.message !== stateName(job)">{{job.message}}</span> <span>{{resultSummary(job.result)}}</span><span v-if="job.result?.artwork"> · 图片：{{resultSummary(job.result.artwork)}}</span>
+          <p v-if="job.result?.retained_directories?.length" class="lso-alert warn">旧目录仍有内容，已保留：{{job.result.retained_directories.join('、')}}</p>
           <AttachmentList :items="job.result?.unassigned_attachments" unassigned/>
           <details v-if="testImageData(job)"><summary>查看测试图片</summary><img class="lso-test-image" :src="testImageData(job)" alt="图像服务测试结果"/></details>
           <details v-if="problems(job.result).length"><summary>查看问题（{{problems(job.result).length}}）</summary><p v-for="(item,i) in problems(job.result)" :key="i">{{displayValue(item)}}</p></details>
@@ -226,7 +247,8 @@ function openPoster(scope, contextReadOnly = false) {
           <div v-if="!history.length" class="lso-empty"><strong>暂无运行记录</strong><p>完成操作后可在这里查看结果。</p></div>
           <article v-for="run in historyRows" :key="run.id" class="lso-run"><div class="lso-section-title"><strong>{{runName(run)}}</strong><span class="lso-badge" :class="run.status==='error' ? 'review' : ''">{{stateName(run)}}</span></div>
             <small>{{timeLabel(run.finished_at || run.started_at)}}</small><p>{{run.message}}</p><p v-if="resultSummary(run.result)">{{resultSummary(run.result)}}</p><p v-if="run.result?.artwork">图片：{{resultSummary(run.result.artwork)}}</p>
-            <AttachmentList :items="run.result?.unassigned_attachments" unassigned/>
+            <p v-if="run.result?.retained_directories?.length" class="lso-alert warn">旧目录仍有内容，已保留：{{run.result.retained_directories.join('、')}}</p>
+          <AttachmentList :items="run.result?.unassigned_attachments" unassigned/>
             <details v-if="testImageData(run)"><summary>查看测试图片</summary><img class="lso-test-image" :src="testImageData(run)" alt="图像服务测试结果"/></details>
             <details v-if="problems(run.result).length"><summary>查看问题（{{problems(run.result).length}}）</summary><p v-for="(item,i) in problems(run.result)" :key="i">{{displayValue(item)}}</p></details>
             <small v-if="run.result?.backup_expired">撤销备份已到期清理</small>
@@ -239,8 +261,27 @@ function openPoster(scope, contextReadOnly = false) {
       </template>
     </div>
     <footer class="lso-footer"><button type="button" class="lso-btn" @click="emit('close')">关闭</button></footer>
-    <dialog v-if="confirming" ref="dialog" class="lso-dialog" aria-label="确认操作" @close="confirming=null">
-      <h3>{{confirming.title}}</h3><p>{{confirming.text}}</p><div class="lso-buttons"><button autofocus type="button" class="lso-btn" @click="confirming=null">返回</button><button type="button" class="lso-btn primary" :disabled="busy" @click="confirmAction">{{confirming.button}}</button></div>
+    <dialog v-if="confirming" ref="dialog" class="lso-dialog" :class="{'lso-title-dialog':confirming.directories?.length}" aria-labelledby="lso-action-title"  @close="confirming=null">
+      <h3 id="lso-action-title">{{confirming.reviewing ? '再次确认剧名' : confirming.directories?.length ? '设置剧名并执行整理' : confirming.title}}</h3>
+      <p v-if="!confirming.reviewing">{{confirming.text}}</p>
+      <p v-else>请核对下面的剧名。需要调整时，可返回修改。</p>
+      <div v-if="confirming.directories?.length" class="lso-title-list">
+        <div v-for="(entry,i) in confirming.directories" :key="entry.key" class="lso-field">
+          <label :for="'lso-name-'+i">源目录 · {{entry.folder}}</label>
+          <strong v-if="confirming.reviewing">{{entry.name.trim()}}</strong>
+          <input v-else :id="'lso-name-'+i" v-model="entry.name" :aria-describedby="'lso-name-help-'+i" :aria-invalid="titleEntries[i].invalid" maxlength="512" autocomplete="off"/>
+          <div :id="'lso-name-help-'+i">
+            <small v-if="titleEntries[i].invalid" class="lso-alert error">请输入有效剧名，避开开头的点、路径分隔符和控制字符。</small>
+            <p v-if="titleEntries[i].reasons.length" class="lso-alert warn"><span class="lso-warning-mark" aria-hidden="true">⚠</span>目录名或剧名{{titleEntries[i].reasons.join('、')}}，请确认是否沿用。</p>
+            <p v-if="titleEntries[i].rename" class="lso-alert warn"><span class="lso-warning-mark" aria-hidden="true">⚠</span>「{{entry.previous.join('、') || entry.current}}」改为「{{entry.name.trim()}}」将重新整理整个源目录，包括其他季、分集及资料。成功后清理本任务可核实的旧文件和记录，旧目录中的其余内容会保留。</p>
+          </div>
+        </div>
+      </div>
+      <div class="lso-buttons">
+        <button v-if="confirming.reviewing" type="button" class="lso-btn" data-review-back @click="confirming.reviewing=false">返回修改剧名</button>
+        <button v-else autofocus type="button" class="lso-btn" @click="confirming=null">{{confirming.directories?.length ? '取消' : '返回'}}</button>
+        <button type="button" class="lso-btn primary" :disabled="busy || invalidTitle" @click="confirmAction">{{confirming.reviewing ? '确认使用并执行' : needsTitleReview ? '下一步，核对剧名' : confirming.button}}</button>
+      </div>
     </dialog>
     <PosterDialog v-if="poster && task" :api="api" :plugin-id="pluginId" :target="poster" :task="task" :busy="busy" :context-read-only="posterReadOnly" @close="poster=null" @updated="load" @refresh="refreshArt"/>
   </section>

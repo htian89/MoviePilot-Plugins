@@ -1442,3 +1442,175 @@ def test_legacy_download_blocks_lose_paths_but_keep_history(tmp_path):
     assert again.state(task, "download_markers") == {}
     with closing(sqlite3.connect(again.control)) as con:
         assert path not in "".join(con.iterdump())
+
+
+def test_directory_title_rebuild_and_keep_unmanaged_files(tmp_path):
+    engine, task = setup_job(tmp_path)
+    src, dst = Path(task["source"]), Path(task["target"])
+    (src / "Show/资料").mkdir()
+    (src / "Show/资料/讲义.pdf").write_bytes(b"notes")
+    (src / "Show/EP03 Video.zh.srt").write_text("subtitle")
+    (src / "Show/本集.pdf").write_bytes(b"ep notes")
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    (dst / "Show/个人笔记.txt").write_text("keep")
+    (src / "Show/EP04 新课.mp4").write_bytes(b"new")
+    finish(engine, "preview", source_dir="Show")
+    assert engine.preview["directory_names"]["Show"]["organized"]
+    token = engine.preview["token"]
+    body = dict(task_id="one", token=token, directory_titles={"Show":"数学课"})
+    assert not engine.start("execute", body)["ok"]
+    job = finish(engine, "execute", token=token, show="Show", season=1, episode=3,
+                 directory_titles={"Show":"数学课"}, confirm_reorganize=True)
+    assert job["status"] == "done", job
+    assert len(list((dst / "数学课").rglob("*.mp4"))) == 2
+    assert len(list((dst / "数学课").rglob("*.pdf"))) == 2
+    assert len(list((dst / "数学课").rglob("*.srt"))) == 1
+    assert (dst / "Show/个人笔记.txt").read_text() == "keep"
+    assert [f.name for f in (dst / "Show").rglob("*") if f.is_file()] == ["个人笔记.txt"]
+    assert "Show" in job["result"]["retained_directories"]
+    assert engine.mappings(dict(task_id="one", show="Show"))["total"] == 0
+    assert "数学课" in (dst / "数学课/tvshow.nfo").read_text()
+    (src / "Show/EP05 续课.mp4").write_bytes(b"next")
+    restarted = runtime.Engine(engine.directory)
+    finish(restarted, "preview", source_dir="Show")
+    assert restarted.preview["directory_names"]["Show"]["current"] == "数学课"
+    assert all(row["show"] == "数学课" for row in restarted.preview["rows"])
+    assert restarted.preview["standalone_files"][0]["show"] == "数学课"
+
+
+def test_named_batch_and_title_warning(tmp_path):
+    engine, task = setup_job(tmp_path)
+    src, dst = Path(task["source"]), Path(task["target"])
+    docs = src / "2026（讲义）"
+    docs.mkdir()
+    (docs / "第1课.pdf").touch()
+    finish(engine, "preview")
+    token = engine.preview["token"]
+    names = {"Show":"英文", docs.name:"资料"}
+    denied = engine.start("execute", dict(task_id="one",token=token,directory_titles=names))
+    assert not denied["ok"] and "确认" in denied["error"]
+    job = finish(engine,"execute",token=token,directory_titles=names,confirm_titles=True)
+    assert job["status"] == "done", job
+    assert list((dst/"英文").rglob("*.mp4")) and (dst/"资料/第1课.pdf").is_file()
+    assert not (dst/"Show").exists() and not (dst/docs.name).exists()
+    finish(engine, "preview", source_dir="Show")
+    (dst/"已占用").mkdir()
+    # 故意占用实际目标视频；旧库应在冲突后完整保留。
+    media = next((dst/"英文").rglob("*.mp4"))
+    collision = dst/"已占用"/media.parent.name/media.name.replace("英文","已占用",1)
+    collision.parent.mkdir()
+    collision.write_text("foreign")
+    failed = finish(engine, "execute", token=engine.preview["token"],directory_titles={"Show":"已占用"},confirm_reorganize=True)
+    assert failed["status"] == "error" and collision.read_text() == "foreign"
+    assert media.is_file() and engine.mappings(dict(task_id="one",show="英文",kind="media"))["total"] == 1
+
+
+def test_title_undo_and_forget_after_complete_rename(tmp_path):
+    import shutil
+
+    engine, task = setup_job(tmp_path)
+    target = Path(task["target"])
+    finish(engine, "preview")
+    finish(engine, "execute", token=engine.preview["token"])
+    for attempt in range(2):
+        finish(engine, "preview", source_dir="Show")
+        run = finish(engine, "execute", token=engine.preview["token"], directory_titles={"Show":"新剧"},
+                     confirm_reorganize=True)
+        assert run["status"] == "done", run
+        assert not (target/"Show").exists()
+        if attempt == 0:
+            undo = finish(engine, "rollback", run_id=run["id"])
+            assert undo["status"] == "done", undo
+            assert list((target/"Show").rglob("*.mp4")) and not list((target/"新剧").rglob("*.mp4"))
+            engine = runtime.Engine(engine.directory)
+            finish(engine, "preview")
+            assert engine.preview["directory_names"]["Show"]["current"] == "Show"
+    shutil.rmtree(target/"新剧")
+    args = dict(task_id="one", show="新剧")
+    check = engine.forget_show(args)
+    assert check["ok"], check
+    assert engine.forget_show(dict(args, token=check["token"]))["ok"]
+    finish(engine, "preview")
+    assert engine.preview["directory_names"]["Show"]["current"] == "Show"
+
+
+def test_first_title_respects_selected_episode_and_batch_failure_is_reported(tmp_path):
+    engine, task = setup_job(tmp_path)
+    source, target = Path(task["source"]), Path(task["target"])
+    (source/"Show/EP04 Lesson.mp4").write_bytes(b"next")
+    finish(engine, "preview")
+    result = finish(engine, "execute", token=engine.preview["token"], show="Show", season=1, episode=3,
+                    directory_titles={"Show":"课程"})
+    assert result["status"] == "done", result
+    assert len(list((target/"课程").rglob("*.mp4"))) == 1
+    (source/"讲义").mkdir()
+    (source/"讲义/笔记.pdf").write_bytes(b"notes")
+    (target/"资料").mkdir()
+    (target/"资料/笔记.pdf").write_text("unmanaged")
+    finish(engine, "preview")
+    run = finish(engine, "execute", token=engine.preview["token"],directory_titles={"Show":"新课","讲义":"资料"},
+                 confirm_reorganize=True)
+    assert run["status"] == "error", run
+    assert run["result"]["renamed_directories"] == 1 and run["result"]["failed"] == 1
+    assert "笔记.pdf" in run["result"]["errors"][0]
+    assert not (target/"课程").exists() and len(list((target/"新课").rglob("*.mp4"))) == 2
+    assert (target/"资料/笔记.pdf").read_text() == "unmanaged"
+
+
+def test_rename_interrupted_during_install_recovers_old_media_and_mappings(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    target = Path(task["target"])
+    finish(engine,"preview")
+    finish(engine,"execute",token=engine.preview["token"])
+    finish(engine,"preview")
+    move = runtime.writer._move
+    def interrupted(src, name, dst, dest):
+        if name.endswith(".mp4") and dest.startswith("old-"):
+            assert list((target/"新剧").rglob("*.mp4"))
+            raise OSError("模拟发布失败")
+        return move(src, name, dst, dest)
+    monkeypatch.setattr(runtime.writer, "_move", interrupted)
+    run = finish(engine, "execute", token=engine.preview["token"], directory_titles={"Show":"新剧"}, confirm_reorganize=True)
+    assert run["status"] == "error", run
+    assert list((target/"Show").rglob("*.mp4")) and not list((target/"新剧").rglob("*.mp4"))
+    assert engine.mappings(dict(task_id="one",show="Show",kind="media"))["total"] == 1
+    assert engine.mappings(dict(task_id="one",show="新剧",kind="media"))["total"] == 0
+
+
+def test_title_cleanup_protects_another_tasks_library_inside_old_folder(tmp_path):
+    engine, task = setup_job(tmp_path)
+    dst = Path(task["target"])
+    src = tmp_path/"otherinput"
+    (src/"外语").mkdir(parents=True)
+    (src/"外语/EP01.mp4").write_bytes(b"foreign video")
+    other = dict(task, id="two", name="other", source=str(src), target=str(dst/"Show"))
+    engine = runtime.Engine(engine.directory, {"tasks":[task,other]})
+    for tid in ("one","two"):
+        finish(engine, "preview", task_id=tid)
+        assert finish(engine, "execute", task_id=tid, token=engine.preview["token"])["status"] == "done"
+    foreign = {p:p.read_bytes() for p in (dst/"Show/外语").rglob("*") if p.is_file()}
+    finish(engine, "preview", source_dir="Show")
+    run = finish(engine, "execute", token=engine.preview["token"],directory_titles={"Show":"新剧"},confirm_reorganize=True)
+    assert run["status"] == "done" and run["result"]["retained_directories"] == ["Show"], run
+    assert all(p.read_bytes() == content for p,content in foreign.items())
+    assert engine.mappings(dict(task_id="two",show="外语",kind="media"))["total"] == 1
+    assert engine.mappings(dict(task_id="one",show="Show"))["total"] == 0
+
+
+def test_title_retry_keeps_reviewed_whole_directory_revision(tmp_path):
+    engine, task = setup_job(tmp_path)
+    src = Path(task["source"])/"Show"
+    dst = Path(task["target"])
+    finish(engine,"preview")
+    finish(engine,"execute",token=engine.preview["token"])
+    (src/"EP04 lesson.mp4").write_bytes(b"next")
+    run = finish(engine,"retry_preview",source_dir="Show")
+    assert run["status"] == "done" and engine.preview["directory_names"]["Show"]["full_revision"]
+    # Only the new episode is a retry candidate. A change to a healthy episode must still
+    # invalidate the reviewed whole-folder rebuild.
+    (src/"EP03 Video.mp4").unlink()
+    run = finish(engine,"execute",token=engine.preview["token"],show="Show",season=1,episode=4,
+                 directory_titles={"Show":"学习"},confirm_reorganize=True)
+    assert run["status"] == "error" and not (dst/"学习").exists()
+    assert list((dst/"Show").rglob("*.mp4"))
