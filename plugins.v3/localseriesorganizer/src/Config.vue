@@ -86,7 +86,7 @@ function save() {
           <label class="lso-field">任务名称<input name="name" v-model="current.name" placeholder="例如：公开课" autocomplete="off"/></label>
           <div class="lso-fields">
             <label class="lso-field">源目录<input name="source" v-model="current.source" placeholder="/media/courses" spellcheck="false" /></label>
-            <label class="lso-field">目标目录<input name="target" v-model="current.target" placeholder="/library/series" spellcheck="false" /></label>
+            <label class="lso-field">目标目录<input name="target" v-model="current.target" placeholder="/library/series" spellcheck="false" /><small>多个任务可以共用目标目录，或分别写入其子目录。</small></label>
           </div>
           <p class="lso-hint">填写 MoviePilot 容器内的绝对路径。请为输出选择独立目录。</p>
           <div class="lso-fields">

@@ -399,10 +399,17 @@ test('older tasks receive thirty days of backup retention and zero explicitly di
   assert.equal(configPayload(draft).tasks[0].backup_days,0)
 })
 
-test('download marker takes precedence over a green cached directory', async () => {
-  const {directorySummary, resultSummary} = await import('../src/organizer.mjs')
-  const marker = '课程/第二季/视频.mp4.!qB'
-  assert.deepEqual(directorySummary({counts:{done:2}}, marker), {label:'下载中', detail:marker, complete:false})
-  assert.match(resultSummary({written:1, download_markers:{'课程':marker}}), /下载中目录 1/)
-  assert.match(resultSummary({download_markers:{'':'根文件.!qB'}}), /源目录下载中/)
+test('download notice reports the number skipped while keeping execution counts', async () => {
+  const {resultSummary} = await import('../src/organizer.mjs')
+  assert.match(resultSummary({written:1,downloading:3}), /未下载完成.*3/)
+  assert.doesNotMatch(resultSummary({written:1}), /未下载完成/)
+})
+
+test('tasks can share or nest their output directories', () => {
+  for (const target of ['/out','/out/courses']) {
+    const other = {...task,id:'two',source:'/second',target}
+    assert.equal(configIssue({tasks:[task,other]}, ''), null)
+    assert.equal(configIssue({tasks:[other,task]}, ''), null)
+  }
+  assert.equal(configIssue({tasks:[task,{...task,id:'two',source:'/out/input',target:'/elsewhere'}]}, '').field,'source')
 })

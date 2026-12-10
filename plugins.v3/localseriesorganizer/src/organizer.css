@@ -86,6 +86,7 @@
 .lso-directory-info {display:grid;gap:.15rem;min-width:0}
 .lso-directory-info small,.lso-directory-info time {font-weight:400}
 .lso-directory-info time {font-size:.71rem;color:var(--lso-muted)}
+.lso-directory-grid .lso-btn.lso-delegated:disabled {filter:grayscale(1);opacity:.7;background:rgba(var(--v-theme-on-surface),.06)}
 .lso-directory-grid .lso-btn.lso-directory-complete {background:rgba(var(--v-theme-success,30,123,83),.09);border-color:rgba(var(--v-theme-success,30,123,83),.5)}
 .lso-directory-complete .v-icon,.lso-directory-complete b {color:rgb(var(--v-theme-success,30,123,83))}
 .lso-directory-grid .lso-btn[aria-current=true] {box-shadow:inset 0 0 0 1px var(--lso-primary)}

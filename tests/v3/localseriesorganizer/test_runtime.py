@@ -1294,83 +1294,151 @@ def test_directory_record_pagination_and_rescan_replaces_old_pages(tmp_path):
         assert records["total"] == 0 and records["rows"] == [] and records["source"] == "snapshot"
 
 
-def test_qb_marker_blocks_whole_course_and_preserves_its_cached_records(tmp_path):
+def test_qb_files_are_counted_anonymously_without_blocking_finished_files(tmp_path):
+    import json
+
     engine, task = setup_job(tmp_path)
     src = Path(task["source"])
-    finish(engine, "preview", source_dir="Show")
-    cached = engine.directory_records(dict(task_id="one", source_dir="Show"))["rows"]
-    marker = src / "Show/第二季/.unwanted/讲义.pdf.!qB"
-    marker.parent.mkdir(parents=True)
-    marker.touch()
-    (src / "Show extra").mkdir()
-    (src / "Show extra/讲义.pdf").touch()
+    show = src / "Show"
+    season = show / "第二季"
+    season.mkdir()
+    (show / "讲义.pdf").touch()
+    (season / "课后作业.pdf").touch()
+    (season / ".unwanted").mkdir()
+    skipped = ["root-secret.!QB", "Show/第二季/new-secret.mp4.!qB",
+               "Show/第二季/.hidden-secret.!qb", "Show/第二季/.unwanted/unused-secret.!qB"]
+    for rel in skipped:
+        (src / rel).touch()
+    (season / "folder.!qB").mkdir()
+    (season / "alias.!qB").symlink_to(src / skipped[0])
+
     for kind in ("preview", "retry_preview"):
         assert finish(engine, kind, source_dir="Show")["status"] == "done"
-        assert engine.preview["download_markers"] == {"Show": marker.relative_to(src).as_posix()}
-        assert not engine.preview["rows"] and not engine.preview["standalone_files"]
-        denied = engine.start("execute", dict(task_id="one", token=engine.preview["token"]))
-        assert not denied["ok"] and "下载中" in denied["error"]
+        assert engine.preview["skipped"]["downloading"] == 3
+        assert [r["rel"] for r in engine.preview["rows"]] == ["Show/EP03 Video.mp4"]
     assert finish(engine, "preview")["status"] == "done"
-    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
-    assert not (Path(task["target"]) / "Show").exists()
-    assert list((Path(task["target"]) / "Show extra").rglob("*.pdf"))
-    restarted = runtime.Engine(tmp_path / "private")
-    cards = {r["name"]: r for r in restarted.source_directories(dict(task_id="one"))["directories"]}
-    assert cards["Show"]["download_marker"] == marker.relative_to(src).as_posix()
-    assert restarted.directory_records(dict(task_id="one", source_dir="Show"))["rows"] == cached
-    marker.unlink()
-    (marker.parent / "讲义.!qB.bak").touch()
-    assert finish(engine, "preview", source_dir="Show")["status"] == "done"
-    assert not engine.preview["download_markers"]
-    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    assert engine.preview["skipped"]["downloading"] == 4
+    (show / "late-secret.!qB").touch()
+    run = finish(engine, "execute", token=engine.preview["token"])
+    assert run["status"] == "done" and run["result"]["downloading"] == 5
+    assert run["result"]["written"] == 1
+    target = Path(task["target"])
+    assert len(list(target.rglob("*.pdf"))) == 2
+    assert not any(p.name.lower().endswith(".!qb") for p in target.rglob("*"))
+    saved = engine.directory_records({"task_id":"one", "source_dir":"Show"})
+    assert saved["total"] == 2
+    details = json.dumps([engine.preview, engine.history(), saved], ensure_ascii=False)
+    assert "-secret." not in details
+    for db in (engine.db, engine.control):
+        with closing(sqlite3.connect(db)) as con:
+            assert "-secret." not in "".join(con.iterdump())
 
 
-@pytest.mark.parametrize("relative", ["Show/新一季/正在下载.!QB", ".临时.!qb"])
-def test_new_qb_marker_after_preview_forbids_scoped_execute(tmp_path, relative):
-    engine, task = setup_job(tmp_path)
-    finish(engine, "preview", source_dir="Show")
-    marker = Path(task["source"]) / relative
-    marker.parent.mkdir(exist_ok=True, parents=True)
-    marker.touch()
-    result = finish(engine, "execute", token=engine.preview["token"])
-    assert result["status"] == "error" and "下载中" in result["message"]
-    assert not list(Path(task["target"]).rglob("*.mp4"))
-    assert marker.is_file()
-
-
-def test_scheduled_qb_guard_and_unrelated_partial_files(tmp_path):
+def test_qb_only_scheduled_run_finishes_and_renamed_file_is_eligible(tmp_path):
     engine, task = setup_job(tmp_path)
     engine.config["tasks"][0]["interval"] = 60
     src = Path(task["source"])
-    (src / "Show/EP04.mp4.!qB").touch()
-    (src / "Other").mkdir()
-    (src / "Other/EP01.mp4").write_bytes(b"completed video")
-    (src / "Other/EP02.mp4.part").touch()
-    (src / "Other/directory.!qB").mkdir()
-    (src / "Other/link.!qB").symlink_to(src / "Show/EP04.mp4.!qB")
+    video = src / "Show/EP03 Video.mp4"
+    downloading = video.rename(video.with_suffix(".mp4.!qB"))
+    finish(engine, "preview", source_dir="Show")
+    empty_run = finish(engine, "execute", token=engine.preview["token"])
+    assert empty_run["status"] == "done" and empty_run["result"]["written"] == 0
+    run = finish(engine, "scheduled")
+    assert run["status"] == "done" and run["result"]["downloading"] == 1
+    assert run["result"]["written"] == 0 and not Path(task["target"]).exists()
+    assert engine.directory_records({"task_id":"one", "source_dir":"Show"})["rows"] == []
+    downloading.rename(video)
     run = finish(engine, "scheduled")
     assert run["status"] == "done" and run["result"]["written"] == 1
-    assert run["result"]["download_markers"] == {"Show": "Show/EP04.mp4.!qB"}
-    assert not (Path(task["target"]) / "Show").exists()
-    (src / "root.!qB").touch()
+    assert not run["result"].get("downloading")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_tasks_can_publish_to_overlapping_targets_and_undo_separately(tmp_path, nested):
+    engine, first = setup_job(tmp_path)
+    second_source = tmp_path / "input_two"
+    (second_source / "Other").mkdir(parents=True)
+    (second_source / "Other/EP01.mp4").write_bytes(b"second video")
+    second_target = Path(first["target"]) / "资料库" if nested else Path(first["target"])
+    second = dict(first, id="two", source=str(second_source), target=str(second_target))
+    engine = runtime.Engine(engine.directory, {"tasks": [first, second]})
+    assert not engine.error and len(engine.form()["tasks"]) == 2
+    first_run = None
+    for tid in ("one", "two"):
+        assert finish(engine, "preview", task_id=tid)["status"] == "done"
+        job = finish(engine, "execute", task_id=tid, token=engine.preview["token"])
+        assert job["status"] == "done" and job["result"]["written"] == 1
+        if tid == "one":
+            first_run = job["id"]
+    if not nested:
+        (second_source / "Show").mkdir()
+        (second_source / "Show/EP03 Video.mp4").write_bytes(b"unrelated content")
+        finish(engine, "preview", task_id="two")
+        collision = next(r for r in engine.preview["rows"] if r["rel"].startswith("Show/"))
+        assert collision["status"] == "conflict"
+    assert finish(engine, "rollback", run_id=first_run)["status"] == "done"
+    assert next((second_target / "Other").rglob("*.mp4")).read_bytes() == b"second video"
+    assert engine.mappings(dict(task_id="two", kind="media"))["total"] == 1
+    for bad in (dict(second, source=str(Path(first["target"])/"source")), dict(second, target=first["source"])):
+        with pytest.raises(ValueError, match="源目录"):
+            runtime.normalize({"tasks":[first,bad]}, {})
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_parent_task_skips_nested_task_source_and_its_historical_files(tmp_path, deep):
+    engine, parent = setup_job(tmp_path)
+    src = Path(parent["source"])
+    relative = "Show/交给子任务" if deep else "Show"
+    child_root = src / relative
+    lesson = child_root / "课程"
+    lesson.mkdir(parents=True)
+    (lesson / "EP01.mp4").write_bytes(b"child video")
+    (child_root / "资料").mkdir()
+    (child_root / "资料/课堂笔记.pdf").touch()
+    (src / "Show extra").mkdir()
+    (src / "Show extra/EP02.mp4").write_bytes(b"parent video")
+    finish(engine, "preview")
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    # 原来由父任务整理过的子目录，不能在切换归属后被误记为源文件缺失。
+    (lesson / "EP01.mp4").unlink()
+    (child_root / "资料/课堂笔记.pdf").unlink()
+    (lesson / "第2讲.mp4.!qB").touch()
+    child = dict(parent, id="two", name="任务 B", source=str(child_root), target=str(tmp_path/"child_out"))
+    engine = runtime.Engine(engine.directory, {"tasks":[dict(parent, interval=60), child]})
+    cards = {c["name"]: c for c in engine.source_directories({"task_id":"one"})["directories"]}
+    assert cards["Show"]["kind"] == ("directory" if deep else "delegated")
+    if not deep:
+        assert cards["Show"]["managed_by"] == ["任务 B"]
+        for kind in ("preview", "retry_preview"):
+            rejected = engine.start(kind, {"task_id":"one","source_dir":"Show"})
+            assert not rejected["ok"] and "任务 B" in rejected["error"]
+    else:
+        assert cards["Show"]["delegated_subdirs"] == [{"path":"交给子任务","tasks":["任务 B"]}]
+    assert cards["Show extra"]["kind"] == "directory"
+    for kind in ("preview", "retry_preview"):
+        assert finish(engine, kind)["status"] == "done"
+        preview = engine.preview
+        assert preview["skipped"]["delegated_dirs"] == 1 and not preview["skipped"].get("downloading")
+        for key in ("rows", "standalone_files", "unassigned_attachments"):
+            assert not any(r["rel"].startswith(relative + "/") for r in preview[key])
+    (src / "Show extra/EP03.mp4").write_bytes(b"parent next")
     run = finish(engine, "scheduled")
-    assert run["status"] == "done" and run["result"]["download_markers"] == {"": "root.!qB"}
-    assert run["result"].get("written", 0) == 0
+    assert run["status"] == "done" and run["result"]["written"] == 1
+    assert finish(engine, "preview", task_id="two")["status"] == "done"
+    assert engine.preview["skipped"]["downloading"] == 1
 
 
-def test_qb_marker_arriving_during_execute_rescan_prevents_publication(tmp_path, monkeypatch):
+def test_legacy_download_blocks_lose_paths_but_keep_history(tmp_path):
     engine, task = setup_job(tmp_path)
-    assert finish(engine, "preview", source_dir="Show")["status"] == "done"
-    scan = engine.scan
-
-    def scan_then_start_download(*args, **kwargs):
-        data = scan(*args, **kwargs)
-        (Path(task["source"]) / "Show/新任务.!qB").touch()
-        return data
-
-    monkeypatch.setattr(engine, "scan", scan_then_start_download)
-    run = finish(engine, "execute", token=engine.preview["token"])
-    assert run["status"] == "error" and "下载中" in run["message"]
-    assert not Path(task["target"]).exists()
-    card = engine.source_directories(dict(task_id="one"))["directories"][0]
-    assert card["download_marker"] == "Show/新任务.!qB"
+    job = finish(engine, "preview")
+    path = "Show/旧文件.mp4.!qB"
+    job["result"]["download_markers"] = {"Show":path}
+    job["message"] = "目录下载中，已停止执行：" + path + "，请在下载完成后重新扫描"
+    engine.remember(task, job)
+    engine.state(task, "download_markers", {"Show":path})
+    again = runtime.Engine(engine.directory)
+    saved = again.history()[0]
+    assert saved["id"] == job["id"] and saved["result"]["paused_directories"] == 1
+    assert again.state(task, "download_markers") == {}
+    with closing(sqlite3.connect(again.control)) as con:
+        assert path not in "".join(con.iterdump())

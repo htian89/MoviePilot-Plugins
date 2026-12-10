@@ -401,6 +401,17 @@ def in_source_dir(rel, name):
     return name is None or rel.startswith(name + '/')
 
 
+def in_scan_scope(rel, task):
+    return in_source_dir(rel, task.get('_source_dir')) and not any(
+        in_source_dir(rel, folder) for folder in task.get('_delegated_sources', ()))
+
+
+def check_directory_owner(task, name):
+    owners = task.get('_delegated_sources', {}).get(name)
+    if owners:
+        raise ValueError('此目录由其他任务整理：' + '、'.join(owners))
+
+
 def validate_directory_name(name):
     if (not isinstance(name, str) or not name or name in ('.', '..') or '/' in name
             or '\x00' in name or source_directory_kind(name) != 'directory'):
@@ -431,61 +442,25 @@ def source_file_kind(path, extensions):
     return 'material'
 
 
-def download_owner(rel):
-    name, slash, _ = rel.partition('/')
-    return name if slash else ''
+def qb_download(name):
+    return name.casefold().endswith('.!qb')
 
 
-def download_blocked(rel, markers):
-    return '' in markers or download_owner(rel) in markers
-
-
-def qb_marker(directory, names):
-    for name in names:
-        if name.casefold().endswith('.!qb'):
-            path = directory / name
-            try:
-                if stat.S_ISREG(path.lstat().st_mode):
-                    return path
-            except FileNotFoundError:
-                continue
-    return None
-
-
-def root_qb_marker(source):
-    with os.scandir(source) as entries:
-        return qb_marker(source, (entry.name for entry in entries))
-
-
-def walk_error(error):
-    raise ValueError(f'无法扫描目录：{error}') from error
-
-
-def metadata_directory(name):
-    return normal(name) in IGNORED_DIRS or name.casefold() == 'eadir'
-
-
-def nested_qb_marker(directory, task):
-    # 下载器可能把未选文件放进 .unwanted。只读文件名，不跟随链接或进入 NAS 元数据目录。
-    for root, dirs, files in os.walk(directory, onerror=walk_error, followlinks=False):
+def count_unwanted_downloads(directory, task):
+    """qBittorrent 将部分临时文件放到 .unwanted，只统计常规文件。"""
+    count = 0
+    for root, dirs, names in os.walk(directory):
         check_cancel(task)
-        dirs[:] = [name for name in dirs if not metadata_directory(name)]
-        marker = qb_marker(Path(root), files)
-        if marker:
-            return marker
-    return None
-
-
-def publication_marker(task, rows):
-    source = Path(task['source'])
-    marker = root_qb_marker(source)
-    if marker:
-        return '', marker.relative_to(source).as_posix()
-    for owner in sorted({download_owner(row['rel']) for row in rows} - {''}):
-        marker = nested_qb_marker(scan_directory(source, owner), task)
-        if marker:
-            return owner, marker.relative_to(source).as_posix()
-    return None
+        skipped = task.get('_delegated_sources', {})
+        dirs[:] = [name for name in dirs if normal(name) not in IGNORED_DIRS and name.casefold() != 'eadir'
+                   and (not skipped or (Path(root) / name).relative_to(task['source']).as_posix() not in skipped)]
+        for name in names:
+            if qb_download(name):
+                try:
+                    count += stat.S_ISREG((Path(root) / name).lstat().st_mode)
+                except FileNotFoundError:
+                    continue
+    return count
 
 
 def discover(task, source):
@@ -500,49 +475,43 @@ def discover(task, source):
         counts[kind] += 1
         excluded.append(item.row)
 
-    markers = {}
+    def walk_error(error):
+        raise ValueError(f'无法扫描目录：{error}') from error
+
     selected = task.get('_source_dir')
     walk = os.walk(source, onerror=walk_error)
     if selected is not None:
+        check_directory_owner(task, selected)
         start = scan_directory(source, selected)
         before = start.lstat()
-        marker = root_qb_marker(source)
-        if marker:
-            markers[''] = marker.name
         # fwalk 不跟随扫描入口被临时替换的符号链接。
         walk = ((root, dirs, files) for root, dirs, files, _ in os.fwalk(start, onerror=walk_error))
     for root, dirs, files in walk:
         check_cancel(task)
         directory = Path(root)
         visited.add(directory)
-        owner = directory.relative_to(source).parts[0] if directory != source else ''
-        if '' in markers or owner in markers:
-            dirs.clear()
-            continue
-        marker = qb_marker(directory, files)
-        if marker:
-            markers[owner] = marker.relative_to(source).as_posix()
-            dirs.clear()
-            continue
         allowed = []
         for name in ordered(dirs):
             path = directory / name
+            if path.relative_to(source).as_posix() in task.get('_delegated_sources', ()):
+                counts['delegated_dirs'] += 1
+                relevant.update(path.parents)
+                continue
             kind = source_directory_kind(name)
-            if owner and kind != 'directory' and not metadata_directory(name) and not path.is_symlink():
-                marker = nested_qb_marker(path, task)
-                if marker:
-                    markers[owner] = marker.relative_to(source).as_posix()
-                    break
-            if path.is_symlink() or kind == 'ignored' or metadata_directory(name):
+            if path.is_symlink():
                 counts['ignored_dirs'] += 1
+            elif kind == 'ignored':
+                counts['ignored_dirs'] += 1
+                if name.casefold() == '.unwanted':
+                    downloading = count_unwanted_downloads(path, task)
+                    if downloading:
+                        counts['downloading'] += downloading
+                        relevant.update(path.parents)
             elif kind == 'disc':
                 add_skip(path, path.stat(), '完整光盘目录，需要单独导入', 'disc')
                 relevant.update(path.parents)
             else:
                 allowed.append(name)
-        if owner in markers:
-            dirs.clear()
-            continue
         dirs[:] = allowed
         disc_stems = set()
         for name in ordered(files):
@@ -551,7 +520,13 @@ def discover(task, source):
             try:
                 st = path.lstat()
             except FileNotFoundError:
-                warnings.append(f'扫描期间文件消失：{path.relative_to(source)}')
+                if not qb_download(name):
+                    warnings.append(f'扫描期间文件消失：{path.relative_to(source)}')
+                continue
+            if qb_download(name):
+                if stat.S_ISREG(st.st_mode):
+                    counts['downloading'] += 1
+                    relevant.update(path.parents)
                 continue
             if not stat.S_ISREG(st.st_mode) or name.startswith('.'):
                 counts['ignored'] += 1
@@ -595,11 +570,7 @@ def discover(task, source):
     if selected is not None and (start not in visited or not os.path.samestat(before, start.lstat())):
         raise ValueError('子目录在扫描期间发生变化，请刷新目录后重试')
     counts['empty_dirs'] = len(visited - relevant - {source})
-    if markers:
-        entries = [item for item in entries if not download_blocked(item.row['rel'], markers)]
-        excluded = [row for row in excluded if not download_blocked(row['rel'], markers)]
-        materials = [row for row in materials if not download_blocked(row['rel'], markers)]
-    return entries, excluded, materials, counts, warnings, ordered(p.name for p in visited if p.parent == source), markers
+    return entries, excluded, materials, counts, warnings, ordered(p.name for p in visited if p.parent == source)
 
 
 def identity(row):
@@ -1733,7 +1704,7 @@ def assign_standalone(rows, materials, unassigned, previous, previous_standalone
                           reason='沿用独立资料映射' if prior and not size else '',
                           estimate_bytes=size if task.get('transfer', 'link') != 'link' else 0))
     for rel, prior in history.items():
-        if rel not in by_rel and in_source_dir(rel, task.get('_source_dir')):
+        if rel not in by_rel and in_scan_scope(rel, task):
             remaining.append(dict(rel=rel, reason=f"已登记的独立资料源文件缺失，保留原映射：{prior['dest']}"))
     return (sorted(ready, key=lambda a: (natural(a['rel']), a['rel'])),
             sorted(remaining, key=lambda a: (natural(a['rel']), a['rel'])))
@@ -1786,14 +1757,13 @@ def plan(task: dict, previous: list[dict], overrides: dict | None = None, reorde
         raise ValueError('源目录与目标目录重叠')
     if not source.is_dir() or target.exists() and not target.is_dir():
         raise ValueError('源或目标目录无效')
-    items, excluded, materials, counts, warnings, scanned_directories, markers = discover(task, source)
+    items, excluded, materials, counts, warnings, scanned_directories = discover(task, source)
     previous_duplicates = [r for r in previous_duplicates if r.get('source_root') == str(source)]
     known_aliases = {(r['rel'], identity(r['source_sig'])) for r in previous_duplicates}
     preserved = {item.row['rel'] for item in items if (item.row['rel'], identity(item.row)) in known_aliases}
-    directory = task.get('_source_dir')
     local_history, outside = [], []
     for row in previous:
-        if in_source_dir(row['rel'], directory) and not download_blocked(row['rel'], markers):
+        if in_scan_scope(row['rel'], task):
             local_history.append(row)
         else:
             outside.append(row)
@@ -1864,10 +1834,7 @@ def plan(task: dict, previous: list[dict], overrides: dict | None = None, reorde
     unassigned = assign_attachments(rows, materials, target, local_history, listing, task, previous_standalone)
     standalone, unassigned = assign_standalone(rows, materials, unassigned, previous, previous_standalone,
                                                target, listing, task, blocked_shows)
-    if markers:
-        unassigned = [row for row in unassigned if not download_blocked(row['rel'], markers)]
     return dict(rows=rows, skipped=dict(counts), warnings=warnings, unassigned_attachments=unassigned,
-                download_markers=markers,
                 scanned_directories=scanned_directories,
                 standalone_files=standalone,
                 estimated_bytes=sum(r['estimate_bytes'] for r in rows) + sum(a['estimate_bytes'] for a in standalone))

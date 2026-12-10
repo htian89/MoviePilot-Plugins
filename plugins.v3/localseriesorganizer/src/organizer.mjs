@@ -75,7 +75,7 @@ export function configIssue(draft, previousUrl, previousOrderUrl = '') {
     if (source === '/') return issue('source', '源目录须为具体的资料目录。')
     if (target === '/' || overlaps(source, target)) return issue('target', '请选择与源目录分开的具体目标目录。')
     if (paths.some(p => overlaps(source, p.target))) return issue('source', '源目录与其他任务的目标目录重叠。')
-    if (paths.some(p => overlaps(target, p.target) || overlaps(target, p.source))) return issue('target', '目标目录与其他任务的源目录或目标目录重叠。')
+    if (paths.some(p => overlaps(target, p.source))) return issue('target', '目标目录与其他任务的源目录重叠。')
     paths.push({source,target})
     if (!validLimit(task.backup_days ?? 30)) return issue('backup_days','备份保留天数须为非负整数。')
     if (!Number.isInteger(Number(task.interval)) || Number(task.interval) < 0) return issue('interval','定时间隔须为 0 或正整数。')
@@ -123,8 +123,7 @@ export const directoryStateLabels = {done:'已整理',pending:'待整理',confli
     skipped:'已跳过',error:'失败',duplicate_done:'重复已登记',duplicate_pending:'重复待登记',
     duplicate_review:'重复待核对',unassigned:'未归属附件'}
 
-export function directorySummary(summary, marker) {
-  if (marker) return {label:'下载中',detail:marker,complete:false}
+export function directorySummary(summary) {
   if (!summary) return {label:'未扫描',detail:'',complete:false}
   const entries = Object.entries(summary.counts).filter(([,count]) => count > 0)
   const complete = !summary.stale && entries.length > 0 && entries.every(([key]) => key === 'done' || key === 'duplicate_done')
@@ -185,12 +184,9 @@ export function displayValue(item) {
   return String(item)
 }
 
-const resultLabels = { written:'已写入', existing:'已存在', skipped:'跳过', failed:'失败', generated:'已生成', removed:'已撤销', restored:'已恢复', kept:'保留', processed:'已处理', attachments_planned:'附件计划', attachments_written:'附件已写入', attachments_existing:'附件已存在', attachments_failed:'附件失败', standalone_planned:'独立资料计划', standalone_written:'独立资料已写入', standalone_existing:'独立资料已存在', standalone_failed:'独立资料失败', duplicates_planned:'重复计划', duplicates_recorded:'重复已登记', duplicates_existing:'重复已有', duplicates_failed:'重复登记失败' }
+const resultLabels = { downloading:'未下载完成，已跳过', paused_directories:'旧版暂停目录', written:'已写入', existing:'已存在', skipped:'跳过', failed:'失败', generated:'已生成', removed:'已撤销', restored:'已恢复', kept:'保留', processed:'已处理', attachments_planned:'附件计划', attachments_written:'附件已写入', attachments_existing:'附件已存在', attachments_failed:'附件失败', standalone_planned:'独立资料计划', standalone_written:'独立资料已写入', standalone_existing:'独立资料已存在', standalone_failed:'独立资料失败', duplicates_planned:'重复计划', duplicates_recorded:'重复已登记', duplicates_existing:'重复已有', duplicates_failed:'重复登记失败' }
 export function resultSummary(result) {
-  const counts = Object.entries(result || {}).filter(([key,n]) => resultLabels[key] && Number.isFinite(n)).map(([key,n]) => resultLabels[key] + ' ' + n).join(' · ')
-  const markers = Object.keys(result?.download_markers || {})
-  if (!markers.length) return counts
-  return [counts, markers.includes('') ? '源目录下载中' : '下载中目录 ' + markers.length].filter(Boolean).join(' · ')
+  return Object.entries(result || {}).filter(([key,n]) => resultLabels[key] && Number.isFinite(n)).map(([key,n]) => resultLabels[key] + ' ' + n).join(' · ')
 }
 
 export function coverRefreshScope(show, season) {

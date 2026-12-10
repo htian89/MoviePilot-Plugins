@@ -32,6 +32,7 @@ let ticket = 0
 let lifetime = 0
 let disposed = false
 const tasks = computed(() => data.value?.tasks || [])
+const sourceAssignments = computed(() => JSON.stringify(tasks.value.map(t => [t.id,t.source,t.name])))
 const task = computed(() => tasks.value.find(t => t.id === selected.value))
 const job = computed(() => data.value?.job)
 const running = computed(() => ['running','queued'].includes(job.value?.status))
@@ -46,7 +47,7 @@ function selectDirectory(name) {
   selectedDirectory.value = name
   browsing.value = true
 }
-watch([() => props.pluginId, selected, () => task.value?.source, () => task.value?.target], () => {
+watch([() => props.pluginId, selected, () => task.value?.source, () => task.value?.target, sourceAssignments], () => {
   selectedDirectory.value = undefined
   browsing.value = false
 })
@@ -210,7 +211,7 @@ function openPoster(scope, contextReadOnly = false) {
         <p v-if="error" class="lso-alert error" role="alert">{{error}}</p><p v-else-if="notice" class="lso-hint" role="status">{{notice}}</p>
         <nav class="lso-tabs" aria-label="任务视图"><button type="button" :aria-pressed="tab==='preview'" @click="tab='preview'">扫描预览</button><button type="button" :aria-pressed="tab==='mappings'" @click="tab='mappings'">文件映射</button><button type="button" :aria-pressed="tab==='history'" @click="tab='history'">运行记录 <span>{{history.length}}</span></button><button type="button" :aria-pressed="tab==='art'" @click="tab='art'">图片管理</button></nav>
         <div v-show="tab==='preview'">
-          <SourceDirectories :api="api" :plugin-id="pluginId" :task="task" :active="tab==='preview'" :busy="busy" :current="currentDirectory"
+          <SourceDirectories :key="sourceAssignments" :api="api" :plugin-id="pluginId" :task="task" :active="tab==='preview'" :busy="busy" :current="currentDirectory"
             :last-update="history.find(r=>r.finished_at)?.id" @select="selectDirectory" @scan="scan($event)"/>
           <template v-if="browsing && currentDirectory && tab==='preview'">
             <DirectoryRecords :key="JSON.stringify([pluginId,selected,task.source,task.target,currentDirectory])" :api="api" :plugin-id="pluginId"

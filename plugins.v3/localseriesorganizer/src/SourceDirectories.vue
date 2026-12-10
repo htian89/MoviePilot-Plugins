@@ -21,7 +21,7 @@ watch([() => props.pluginId,() => props.task.id,() => props.task.source,() => pr
     const result = apiData(await props.api.post('plugin/'+props.pluginId+'/source_directories',{task_id:props.task.id},{feedback:'silent'}))
     if (!Array.isArray(result?.directories)) throw Error('目录列表格式异常')
     if (current) directories.value = result.directories.filter(dir => !/^@?eadir$/i.test(dir.name)).map(dir => ({
-      ...dir, ...directorySummary(dir.summary, dir.download_marker),
+      ...dir, ...directorySummary(dir.summary),
       recorded:dir.summary?.updated_at ? timeFormat.format(new Date(dir.summary.updated_at)) : '',
     }))
   } catch (e) {
@@ -42,14 +42,16 @@ watch([() => props.pluginId,() => props.task.id,() => props.task.source,() => pr
     <template v-else-if="directories.length">
       <p>选择目录可查看已存记录。</p>
       <div class="lso-directory-grid">
-        <button v-for="dir in directories" :key="dir.name" type="button" class="lso-btn" :class="{'lso-directory-complete':dir.complete}"
+        <button v-for="dir in directories" :key="dir.name" type="button" class="lso-btn" :class="{'lso-directory-complete':dir.kind==='directory' && dir.complete,'lso-delegated':dir.kind==='delegated'}"
           :aria-current="dir.name === current ? 'true' : undefined" :disabled="dir.kind !== 'directory'"
           @click="emit('select',dir.name)">
           <VIcon :icon="dir.complete ? 'mdi-folder-check-outline' : 'mdi-folder-outline'" size="17"/>
           <span class="lso-directory-info"><strong>{{dir.name}}</strong>
-            <small v-if="dir.kind !== 'directory'">{{dir.kind === 'disc' ? '光盘目录' : '已忽略'}}</small>
+            <small v-if="dir.kind === 'delegated'">由 {{dir.managed_by.join('、')}} 整理</small>
+            <small v-else-if="dir.kind !== 'directory'">{{dir.kind === 'disc' ? '光盘目录' : '已忽略'}}</small>
             <template v-else>
               <small><b v-if="dir.label">{{dir.label}}</b>{{dir.label && dir.detail ? ' · ' : ''}}{{dir.detail}}</small>
+              <small v-for="child in dir.delegated_subdirs" :key="child.path">{{child.path}} · 由 {{child.tasks.join('、')}} 整理</small>
               <time v-if="dir.recorded" :datetime="dir.summary.updated_at">{{dir.recorded}}</time>
             </template>
           </span>

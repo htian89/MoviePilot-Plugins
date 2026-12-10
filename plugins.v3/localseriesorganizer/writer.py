@@ -441,7 +441,7 @@ def previous(db: Path, task: dict) -> list[dict]:
                 for name in sorted(store.attachments.get(uid, ())):
                     meta = store.objects["file", name]
                     attachments.append(dict(rel=meta["rel"], dest=name, target_identity=meta["sig"], **meta["source_sig"]))
-                if not planner.in_source_dir(row["rel"], task.get("_source_dir")):
+                if not planner.in_scan_scope(row["rel"], task):
                     # 编号和目标归属仍需预留，单目录预览无需逐一核对其他目录的目标产物。
                     rows.append(dict(row, status="existing", canonical_uid=uid, attachments=attachments))
                     continue

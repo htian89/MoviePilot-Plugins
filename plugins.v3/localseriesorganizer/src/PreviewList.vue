@@ -90,7 +90,7 @@ const groups = computed(() => {
   })
 })
 const totalReady = computed(() => rows.value.filter(r => r.status === 'ready').length)
-const hasExecutable = computed(() => rows.value.some(canPublish))
+const canExecutePreview = computed(() => rows.value.some(canPublish) || (!rows.value.length && props.preview.skipped?.downloading > 0))
 const executable = computed(() => {
   const scopes = new Set()
   for (const row of rows.value.filter(canPublish)) {
@@ -109,7 +109,7 @@ function seasonLabel(season) {
 const reviews = computed(() => rows.value.filter(needsReview).length)
 const dirty = computed(() => reorder.value !== (!retryOnly.value && Boolean(props.preview.reorder))
   || JSON.stringify(overrides.value) !== JSON.stringify(props.preview.overrides || {}))
-const skipLabels = {duplicate:'重复忽略',document:'文档',nonvideo:'非视频',non_video:'非视频',empty_dirs:'无视频目录',empty:'无视频目录', disc:'光盘来源',hidden:'隐藏文件',symlink:'符号链接',unsupported:'不支持的格式',ignored_dirs:'已忽略目录',ignored:'隐藏或特殊文件',probe:'探测失败',manual:'人工跳过'}
+const skipLabels = {delegated_dirs:'由其他任务整理的目录',downloading:'未下载完成',duplicate:'重复忽略',document:'文档',nonvideo:'非视频',non_video:'非视频',empty_dirs:'无视频目录',empty:'无视频目录', disc:'光盘来源',hidden:'隐藏文件',symlink:'符号链接',unsupported:'不支持的格式',ignored_dirs:'已忽略目录',ignored:'隐藏或特殊文件',probe:'探测失败',manual:'人工跳过'}
 watch(() => props.preview.token, () => {
   overrides.value = JSON.parse(JSON.stringify(props.preview.overrides || {}))
   reorder.value = !retryOnly.value && Boolean(props.preview.reorder)
@@ -172,11 +172,7 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
 </script>
 <template>
   <section class="lso-preview" :aria-label="retryOnly ? '重试预览' : '扫描预览'">
-    <div v-if="Object.keys(preview.download_markers || {}).length" class="lso-alert warn" role="status">
-      <strong>下载中的目录已暂停整理</strong>
-      <p v-for="(path,dir) in preview.download_markers" :key="dir">{{dir || '整个源目录'}} · {{path}}</p>
-      <p>下载完成后，重新扫描即可整理。</p>
-    </div>
+    <p v-if="preview.skipped?.downloading" class="lso-alert warn" role="status">有 {{preview.skipped.downloading}} 个文件未下载完成，已跳过。其余文件可照常整理。</p>
     <div v-if="retryOnly" class="lso-alert warn">
       <strong>重试预览</strong>
       <p>只核对尚未完成或待修复的候选，保留未纳入重试的已成功映射。需要人工确认的项目请先调整并重新预览；系统过滤项不会强行复制。</p>
@@ -215,7 +211,7 @@ function scan() { emit('scan', {source_dir:props.preview.source_dir,overrides:ov
     </div></details>
     <AttachmentList :items="preview.unassigned_attachments" unassigned/>
     <div class="lso-section-title"><h3>{{ retryOnly ? '待重试项目' : standaloneCount ? '分集及独立资料预览' : '分集预览' }}</h3>
-      <button type="button" class="lso-btn primary" :disabled="busy || dirty || editing || !hasExecutable || aiBlockers.length > 0" @click="askExecute()"><VIcon icon="mdi-play-outline" size="17"/>{{retryOnly ? '执行本次重试' : preview.source_dir ? '执行此目录' : '执行整个任务'}}</button>
+      <button type="button" class="lso-btn primary" :disabled="busy || dirty || editing || !canExecutePreview || aiBlockers.length > 0" @click="askExecute()"><VIcon icon="mdi-play-outline" size="17"/>{{retryOnly ? '执行本次重试' : preview.source_dir ? '执行此目录' : '执行整个任务'}}</button>
     </div>
     <div class="lso-filter">
       <label class="lso-search"><VIcon icon="mdi-magnify" size="18"/><input type="search" v-model="search" :aria-label="standaloneCount ? '搜索分集及独立资料' : '搜索分集'" placeholder="搜索文件、剧名或季集号" /></label>
