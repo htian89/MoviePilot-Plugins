@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import re
 import time
 
-from .engine import HistoryBusy, _digest, _now, _retry_time
+from .engine import HistoryBusy, _digest, _now, _retry_time, _rss_number
 
 
 class TransferMonitor:
@@ -19,6 +19,15 @@ class TransferMonitor:
         known = None if configured is None else {(f['id'], _digest(f['url'])) for f in configured}
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM size_policies')
+            db.executemany('INSERT INTO size_policies(feed_id,url_hash,threshold) VALUES(?,?,?)',
+                           [(f['id'], _digest(f['url']), f['pause_over_gib']) for f in feeds
+                            if f['enabled'] and f.get('pause_over_gib', 0) > 0])
+            db.executemany("""UPDATE rss_submissions SET size_check_pending=0,pause_reason=''
+                WHERE size_check_pending=1 AND download_id IN
+                (SELECT id FROM downloads WHERE feed_id=? AND feed_url_hash=?)""",
+                           [(f['id'], _digest(f['url'])) for f in (feeds if configured is None else configured)
+                            if f.get('pause_over_gib') == 0])
             db.execute('DELETE FROM missing_policies')
             db.executemany('INSERT INTO missing_policies(feed_id,url_hash) VALUES(?,?)',
                            [(f['id'], _digest(f['url'])) for f in feeds
@@ -44,6 +53,88 @@ class TransferMonitor:
                        if row['status'] == 'failed' else None)
                 db.execute("""UPDATE downloads SET retry_count=?,retry_interval_minutes=?,
                               retry_enabled=1,next_retry_at=? WHERE id=?""", (count, interval, due, row['id']))
+
+    def check_sizes(self, feed, current=lambda: True):
+        if not feed['enabled'] or not feed.get('pause_over_gib') or not current():
+            return
+        policy = (feed['id'], _digest(feed['url']), feed['pause_over_gib'])
+        with self.store._connection() as db:
+            rows = db.execute("""SELECT d.id,d.task_generation,d.downloader,d.torrent_hash,
+                s.added_at,s.client_type,s.service_key FROM rss_submissions s JOIN downloads d ON d.id=s.download_id
+                JOIN size_policies p ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash
+                WHERE s.size_check_pending=1 AND p.feed_id=? AND p.url_hash=? AND p.threshold=?
+                AND d.status='success' AND d.task_removed_at IS NULL""", policy).fetchall()
+        for row in rows:
+            if not current():
+                return
+            try:
+                with self.store.processing(row['id'], size_generation=row['task_generation']) as active:
+                    if active and current():
+                        self._check_size(feed, row, policy, current)
+            except HistoryBusy:
+                continue
+            except Exception:
+                self.log(feed, '未确认大小检查结果，将在下次检查时核对待处理任务', record_id=row['id'], error=True)
+
+    def _check_size(self, feed, row, policy, current):
+        threshold = feed['pause_over_gib']
+        limit = int(threshold * (1 << 30))
+        identity = {key: row[key] for key in ('added_at', 'client_type', 'service_key')}
+        target = (row['downloader'], row['torrent_hash'])
+        uncertain = '超限任务的暂停结果待确认，请在下载器中核对'
+        size = None
+
+        def save(reason, *, pending=True):
+            if pending and not current():
+                return False
+            with self.store._connection() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                if pending and not db.execute('SELECT 1 FROM size_policies WHERE feed_id=? AND url_hash=? AND threshold=?',
+                                              policy).fetchone():
+                    return False
+                changed = db.execute("""UPDATE rss_submissions SET size_check_pending=0,pause_reason=?
+                    WHERE download_id=? AND size_check_pending=?""", (reason, row['id'], pending)).rowcount
+                if changed and _rss_number(size, 1) is not None:
+                    db.execute('UPDATE downloads SET size=? WHERE id=?', (size, row['id']))
+            return bool(changed)
+
+        state, size = self.client.size_observation(*target, **identity)
+        if not current() or state == 'waiting':
+            return
+        consumed = False
+        if state == 'active' and size is not None and size > limit:
+            def authorize():
+                # Commit before sending: an ambiguous RPC or process crash must
+                # never cause the plugin to stop a manually resumed task again.
+                nonlocal consumed
+                consumed = save(uncertain)
+                return consumed
+
+            try:
+                state = self.client.pause_large(*target, **identity, limit_bytes=limit, authorize=authorize)
+            except Exception:
+                if not consumed:
+                    raise
+                self.log(feed, uncertain, record_id=row['id'], error=True)
+                return
+            if state == 'not_needed':
+                # The second read disagreed. Keep the check open so the next
+                # observation can record the downloader's corrected size.
+                return
+            if state in ('changed', 'missing'):
+                size = None
+        elif state == 'active' and size is not None:
+            state = 'not_needed'
+        messages = {
+            'paused': (f'文件大小超过 {threshold} GiB，已暂停，可在下载器中手动开始' if consumed else
+                       '下载器中的任务已暂停，已结束大小检查'),
+            'already_paused': '下载器中的任务已暂停，已结束大小检查',
+            'changed': '原下载任务身份已变更或无法核对，已结束大小检查',
+            'missing': '原下载任务已移除，已结束大小检查',
+            'not_needed': '',
+        }
+        if state in messages and save(messages[state], pending=not consumed) and messages[state]:
+            self.log(feed, messages[state], record_id=row['id'])
 
     def clean_missing(self, feed, current=lambda: True, *, now=None):
         if not (feed['enabled'] and feed.get('remove_missing_content') and current()):

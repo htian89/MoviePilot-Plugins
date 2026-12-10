@@ -57,6 +57,9 @@ class CreatedTask(NamedTuple):
     client_type: str
     service_key: str | None = None
     cleanup_verified: bool = True
+    pause_reason: str = ''
+    size_check_pending: bool = False
+    payload_size: int | None = None
 
 
 def downloader_service_key(service):
@@ -152,6 +155,9 @@ def parse_feeds(value):
         batch_limit = raw.get('max_new_per_refresh', 0)
         if type(batch_limit) is not int or not 0 <= batch_limit <= 10000:
             raise ValueError('单次新增上限必须为 0 至 10000 的整数')
+        threshold = raw.get('pause_over_gib', 100)
+        if type(threshold) not in (int, float) or not 0 <= threshold <= 8388607:
+            raise ValueError('超大任务暂停阈值必须为 0 至 8388607 之间的数字（GiB）')
         remove_missing = raw.get('remove_missing_content', False)
         if type(remove_missing) is not bool:
             raise ValueError('下载内容删除后的清理开关必须为布尔值')
@@ -184,6 +190,7 @@ def parse_feeds(value):
             'auto_remove_hours': retention,
             'remove_missing_content': remove_missing,
             'max_new_per_refresh': batch_limit,
+            'pause_over_gib': threshold,
             'retry_interval_minutes': retry_interval,
             'whitelist': _words(raw.get('whitelist', []), '白名单'),
             'blacklist': _words(raw.get('blacklist', []), '黑名单'),
@@ -433,6 +440,9 @@ class HistoryStore:
             )""")
             connection.execute("""CREATE TRIGGER IF NOT EXISTS forget_missing_download AFTER DELETE ON downloads
                 BEGIN DELETE FROM missing_downloads WHERE download_id=OLD.id; END""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS size_policies (
+                feed_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, threshold REAL NOT NULL
+            )""")
             connection.execute("""CREATE TABLE IF NOT EXISTS expiry_policies (
                 feed_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, hours INTEGER NOT NULL
             )""")
@@ -499,9 +509,13 @@ class HistoryStore:
                 self._migrate_submissions(connection, log)
             receipt_columns = {r['name'] for r in connection.execute('PRAGMA table_info(rss_submissions)')}
             for name, definition in (('added_at', 'INTEGER'), ('client_type', 'TEXT'),
-                                     ('service_key', 'TEXT'), ('started_at', 'TEXT')):
+                                     ('service_key', 'TEXT'), ('started_at', 'TEXT'),
+                                     ('pause_reason', "TEXT NOT NULL DEFAULT ''"),
+                                     ('size_check_pending', 'INTEGER NOT NULL DEFAULT 0')):
                 if name not in receipt_columns:
                     connection.execute(f'ALTER TABLE rss_submissions ADD COLUMN {name} {definition}')
+            connection.execute('''CREATE INDEX IF NOT EXISTS ix_rss_size_pending ON rss_submissions(download_id)
+                WHERE size_check_pending=1''')
             connection.execute("""CREATE VIEW IF NOT EXISTS submitted_downloads AS
                 SELECT d.*, s.submitted_at FROM downloads d JOIN rss_submissions s ON s.download_id=d.id
                 WHERE d.kind='download' AND d.status='success'""")
@@ -644,7 +658,7 @@ class HistoryStore:
 
     def due_items(self, feed):
         with self._connection() as connection:
-            return [dict(row) for row in connection.execute("""SELECT id AS history_id,title,description,url AS enclosure
+            return [dict(row) for row in connection.execute("""SELECT id AS history_id,title,description,size,url AS enclosure
                 FROM downloads WHERE feed_id=? AND kind='download' AND status='failed'
                 AND feed_url_hash=? AND retry_policy=? AND next_retry_at<=?
                 ORDER BY next_retry_at,id""", (feed['id'], _digest(feed['url']), _policy_key(feed), _now()))]
@@ -933,13 +947,23 @@ class HistoryStore:
 
     @staticmethod
     def _record_submission(db, identifier, now, started_at, receipt, added_at, client_type):
+        pending = False
+        if receipt and receipt.size_check_pending:
+            pending = db.execute("""SELECT 1 FROM downloads d JOIN size_policies p
+                ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=?""", (identifier,)).fetchone() is not None
+        reason = (receipt.pause_reason if receipt else '') or ('已开始下载，等待下载器上报大小' if pending else '')
         if receipt is not None:
             added_at, client_type = receipt.added_at, receipt.client_type
-        db.execute("""INSERT INTO rss_submissions(download_id,submitted_at,started_at,added_at,client_type,service_key)
-            VALUES (?,?,?,?,?,?) ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at,
+            if _rss_number(receipt.payload_size, 0) is not None:
+                db.execute('UPDATE downloads SET size=? WHERE id=?', (receipt.payload_size, identifier))
+        db.execute("""INSERT INTO rss_submissions(download_id,submitted_at,started_at,added_at,client_type,service_key,
+            pause_reason,size_check_pending)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at,
             started_at=excluded.started_at,added_at=excluded.added_at,client_type=excluded.client_type,
-            service_key=excluded.service_key""",
-                   (identifier, now, started_at, added_at, client_type, receipt.service_key if receipt else None))
+            service_key=excluded.service_key,pause_reason=excluded.pause_reason,size_check_pending=excluded.size_check_pending""",
+                   (identifier, now, started_at, added_at, client_type, receipt.service_key if receipt else None,
+                    reason, pending))
+        return reason
 
     def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True,
                receipt=None, started_at=None):
@@ -955,8 +979,9 @@ class HistoryStore:
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
             if submitted:
-                self._record_submission(connection, identifier, now, started_at, receipt, added_at, client_type)
+                reason = self._record_submission(connection, identifier, now, started_at, receipt, added_at, client_type)
                 self.track_created(connection, identifier, added_at, client_type)
+                return reason
 
     def fail(self, identifier, message, uncertain=False):
         status = 'uncertain' if uncertain else 'failed'
@@ -991,7 +1016,7 @@ class HistoryStore:
         return guard
 
     @contextmanager
-    def processing(self, identifier, *, for_expiry=False, for_missing=False, transfer_id=None):
+    def processing(self, identifier, *, for_expiry=False, for_missing=False, transfer_id=None, size_generation=None):
         """Protect a live request; a deleted or superseded reservation must skip I/O."""
         path = self._activity_path(identifier)
         guard = None
@@ -1002,6 +1027,10 @@ class HistoryStore:
                 if for_missing:
                     condition = "status='success' AND EXISTS (SELECT 1 FROM missing_downloads WHERE download_id=downloads.id)"
                 params = (identifier,)
+                if size_generation is not None:
+                    condition = """kind='download' AND status='success' AND task_generation=? AND task_removed_at IS NULL
+                        AND EXISTS (SELECT 1 FROM rss_submissions WHERE download_id=downloads.id AND size_check_pending=1)"""
+                    params = (identifier, size_generation)
                 if transfer_id is not None:
                     # The temporary issue can resolve during the RPC. Its parent
                     # stays guarded until the daemon returns, even if that row disappears.
@@ -1437,6 +1466,7 @@ class HistoryStore:
                 torrent_hash,kind,status,created_at,updated_at,d.submitted_at,task_generation,task_removed_at,size,seeders,leechers,
                 (r.added_at IS NULL OR coalesce(r.service_key,'')='') AS needs_task_preview,
                 (r.client_type IS NOT NULL AND r.added_at IS NULL) AS task_identity_unconfirmed,
+                r.pause_reason,
                 detail_url,(SELECT f.id FROM rss_favorites f WHERE f.current_history_id=d.id) AS favorite_id
                 FROM submitted_downloads d JOIN rss_submissions r ON r.download_id=d.id""" + where + ' ORDER BY d.submitted_at DESC,id DESC LIMIT ? OFFSET ?',
                               parameters + [page_size, (page - 1) * page_size])
@@ -1621,8 +1651,8 @@ class RssEngine:
             return self._record_failure(identifier, feed, uncertain=True)
         else:
             try:
-                self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type,
-                                  submitted=submitted, receipt=receipt, started_at=started_at)
+                detail = self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type,
+                                           submitted=submitted, receipt=receipt, started_at=started_at)
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.
@@ -1631,7 +1661,7 @@ class RssEngine:
             else:
                 if submitted:
                     counters['downloaded'] += 1
-                    return '新增下载', '', result[0]
+                    return '新增下载', detail, result[0]
                 counters['duplicate'] += 1
                 self.log(feed, '复用下载器已有任务，已跳过新增下载', record_id=identifier)
 

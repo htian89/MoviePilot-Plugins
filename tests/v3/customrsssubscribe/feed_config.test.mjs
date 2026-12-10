@@ -20,7 +20,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, notify: false, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
       feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, interval_minutes: 5,
-        retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, auto_remove_hours: 0, remove_missing_content: false, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
+        retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, pause_over_gib: 100, auto_remove_hours: 0, remove_missing_content: false, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
     assert.equal(saveConfig(draft).feeds[0].id, 'old-id')
@@ -209,6 +209,31 @@ test('each subscription saves its own automatic removal time in whole hours', ()
   for (const invalid of [-1, '', 2.5, null, true, 87601]) {
     draft.feeds[1].auto_remove_hours = invalid
     assert.throws(() => saveConfig(draft), /小时/)
+  }
+})
+
+test('new and upgraded subscriptions use a 100 GiB pause threshold until edited', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'old' }] })
+  const added = Object.assign(createFeed('qB'), { name: 'New', url: legacyFeed.url })
+  draft.feeds.push(added)
+  assert.deepEqual(draft.feeds.map(f => f.pause_over_gib), [100, 100])
+  for (const [input, expected] of [[' 12.75 ', 12.75], [8388607, 8388607], [0, 0], ['', 0], ['  ', 0]]) {
+    added.pause_over_gib = input
+    const saved = saveConfig(draft)
+    assert.deepEqual(saved.feeds.map(f => f.pause_over_gib), [100, expected])
+    const reopened = readConfig(structuredClone(saved))
+    assert.deepEqual(reopened.feeds.map(f => f.pause_over_gib), [100, expected])
+  }
+})
+
+test('invalid pause thresholds identify the exact field and block saving or reopening', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'old' }] })
+  const [feed] = draft.feeds
+  for (const invalid of [-0.5, 8388607.1, Infinity, NaN, true, null, [], '1e999', '0x10', '10GB']) {
+    feed.pause_over_gib = invalid
+    assert.deepEqual(Object.keys(feedErrors(feed)), ['pause_over_gib'], String(invalid))
+    assert.throws(() => saveConfig(draft), /GiB/)
+    assert.throws(() => readConfig(draft), /GiB/)
   }
 })
 

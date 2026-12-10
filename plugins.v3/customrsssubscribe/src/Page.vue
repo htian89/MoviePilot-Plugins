@@ -516,6 +516,9 @@ onBeforeUnmount(() => {
               </dd>
             </template>
             <dt>下载器</dt><dd>{{ item.downloader || '—' }}</dd>
+            <template v-if="isHistory && item.pause_reason">
+              <dt>大小规则</dt><dd>{{ item.pause_reason }}</dd>
+            </template>
             <dt>配置目录</dt><dd>{{ item.save_path || '由下载器决定' }}</dd>
             <dt>标签 / 分类</dt><dd>{{ item.tags || '—' }} / {{ item.category || '—' }}</dd>
             <dt>种子哈希</dt><dd>{{ item.torrent_hash || '—' }}</dd>

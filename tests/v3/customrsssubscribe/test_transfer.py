@@ -29,6 +29,102 @@ class TransferTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {'rss_transfer_test.engine': ENGINE}))
         self.client = module.TransferClient(SimpleNamespace(get_service=lambda name: services[name]))
 
+    def size_receipt(self, name):
+        service = self.client.services.get_service(name)
+        return dict(added_at=123, client_type=service.type, service_key=ENGINE.downloader_service_key(service))
+
+    def test_size_observation_reports_metadata_progress_and_paused_seeders(self):
+        digest = 'e' * 40
+        qb_row = dict(hash=digest, added_on=123, state='metaDL', total_size=0)
+        tr_row = SimpleNamespace(hash_string=digest, status='downloading',
+                                 fields={'addedDate': 123, 'totalSize': 0, 'metadataPercentComplete': 0})
+        self.qb.torrents_info.return_value = [qb_row]
+        self.tr.get_torrents.return_value = [tr_row]
+        for name in ('qb', 'tr'):
+            with self.subTest(name=name):
+                receipt = self.size_receipt(name)
+                self.assertEqual(self.client.size_observation(name, digest, **receipt), ('waiting', None))
+        qb_row.update(state='stalledUP', total_size=501, size=319)
+        tr_row.status = 'seeding'
+        tr_row.fields.update(totalSize=501, metadataPercentComplete=1)
+        for name in ('qb', 'tr'):
+            self.assertEqual(self.client.size_observation(name, digest, **self.size_receipt(name)), ('active', 501))
+        qb_row.update(state='stoppedUP')
+        tr_row.status = 'stopped'
+        for name in ('qb', 'tr'):
+            self.assertEqual(self.client.size_observation(name, digest, **self.size_receipt(name)), ('paused', 501))
+        self.assertNotIn('trackerStats', self.tr.get_torrents.call_args.kwargs['arguments'])
+
+    def test_size_pause_refuses_replacements_and_only_authorizes_an_active_oversize_task(self):
+        digest = 'a' * 64
+        qb_row = dict(hash=digest[:40], infohash_v2=digest, added_on=123, state='stalledUP', total_size=501)
+        receipt = self.size_receipt('qb')
+        allowed = Mock(return_value=True)
+        self.qb.torrents_info.return_value = [qb_row]
+        self.qb._request.return_value = SimpleNamespace(status_code=200, text='Ok.')
+        for version, verb in [('2.8.2', 'pause'), ('2.11.0', 'stop')]:
+            self.qb.app_web_api_version.return_value = version
+            self.assertEqual(self.client.pause_large('qb', digest, limit_bytes=500, **receipt, authorize=allowed), 'paused')
+            self.qb._request.assert_called_with('post', 'torrents', verb, data={'hashes': digest[:40]},
+                                                requests_args={'allow_redirects': False})
+        self.assertEqual(allowed.call_count, 2)
+        self.qb._request.reset_mock()
+        disallowed = Mock(return_value=False)
+        def pause(**overrides):
+            evidence = dict(receipt, **overrides)
+            return self.client.pause_large('qb', digest, limit_bytes=500, **evidence, authorize=disallowed)
+        self.assertEqual(pause(), 'waiting')
+        disallowed.assert_called_once()
+        disallowed.reset_mock()
+        for size in (500, 499):
+            qb_row.update(total_size=size)
+            self.assertEqual(pause(), 'not_needed')
+        qb_row.update(state='pausedUP', total_size=501)
+        self.assertEqual(pause(), 'already_paused')
+        qb_row.update(state='metaDL', total_size=0)
+        self.assertEqual(pause(), 'waiting')
+        qb_row.update(state='stalledUP', total_size=501, added_on=124)
+        self.assertEqual(pause(), 'changed')
+        qb_row.update(added_on=123)
+        self.assertEqual(pause(service_key='replaced'), 'changed')
+        self.assertEqual(pause(client_type='transmission'), 'changed')
+        qb_row.update(infohash_v2=digest[:40] + 'b' * 24)
+        self.assertEqual(pause(), 'changed')
+        self.qb.torrents_info.return_value = []
+        self.assertEqual(pause(), 'missing')
+        disallowed.assert_not_called()
+        self.qb._request.assert_not_called()
+
+    def test_size_pause_transmission_requires_fresh_size_identity_and_approved_intent(self):
+        # The SDK accepts only a 40-character RPC selector even for a verified v2 task.
+        digest = 'd' * 64
+        fields = {'addedDate': 123, 'totalSize': 501, 'metadataPercentComplete': 1}
+        row = SimpleNamespace(hash_string=digest, status='seeding', fields=fields)
+        self.tr.get_torrents.return_value = [row]
+        receipt = self.size_receipt('tr')
+        self.assertEqual(self.client.size_observation('tr', digest, **receipt), ('active', 501))
+        allowed = Mock(return_value=True)
+        def pause():
+            return self.client.pause_large('tr', digest, **receipt, limit_bytes=500, authorize=allowed)
+        fields['totalSize'] = 500
+        self.assertEqual(pause(), 'not_needed')
+        fields['totalSize'] = 501
+        fields['addedDate'] = 124
+        self.assertEqual(pause(), 'changed')
+        fields['addedDate'] = 123
+        row.status = 'stopped'
+        self.assertEqual(pause(), 'already_paused')
+        self.tr.get_torrents.side_effect = TimeoutError('private endpoint')
+        with self.assertRaises(RuntimeError):
+            pause()
+        allowed.assert_not_called()
+        self.tr.stop_torrent.assert_not_called()
+        self.tr.get_torrents.side_effect = None
+        row.status = 'seeding'
+        self.assertEqual(pause(), 'paused')
+        self.tr.stop_torrent.assert_called_once_with(ids=digest[:40])
+        allowed.assert_called_once()
+
     def test_history_name_uses_the_original_client_and_full_hash_without_removal_evidence(self):
         v2 = 'a' * 40 + 'b' * 24
         self.qb.torrents_info.return_value = [

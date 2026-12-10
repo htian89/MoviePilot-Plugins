@@ -25,7 +25,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.12.1'
+    plugin_version = '1.13.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -157,7 +157,7 @@ class CustomRssSubscribe(_PluginBase):
 
     @staticmethod
     def _file_size(size):
-        if not size:
+        if size is None:
             return '未知'
         for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
             if size < 1024 or unit == 'EiB':
@@ -236,6 +236,8 @@ class CustomRssSubscribe(_PluginBase):
             if not feed['enabled']:
                 continue
             phases = retry_and_scan if feed['retry_count'] else (scan,)
+            if feed.get('pause_over_gib', 0):
+                phases += (('任务大小检查', lambda f: monitor.check_sizes(f, current=current)),)
             if feed.get('remove_missing_content'):
                 phases += (('下载内容检查', lambda f: monitor.clean_missing(f, current=current)),)
             if feed.get('auto_remove_hours'):

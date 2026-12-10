@@ -93,7 +93,7 @@ class TransferClient:
         self.services = service_helper
 
     def _lookup(self, downloader, requested, *, statistics=False, expiry=False, content=False, manual=False,
-                service_key=None, name_only=False, client_type=None):
+                service_key=None, name_only=False, client_type=None, size_policy=False):
         """Read exactly matched tasks, requesting tracker statistics only for a notification."""
         wanted = {value.lower() for value in requested if isinstance(value, str) and _HASH.fullmatch(value.lower())}
         if not wanted:
@@ -102,6 +102,7 @@ class TransferClient:
         # candidates only: require a complete returned identity before recovery.
         query = sorted({value[:40] for value in wanted})
         full_v2 = {value for value in wanted if len(value) == 64}
+        single = manual or name_only or size_policy
         try:
             service = self.services.get_service(name=downloader)
             if not service or service.name != downloader or not service.config.enabled:
@@ -115,12 +116,14 @@ class TransferClient:
                 raise ManualRemovalConflict('历史记录中的下载器类型与当前配置不符')
             if kind == 'qbittorrent':
                 client = service.instance.qbc
-                options = {'requests_args': {'timeout': 2}} if statistics or manual or name_only else {}
+                options = {'requests_args': {'timeout': 2}} if statistics or single else {}
                 rows = client.torrents_info(torrent_hashes=query, **options)
             elif kind == 'transmission':
                 client = service.instance.trc
                 fields = (['hashString', 'totalSize', 'trackerStats'] if statistics
                           else ['hashString', 'status', 'error', 'percentDone'])
+                if size_policy:
+                    fields = ['hashString', 'addedDate', 'status', 'totalSize', 'metadataPercentComplete']
                 if name_only:
                     fields = ['hashString', 'name', 'addedDate']
                 if manual:
@@ -129,13 +132,13 @@ class TransferClient:
                     fields.extend(['addedDate', 'doneDate'])
                 if content:
                     fields.extend(['addedDate', 'downloadDir', 'name'])
-                options = {'timeout': 2} if statistics or manual or name_only else {}
+                options = {'timeout': 2} if statistics or single else {}
                 rows = client.get_torrents(ids=query, arguments=fields, **options)
             else:
                 raise ValueError
             if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
                 raise ValueError
-            if (manual or name_only) and len(rows) > 1:
+            if single and len(rows) > 1:
                 raise ManualRemovalConflict('下载器返回了多个候选任务，无法确认要移除的任务')
             matched = {}
             for row in rows:
@@ -143,7 +146,7 @@ class TransferClient:
                     task_hash = row['hash'].lower()
                     v1, v2 = (row.get('infohash_v1') or '').lower(), (row.get('infohash_v2') or '').lower()
                     aliases = {task_hash, v1, v2}
-                    if manual or name_only:
+                    if single:
                         # For pure v2 torrents qB's action key can be just a 40-character prefix.
                         declared = {alias for alias in (v1, v2) if alias.strip('0')}
                         if declared:
@@ -175,13 +178,15 @@ class TransferClient:
                         if value.startswith(task_hash):
                             matched.setdefault(value, (None, None))
                 for identity in wanted.intersection(aliases):
-                    if expiry or content or name_only:
+                    if expiry or content or name_only or size_policy:
                         info = row
                     elif statistics:
                         info = _statistics(kind, row)
                     else:
                         info = _qb_state(row) if kind == 'qbittorrent' else _tr_state(row)
                     matched[identity] = task_hash, info
+            if size_policy and rows and not matched:
+                raise ManualRemovalConflict('下载器返回的任务与完整种子哈希不符')
             return service, client, matched
         except ManualRemovalConflict:
             raise
@@ -222,6 +227,81 @@ class TransferClient:
         if not isinstance(name, str) or not name.strip() or re.search(r'\w+://|magnet:\?|[?&][^\s&=]+=|[\r\n]', name, re.I):
             return {'status': 'unavailable'}
         return {'status': 'present', 'name': name}
+
+    def _size_target(self, downloader, digest, added_at, client_type, service_key):
+        if (not isinstance(digest, str) or not _HASH.fullmatch(digest.lower())
+                or type(added_at) is not int or added_at <= 0 or not service_key
+                or client_type not in ('qbittorrent', 'transmission')):
+            return 'changed', None, None, None
+        digest = digest.lower()
+        try:
+            _, client, matched = self._lookup(downloader, [digest], size_policy=True,
+                                              client_type=client_type, service_key=service_key)
+        except ManualRemovalConflict:
+            return 'changed', None, None, None
+        if digest not in matched:
+            return 'missing', None, None, None
+        selector, row = matched[digest]
+        if row is None:
+            return 'waiting', None, None, None
+
+        if client_type == 'qbittorrent':
+            birth = row.get('added_on')
+            state = row.get('state')
+            stopped = state in ('pausedDL', 'pausedUP', 'stoppedDL', 'stoppedUP')
+            active = state in ('downloading', 'uploading', 'queuedDL', 'queuedUP', 'stalledDL', 'stalledUP',
+                               'forcedDL', 'forcedUP', 'allocating', 'moving', 'checkingDL', 'checkingUP')
+            size = row.get('total_size', row.get('size'))
+        else:
+            birth = row.fields.get('addedDate')
+            state = row.status
+            stopped = state == 'stopped'
+            active = state in ('download pending', 'downloading', 'seed pending', 'seeding', 'check pending', 'checking')
+            size = row.fields.get('totalSize') if row.fields.get('metadataPercentComplete') == 1 else None
+
+        if type(birth) is not int or birth <= 0:
+            return 'waiting', None, None, None
+        if birth != added_at:
+            return 'changed', None, None, None
+        if type(size) is not int or size <= 0:
+            size = None
+        if stopped:
+            return 'paused', size, client, selector
+        if not active or size is None:
+            return 'waiting', None, None, None
+        return 'active', size, client, selector
+
+    def size_observation(self, downloader, digest, *, added_at, client_type, service_key):
+        """Read the size and run state of the same task originally created for this feed."""
+        state, size, _, _ = self._size_target(downloader, digest, added_at, client_type, service_key)
+        return state, size
+
+    def pause_large(self, downloader, digest, *, added_at, client_type, service_key, limit_bytes, authorize):
+        """Recheck the receipt and size before consuming the one-time permission to pause."""
+        state, size, client, selector = self._size_target(downloader, digest, added_at, client_type, service_key)
+        if state == 'paused':
+            return 'already_paused'
+        if state != 'active':
+            return state
+        if size <= limit_bytes:
+            return 'not_needed'
+        if client_type == 'qbittorrent':
+            version = tuple(int(n) for n in client.app_web_api_version().split('.')[:2])
+            verb = 'stop' if version >= (2, 11) else 'pause'
+        if not authorize():
+            return 'waiting'
+        try:
+            if client_type == 'qbittorrent':
+                # The SDK's high-level pause retries ambiguous writes.
+                reply = client._request('post', 'torrents', verb, data={'hashes': selector},
+                                        requests_args={'allow_redirects': False})
+                if reply.status_code != 200 or reply.text.strip().lower() not in ('', 'ok.', 'ok'):
+                    raise ValueError
+            else:
+                client.stop_torrent(ids=selector[:40])
+        except Exception:
+            raise RuntimeError('下载器未确认暂停请求') from None
+        return 'paused'
 
     @staticmethod
     def _expiry_state(kind, row, expected_added, cutoff, client_type):

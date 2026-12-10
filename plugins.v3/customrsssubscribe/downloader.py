@@ -9,9 +9,9 @@ import re
 import time
 import zlib
 from uuid import uuid4
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
-from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, downloader_service_key
+from .engine import CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, _rss_number, downloader_service_key
 
 
 _MAX_METAINFO_BYTES = 20 * 1024 * 1024
@@ -194,6 +194,53 @@ def _tracks_cleanup(feed):
     return feed.get('auto_remove_hours') or feed.get('remove_missing_content')
 
 
+def _file_length(file):
+    attributes = file.get('attr', '')
+    if 'p' in attributes or 'l' in attributes:  # Padding and symlinks have no download payload.
+        return 0
+    length = file['length']
+    if type(length) is not int or length < 0:
+        raise ValueError
+    return length
+
+
+def _file_tree_length(tree):
+    if not isinstance(tree, dict) or not tree:
+        raise ValueError
+    if '' in tree:
+        if len(tree) != 1:
+            raise ValueError
+        return _file_length(tree[''])
+    return sum(_file_tree_length(child) for child in tree.values())
+
+
+def _metainfo_size(content):
+    try:
+        from torrentool.bencode import Bencode
+        from torrentool.exceptions import BencodeDecodingError
+    except ImportError:
+        return None
+    try:
+        info = Bencode.decode(content)['info']
+        if info.get('meta version') == 2:
+            return _file_tree_length(info['file tree'])
+        if 'files' in info:
+            files = info['files']
+            if not isinstance(files, list) or not files:
+                return None
+            return sum(_file_length(file) for file in files)
+        return _file_length(info)
+    except (BencodeDecodingError, AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _payload_size(content):
+    if isinstance(content, str):
+        lengths = parse_qs(urlsplit(content).query, keep_blank_values=True).get('xl', [])
+        return _rss_number(lengths[0], minimum=1) if len(lengths) == 1 else None
+    return _metainfo_size(content)
+
+
 class DownloaderAdapter:
     def __init__(self, service_helper, fetch_content=None, hash_content=None):
         self.services = service_helper
@@ -216,7 +263,8 @@ class DownloaderAdapter:
             raise SubmissionRejected.known('无法读取所选下载器，未提交下载请求') from None
         if client is None:
             raise SubmissionRejected.known('所选下载器未连接，未提交下载请求')
-        service_key = downloader_service_key(service) if capture_receipt else None
+        threshold = feed.get('pause_over_gib', 0) if expected_hash is None else 0
+        service_key = downloader_service_key(service) if capture_receipt or threshold else None
         cleanup_enabled = bool(_tracks_cleanup(feed))
         if expected_hash is not None:
             if not isinstance(expected_hash, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', expected_hash):
@@ -268,20 +316,28 @@ class DownloaderAdapter:
             raise SubmissionRejected.known('种子哈希与收藏不一致，未提交下载请求')
         if claim_hash is not None:
             claim_hash(torrent_hash)
-        verify_birth = capture_receipt or cleanup_enabled
+        size, paused, pending_size = None, False, False
+        if threshold:
+            payload_size = _payload_size(content)
+            size = _rss_number(item.get('size'), minimum=1) if payload_size is None else payload_size
+            paused = size is not None and size > threshold * (1 << 30)
+            # An RSS enclosure's length can describe the .torrent document itself.
+            pending_size = payload_size is None and not paused
+        verify_birth = capture_receipt or cleanup_enabled or pending_size
         if kind == 'qbittorrent':
-            task_id, added, added_at = self._qb_submit(client, feed, content, torrent_hash, str(mapped), verify_birth)
+            task_id, added, added_at = self._qb_submit(client, feed, content, torrent_hash, str(mapped), verify_birth, paused)
         else:
-            task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped), verify_birth)
+            task_id, added, added_at = self._tr_submit(client, feed, content, torrent_hash, str(mapped), verify_birth, paused)
         if not added:
             return ExistingTask(name, task_id)
         if type(added_at) is not int or added_at <= 0:
             added_at = None
         cleanup_verified = cleanup_enabled and added_at is not None
-        if capture_receipt:
-            return CreatedTask(name, task_id, added_at, kind, service_key, cleanup_verified=cleanup_verified)
-        if cleanup_verified:
-            return CreatedTask(name, task_id, added_at, kind)
+        if capture_receipt or cleanup_verified or paused or pending_size:
+            reason = f'文件大小超过 {threshold} GiB，已暂停添加，请在下载器中手动开始' if paused else ''
+            return CreatedTask(name, task_id, added_at if verify_birth else None, kind, service_key,
+                               cleanup_verified=cleanup_verified, pause_reason=reason, size_check_pending=pending_size,
+                               payload_size=_rss_number(size, minimum=0))
         return name, task_id
 
     def check_absent(self, downloader, digest):
@@ -329,7 +385,7 @@ class DownloaderAdapter:
                 return row
         return None
 
-    def _qb_submit(self, client, feed, content, torrent_hash, mapped, verify_birth):
+    def _qb_submit(self, client, feed, content, torrent_hash, mapped, verify_birth, paused):
         try:
             existing = self._find_qb(client, torrent_hash)
         except Exception:
@@ -339,17 +395,17 @@ class DownloaderAdapter:
 
         marker = 'MP-RSS-' + uuid4().hex
         try:
-            return self._qb_add(client, feed, content, torrent_hash, mapped, marker, verify_birth)
+            return self._qb_add(client, feed, content, torrent_hash, mapped, marker, verify_birth, paused)
         finally:
             try:
                 client.torrents_delete_tags(tags=marker)
             except Exception:
                 logging.getLogger(__name__).warning('qBittorrent 临时任务标识未能清除')
 
-    def _qb_add(self, client, feed, content, torrent_hash, mapped, marker, verify_birth):
+    def _qb_add(self, client, feed, content, torrent_hash, mapped, marker, verify_birth, paused):
         tags = feed.get('tags')
         data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
-                'paused': 'false', 'stopped': 'false'}
+                'paused': str(paused).lower(), 'stopped': str(paused).lower()}
         configured_tags = set(_labels(data['tags']))
         data['tags'] = ','.join([*_labels(data['tags']), marker])
         if mapped:
@@ -433,7 +489,7 @@ class DownloaderAdapter:
         rows = client.get_torrents(ids=torrent_hash[:40], arguments=['hashString', 'downloadDir', 'labels', 'addedDate'])
         return next((row for row in rows if row.hash_string.lower() in (torrent_hash, torrent_hash[:40])), None)
 
-    def _tr_submit(self, client, feed, content, torrent_hash, mapped, verify_birth):
+    def _tr_submit(self, client, feed, content, torrent_hash, mapped, verify_birth, paused):
         try:
             existing = self._find_tr(client, torrent_hash)
         except Exception:
@@ -451,7 +507,7 @@ class DownloaderAdapter:
         if feed.get('category'):
             labels.append(feed['category'])
         labels = list(dict.fromkeys(labels))
-        args = {'paused': False}
+        args = {'paused': paused}
         if mapped:
             args['download-dir'] = mapped
         if labels:

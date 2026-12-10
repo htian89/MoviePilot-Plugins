@@ -228,6 +228,111 @@ class AdapterTests(unittest.TestCase):
     def adapter(self, **kwargs):
         return self.module.DownloaderAdapter(self.helper, **kwargs)
 
+    def test_qb_pauses_only_when_payload_is_strictly_over_the_threshold(self):
+        from torrentool.bencode import Bencode
+
+        # A v2 tree and its v1 compatibility list describe the same files.
+        v1_files = [{'path': ['a'], 'length': 1073741823},
+                    {'path': ['.pad', '7'], 'attr': 'p', 'length': 7},
+                    {'path': ['b'], 'length': 1}]
+        tree = {'a': {'': {'length': 1073741823}}, 'dir': {'b': {'': {'length': 1}}}}
+        for info, paused in [
+            ({'length': 1073741825}, True),
+            ({'length': 1073741824}, False),
+            ({'files': v1_files}, False),
+            ({'files': [*v1_files, {'path': ['c'], 'length': 1}]}, True),
+            ({'meta version': 2, 'file tree': tree}, False),
+            ({'meta version': 2, 'file tree': {**tree, 'c': {'': {'length': 1}}}}, True),
+            ({'meta version': 2, 'file tree': tree, 'files': v1_files}, False),
+            ({'length': 0}, False),
+        ]:
+            with self.subTest(info=info):
+                self.qb.rows.clear()
+                content = Bencode.encode({'info': info})
+                adapter = self.adapter(fetch_content=lambda *_: content, hash_content=lambda _: HASH)
+                # A contradictory RSS size must not override the fetched file table.
+                item = {'size': 1 if paused else 1073741825}
+                task = adapter.submit(dict(self.feed, pause_over_gib=1), item, 'https://example.test/file')
+                data = self.qb.added[-1][0]
+                self.assertEqual((data['paused'], data['stopped']), ('true', 'true') if paused else ('false', 'false'))
+                if paused:
+                    self.assertIn('暂停', task.pause_reason)
+                    self.assertFalse(task.size_check_pending)
+                    self.assertFalse(task.cleanup_verified)
+                else:
+                    self.assertEqual(task, ('qb-main', HASH))
+
+    def test_magnet_length_then_rss_size_decides_transmission_add(self):
+        client = self.transmission()
+        for query, rss_size, paused in [
+            ('&xl=536870913', 1, True),
+            ('&xl=536870912', 1073741824, False),
+            ('', '536870913', True),
+            ('&xl=invalid', 536870913, True),
+            ('&xl=1&xl=2', 536870913, True),
+        ]:
+            with self.subTest(query=query, rss_size=rss_size):
+                client.rows.clear()
+                task = self.adapter().submit(dict(self.feed, pause_over_gib=0.5), {'size': rss_size}, URL + query)
+                self.assertIs(client.added[-1]['paused'], paused)
+                if paused:
+                    self.assertIn('暂停', task.pause_reason)
+                    self.assertFalse(task.size_check_pending)
+                else:
+                    self.assertEqual(task, ('tr-main', HASH))
+
+    def test_unknown_size_starts_with_receipt_for_a_deferred_check(self):
+        self.service.config.config = {'host': 'http://127.0.0.1', 'port': 12345}
+        for content in (URL + '&xl=-1', b'd4:infod5:filesld6:lengthi1eedeeee', b'not a torrent'):
+            with self.subTest(content=content), patch.object(self.module.time, 'sleep'):
+                self.qb.rows.clear()
+                url = content if isinstance(content, str) else 'https://example.test/file'
+                adapter = self.adapter(fetch_content=lambda *_: content, hash_content=lambda _: HASH)
+                task = adapter.submit(dict(self.feed, pause_over_gib=1), {'size': '0'}, url)
+                self.assertEqual(self.qb.added[-1][0]['stopped'], 'false')
+                self.assertIsInstance(task, self.module.CreatedTask)
+                self.assertTrue(task.size_check_pending)
+                self.assertEqual(task.pause_reason, '')
+                self.assertEqual(task.added_at, 123)
+                self.assertTrue(task.service_key)
+                self.assertFalse(task.cleanup_verified)
+
+    def test_receipt_records_verified_payload_size_within_sqlite_range(self):
+        from torrentool.bencode import Bencode
+
+        for length, stored_size in ((1073741824, 1073741824), (1073741825, 1073741825),
+                                    (2**63, None)):
+            with self.subTest(length=length), patch.object(self.module.time, 'sleep'):
+                self.qb.rows.clear()
+                # Include multiple files so each individual length fits a signed 64-bit integer.
+                info = {'files': [{'length': length // 2}, {'length': length - length // 2}]}
+                content = Bencode.encode({'info': info})
+                adapter = self.adapter(fetch_content=lambda *_: content, hash_content=lambda _: HASH)
+                task = adapter.submit(dict(self.feed, pause_over_gib=1), {'size': 1},
+                                      'https://example.test/file', capture_receipt=True)
+                self.assertEqual(task.payload_size, stored_size)
+                self.assertEqual(bool(task.pause_reason), length > 1073741824)
+
+    def test_unverified_rss_below_limit_starts_and_checks_actual_size_once(self):
+        # enclosure.length may describe the metainfo file returned by the URL.
+        for content in (URL, b'd4:infod4:name7:Exampleee'):
+            with self.subTest(content=content), patch.object(self.module.time, 'sleep'):
+                self.qb.rows.clear()
+                url = content if isinstance(content, str) else 'https://example.test/file'
+                adapter = self.adapter(fetch_content=lambda *_: content, hash_content=lambda _: HASH)
+                task = adapter.submit(dict(self.feed, pause_over_gib=1), {'size': 4096}, url, capture_receipt=True)
+                self.assertTrue(task.size_check_pending)
+                self.assertEqual(self.qb.added[-1][0]['stopped'], 'false')
+
+    def test_favorite_replay_and_disabled_threshold_always_start_normally(self):
+        for threshold, expected in ((1, HASH), (0, None)):
+            with self.subTest(threshold=threshold):
+                self.qb.rows.clear()
+                task = self.adapter().submit(dict(self.feed, pause_over_gib=threshold),
+                                             {'size': 2147483648}, URL, expected_hash=expected)
+                self.assertEqual(self.qb.added[-1][0]['stopped'], 'false')
+                self.assertEqual(task, ('qb-main', HASH))
+
     def test_bookmarks_cache_original_tracker_metadata_and_keep_magnets(self):
         from unittest.mock import Mock
         self.qb.torrents_export = Mock(return_value=b'same info, other tracker')
@@ -317,7 +422,8 @@ class AdapterTests(unittest.TestCase):
         for hours in (0, 1):
             with self.subTest(auto_remove_hours=hours):
                 self.qb.rows.clear()
-                result = self.adapter().submit(dict(self.feed, auto_remove_hours=hours), {}, URL)
+                result = self.adapter().submit(dict(self.feed, auto_remove_hours=hours, pause_over_gib=1),
+                                               {'size': 2147483648}, URL)
                 self.assertIsInstance(result, self.module.ExistingTask)
 
     def test_matching_qb_receipt_proves_creation_even_if_the_marker_is_missing(self):
@@ -715,7 +821,7 @@ class AdapterTests(unittest.TestCase):
         client = self.transmission()
         client.response['arguments'] = {'torrent-duplicate': {'hashString': HASH, 'name': 'title', 'id': 42}}
         client.ignore_labels_on_add = True
-        result = self.adapter().submit(self.feed, {}, URL)
+        result = self.adapter().submit(dict(self.feed, pause_over_gib=1), {}, URL)
         self.assertEqual(result, ('tr-main', HASH))
         self.assertIsInstance(result, self.module.ExistingTask)
         self.assertEqual(client.changed, [])

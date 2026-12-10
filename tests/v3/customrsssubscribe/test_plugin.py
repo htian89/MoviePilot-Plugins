@@ -923,9 +923,10 @@ class PluginTests(unittest.TestCase):
             self.assertTrue(current())
             events.append(('expiry', feed['id']))
         self.plugin._monitor.expire = expire
+        self.plugin._monitor.check_sizes = lambda feed, *, current: events.append(('size', feed['id']))
         self.plugin.retry_pending()
-        expected = [(phase, feed['id']) for feed in self.feeds for phase in ('download', 'rss', 'transfer')]
-        self.assertCountEqual(events, [*expected, ('transfer', 'observe-only'), ('expiry', 'observe-only')])
+        expected = [(phase, feed['id']) for feed in self.feeds for phase in ('download', 'rss', 'transfer', 'size')]
+        self.assertCountEqual(events, [*expected, ('transfer', 'observe-only'), ('size', 'observe-only'), ('expiry', 'observe-only')])
 
     def test_transfer_scan_can_detect_a_stop_before_contacting_downloader(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
