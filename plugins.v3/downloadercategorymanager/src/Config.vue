@@ -28,6 +28,11 @@ const confirmSwitch = ref(false)
 const endpoint = action => `plugin/${props.pluginId}/${action}`
 const keyOf = row => JSON.stringify([row.kind, row.path])
 
+function responseData(response) {
+  if (response?.success === false) throw new Error(response.message || '')
+  return response?.data ?? response
+}
+
 function loadDraft(name) {
   const prior = saved.value[name] || { roots: {}, categories: [] }
   const byKey = new Map(prior.categories.map(row => [keyOf(row), row]))
@@ -61,7 +66,7 @@ const showMoveWarning = computed(() => plan.value?.relocation !== false && updat
 
 function payload() {
   const categories = profile.value.categories.map(({ kind, path, alias, enabled, custom }) =>
-    ({ kind, path, alias: alias.trim(), enabled, custom }))
+    ({ kind, path, alias: (alias || '').trim(), enabled, custom }))
   return { downloader: selected.value, profile: { roots: { ...profile.value.roots }, categories } }
 }
 
@@ -109,8 +114,9 @@ async function perform(action, fallback) {
   try {
     await action()
   } catch (failure) {
-    const detail = failure?.response?.data?.detail
-    error.value = typeof detail === 'string' ? detail : fallback
+    const reply = failure?.response?.data
+    const detail = reply?.detail || reply?.message
+    error.value = typeof detail === 'string' ? detail : failure?.message || fallback
   } finally {
     busy.value = false
   }
@@ -118,7 +124,7 @@ async function perform(action, fallback) {
 
 function load() {
   return perform(async () => {
-    const data = await props.api.get(endpoint('settings'))
+    const data = responseData(await props.api.get(endpoint('settings'), { feedback: 'silent' }))
     options.value = data.downloaders
     saved.value = data.profiles
     catalog.value = data.catalog
@@ -129,7 +135,7 @@ function load() {
 function save() {
   return perform(async () => {
     const body = payload()
-    const data = await props.api.post(endpoint('save'), body)
+    const data = responseData(await props.api.post(endpoint('save'), body, { feedback: 'silent' }))
     saved.value[body.downloader] = data.profile
     loadDraft(body.downloader)
     dirty.value = false
@@ -142,7 +148,7 @@ function loadPreview() {
   results.value = []
   updates.value = []
   return perform(async () => {
-    plan.value = await props.api.post(endpoint('preview'), payload(), { timeout: 60000 })
+    plan.value = responseData(await props.api.post(endpoint('preview'), payload(), { feedback: 'silent', timeout: 60000 }))
   }, '无法预览分类变更。')
 }
 
@@ -150,7 +156,7 @@ function apply() {
   const body = { ...payload(), revision: plan.value.revision, updates: [...updates.value] }
   plan.value = null
   return perform(async () => {
-    const data = await props.api.post(endpoint('apply'), body, { timeout: 300000 })
+    const data = responseData(await props.api.post(endpoint('apply'), body, { feedback: 'silent', timeout: 300000 }))
     results.value = data.results
     const succeeded = data.results.filter(row => row.status === 'applied').length
     notice.value = `已核实 ${succeeded} 项写入，${data.results.length - succeeded} 项需要核对。`
@@ -178,7 +184,7 @@ onMounted(load)
               placeholder="填写 qBittorrent 内可见的绝对路径" variant="outlined" density="compact"
               @update:model-value="value => { profile.roots[kind] = value || ''; changed() }" />
             <div v-for="row in rows" :key="keyOf(row)" class="category">
-              <VCheckboxBtn v-model="row.enabled" :aria-label="'同步 ' + row.name" @update:model-value="changed" />
+              <input v-model="row.enabled" type="checkbox" :aria-label="'同步 ' + row.name" @change="changed" />
               <div class="category-name"><strong>{{ row.name }}</strong><small>{{ row.path }} · {{ row.source }}</small></div>
               <VTextField v-model="row.alias" :aria-label="row.name + ' 的 qB 分类名'" placeholder="沿用分类路径"
                 label="qB 分类名（可选）" hide-details variant="outlined" density="compact"
