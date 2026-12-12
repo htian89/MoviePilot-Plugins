@@ -18,7 +18,7 @@ class DownloaderCategoryManager(_PluginBase):
     plugin_name = '下载器分类管理'
     plugin_desc = '按 qBittorrent 实例配置电影、电视剧和音乐分类及保存路径。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.0.2'
+    plugin_version = '1.0.3'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'downloadercategorymanager_'

@@ -136,7 +136,7 @@
     "name": "下载器分类管理",
     "description": "按 qBittorrent 实例配置电影、电视剧和音乐分类及保存路径。",
     "labels": "下载器,qBittorrent,分类",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/downloadercategorymanager/README.md",
     "author": "htian89",
@@ -144,6 +144,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.3": "预览默认勾选待更新项，支持全选和取消全选，应用前确认已有路径变更并提示不可用原因。",
       "v1.0.2": "修复打开插件详情时提示无法加载组件的问题，详情和配置入口均可管理分类。",
       "v1.0.1": "兼容 MoviePilot 插件接口的响应格式，修复配置页读取和同步结果显示。",
       "v1.0.0": "按 qB 下载器分别配置三类下载根目录，预填内置分类并支持自定义子分类、差异预览和批量同步。"

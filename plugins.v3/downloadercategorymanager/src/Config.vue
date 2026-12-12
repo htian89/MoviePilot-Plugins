@@ -60,9 +60,25 @@ watch(selected, name => {
 const groups = computed(() => Object.entries(media).map(([kind, title]) => ({
   kind, title, rows: profile.value.categories.filter(row => row.kind === kind),
 })))
-const canApply = computed(() => plan.value && !plan.value.rows.some(row => row.status === 'conflict') &&
-  (plan.value.rows.some(row => row.status === 'create') || updates.value.length > 0))
-const showMoveWarning = computed(() => plan.value?.relocation !== false && updates.value.length > 0)
+function namesFor(action) {
+  const rows = plan.value?.rows || []
+  return [...new Set(rows.filter(row => row.status === action).map(row => row.name))]
+}
+
+const updateNames = computed(() => namesFor('update'))
+const createCount = computed(() => namesFor('create').length)
+const confirmUpdates = ref(false)
+const blockedReason = computed(() => {
+  const rows = plan.value?.rows || []
+  if (rows.some(row => row.status === 'conflict')) return '请为同名冲突项设置不同的 qB 分类名，或取消勾选冲突项后重新预览。'
+  if (createCount.value || updates.value.length) return ''
+  if (updateNames.value.length) return '请在更新列勾选要修改的分类，或点击「全选更新」。'
+  if (rows.some(row => row.status === 'unsupported_update')) return '带自定义做种限制的分类需在 qB 客户端中更新。'
+  if (rows.some(row => row.status === 'missing_root')) return '请填写启用分类的下载根目录后重新预览。'
+  if (rows.every(row => row.status === 'disabled')) return '请勾选要同步的分类后重新预览。'
+  return '所选分类的路径已一致。'
+})
+const showMoveWarning = computed(() => plan.value && plan.value.relocation !== false && updates.value.length > 0)
 
 function payload() {
   const categories = profile.value.categories.map(({ kind, path, alias, enabled, custom }) =>
@@ -149,12 +165,16 @@ function loadPreview() {
   updates.value = []
   return perform(async () => {
     plan.value = responseData(await props.api.post(endpoint('preview'), payload(), { feedback: 'silent', timeout: 60000 }))
+    updates.value = [...updateNames.value]
   }, '无法预览分类变更。')
 }
 
 function apply() {
+  confirmUpdates.value = false
+  if (busy.value || !plan.value || blockedReason.value) return
   const body = { ...payload(), revision: plan.value.revision, updates: [...updates.value] }
   plan.value = null
+  updates.value = []
   return perform(async () => {
     const data = responseData(await props.api.post(endpoint('apply'), body, { feedback: 'silent', timeout: 300000 }))
     results.value = data.results
@@ -208,10 +228,19 @@ onMounted(load)
       <section v-if="plan || results.length" class="preview" aria-label="同步详情">
         <div class="preview-head">
           <h3>{{ plan ? '分类变更预览' : '同步结果' }}</h3>
-          <VBtn v-if="plan" color="primary" :disabled="!canApply || busy" @click="apply">应用到此下载器</VBtn>
+          <template v-if="plan">
+            <span>创建 {{ createCount }} 项 · 更新 {{ updates.length }} / {{ updateNames.length }} 项</span>
+            <VBtn v-if="updateNames.length" variant="tonal" size="small"
+              @click="updates = updates.length === updateNames.length ? [] : [...updateNames]">
+              {{ updates.length === updateNames.length ? '取消全选更新' : '全选更新' }}
+            </VBtn>
+            <VBtn color="primary" :disabled="!!blockedReason || busy"
+              @click="updates.length ? confirmUpdates = true : apply()">应用到此下载器</VBtn>
+          </template>
         </div>
+        <VAlert v-if="plan && blockedReason" type="info" variant="tonal" density="compact">{{ blockedReason }}</VAlert>
         <VAlert v-if="showMoveWarning" type="warning" variant="tonal" density="compact">
-          {{ plan.relocation ? '此 qB 的自动管理设置可能在分类路径更新后移动现有任务。' : '无法读取 qB 的自动迁移设置，更新分类路径可能移动现有任务。' }}
+          {{ plan?.relocation ? '此 qB 的自动管理设置可能在分类路径更新后移动现有任务。' : '无法读取 qB 的自动迁移设置，更新分类路径可能移动现有任务。' }}
         </VAlert>
         <div class="table-wrap">
           <table>
@@ -229,6 +258,19 @@ onMounted(load)
       </section>
     </fieldset>
     <VProgressLinear v-if="busy" indeterminate color="primary" aria-label="正在处理请求" />
+    <VDialog v-model="confirmUpdates" max-width="460">
+      <VCard title="确认更新分类路径">
+        <VCardText>
+          将在「{{ selected }}」中创建 {{ createCount }} 个分类，并修改 {{ updates.length }} 个已有分类的保存路径。
+          <p v-if="showMoveWarning">qB 自动管理可能移动已有任务的文件。</p>
+        </VCardText>
+        <VCardActions>
+          <VSpacer />
+          <VBtn @click="confirmUpdates = false">返回预览</VBtn>
+          <VBtn color="primary" :disabled="busy" @click="apply">确认应用</VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
     <VDialog v-model="confirmSwitch" max-width="420">
       <VCard title="切换下载器？" text="此下载器有尚未保存的配置。">
         <VCardActions><VSpacer /><VBtn @click="confirmSwitch = false">继续编辑</VBtn>
@@ -241,6 +283,7 @@ onMounted(load)
 
 <style scoped>
 .manager { display: grid; gap: 12px; padding: 16px; }
+input[type="checkbox"] { appearance: auto; width: 18px; height: 18px; cursor: pointer; accent-color: rgb(var(--v-theme-primary)); }
 .editor { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 16px; }
 .category { display: grid; grid-template-columns: auto minmax(100px, 1fr) minmax(125px, 1fr) auto; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity)); }
 .category-name { min-width: 0; overflow-wrap: anywhere; }
