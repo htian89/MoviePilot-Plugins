@@ -992,6 +992,43 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(len(self.plugin.get_service()),2)
         self.assertFalse(self.plugin.run('first')['success'])
 
+    def test_manual_run_reads_only_selected_feed_immediately_during_retry_wait(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        seen = []
+        entries = [{'title': 'One', 'link': 'https://example.test/item'}]
+        def fetch(feed):
+            seen.append(feed['id'])
+            return None if len(seen) == 1 else entries
+        self.plugin._fetch = fetch
+        self.plugin._submit = Mock(return_value=('qb', 'a' * 40))
+        self.assertEqual(self.plugin.refresh_feed('first')['fetch_failed'], 1)
+        self.plugin.refresh_feed('first')
+        self.assertEqual(seen, ['first'])
+        result = self.plugin.run('first')
+        self.assertEqual(list(result['results']), ['first'])
+        self.assertEqual(result['results']['first']['downloaded'], 1)
+        self.assertEqual(self.plugin.run('first')['results']['first']['duplicate'], 1)
+        self.assertEqual(seen, ['first'] * 3)
+        self.plugin._submit.assert_called_once()
+
+    def test_manual_run_reports_a_read_already_in_progress(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        started, release = threading.Event(), threading.Event()
+        def fetch(feed):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return []
+        self.plugin._fetch = Mock(side_effect=fetch)
+        with ThreadPoolExecutor(1) as pool:
+            scheduled = pool.submit(self.plugin.refresh_feed, 'first')
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertTrue(self.plugin.run('first')['results']['first'].get('skipped'))
+            finally:
+                release.set()
+            self.assertEqual(scheduled.result()['seen'], 0)
+        self.plugin._fetch.assert_called_once()
+
     def test_invalid_config_disables_all_jobs_and_preserves_data(self):
         self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
         path=self.plugin._store.path

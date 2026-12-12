@@ -1,6 +1,6 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
-import { createFeed, feedErrors, feedHostname, feedTags, readConfig, refreshLabel, saveConfig } from './feedConfig.mjs'
+import { createFeed, feedErrors, feedHostname, feedTags, readConfig, refreshLabel, runFeedback, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps({
@@ -19,11 +19,13 @@ const formWarning = ref('')
 const openId = ref(null)
 const attemptedSave = ref(false)
 const confirmation = ref(null)
+const runs = ref(new Map())
 let lastSent
 
 watch(() => props.initialConfig, model => {
   // The host echoes the save payload into this prop before the PUT completes.
   if (toRaw(model) === lastSent) return
+  runs.value.clear()
   options.value = (Array.isArray(model?.downloader_options) ? model.downloader_options : [])
     .filter(option => typeof option?.name === 'string' && option.name)
   formWarning.value = model?.form_error || ''
@@ -46,6 +48,43 @@ const canRebuild = computed(() => props.initialConfig && Object.hasOwn(props.ini
 const errors = computed(() => attemptedSave.value && draft.value
   ? new Map(draft.value.feeds.map(feed => [feed.id, feedErrors(feed)])) : new Map())
 const field = { variant: 'outlined', density: 'comfortable', hideDetails: 'auto', mobileLayout: false }
+
+const savedConfig = computed(() => original.value ? JSON.parse(original.value) : null)
+const runBlocks = computed(() => {
+  const saved = savedConfig.value
+  const savedFeeds = new Map(saved?.feeds.map(feed => [feed.id, feed]))
+  const blocks = new Map()
+  for (const feed of draft.value?.feeds || []) {
+    const prior = savedFeeds.get(feed.id)
+    let reason = ''
+    if (!prior) reason = '保存此订阅后可执行。'
+    else if (draft.value.enabled !== saved.enabled || draft.value.notify !== saved.notify ||
+      JSON.stringify(feed) !== JSON.stringify(prior)) reason = '请先保存修改，再执行此订阅。'
+    else if (!saved.enabled) reason = '启用自动下载后可执行。'
+    else if (!feed.enabled) reason = '启用此订阅后可执行。'
+    if (reason) blocks.set(feed.id, reason)
+  }
+  return blocks
+})
+watch(() => props.pluginId, () => runs.value.clear())
+onBeforeUnmount(() => runs.value.clear())
+
+async function runFeed(feed) {
+  const id = feed.id
+  if (!id || runBlocks.value.has(id) || runs.value.get(id)?.pending) return
+  const pending = Symbol()
+  runs.value.set(id, { pending, text: '正在读取订阅并处理匹配条目…' })
+  let result
+  try {
+    const query = new URLSearchParams({ feed_id: id })
+    const response = await props.api.post(`plugin/${props.pluginId}/run?${query}`, null,
+      { feedback: 'silent', timeout: 300000 })
+    result = runFeedback(response, id)
+  } catch {
+    result = { type: 'error', text: '未收到执行结果，请先在运行历史或插件日志中核对。' }
+  }
+  if (runs.value.get(id)?.pending === pending) runs.value.set(id, result)
+}
 
 function downloaderType(feed) {
   return String(options.value.find(option => option.name === feed.downloader)?.type || '').toLowerCase()
@@ -248,16 +287,25 @@ function backupOriginal() {
           <VBtn class="add-feed" variant="tonal" color="primary" prepend-icon="mdi-plus" @click="addFeed">添加订阅</VBtn>
         </div>
         <article v-for="(feed, index) in draft.feeds" :key="feed.id" class="feed-card" :class="{ expanded: openId === feed.id }">
-          <button type="button" class="feed-toggle" :id="`${prefix}-toggle-${index}`" :aria-expanded="openId === feed.id"
-            :aria-controls="`${prefix}-panel-${index}`" @click="openId = openId === feed.id ? null : feed.id">
-            <span class="feed-icon"><VIcon icon="mdi-rss" size="20" /></span>
-            <span class="feed-summary">
-              <strong>{{ feed.name || '未命名订阅' }}</strong>
-              <span class="feed-meta"><span v-if="feedHostname(feed.url)">{{ feedHostname(feed.url) }}</span><span>{{ refreshLabel(feed.interval_minutes) }}</span><span v-if="feed.downloader">{{ feed.downloader }}</span></span>
-            </span>
-            <span class="feed-status" :class="{ active: feed.enabled }">{{ feed.enabled ? '已启用' : '已停用' }}</span>
-            <VIcon :icon="openId === feed.id ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="20" />
-          </button>
+          <div class="feed-heading">
+            <button type="button" class="feed-toggle" :id="`${prefix}-toggle-${index}`" :aria-expanded="openId === feed.id"
+              :aria-controls="`${prefix}-panel-${index}`" @click="openId = openId === feed.id ? null : feed.id">
+              <span class="feed-icon"><VIcon icon="mdi-rss" size="20" /></span>
+              <span class="feed-summary">
+                <strong>{{ feed.name || '未命名订阅' }}</strong>
+                <span class="feed-meta"><span v-if="feedHostname(feed.url)">{{ feedHostname(feed.url) }}</span><span>{{ refreshLabel(feed.interval_minutes) }}</span><span v-if="feed.downloader">{{ feed.downloader }}</span></span>
+              </span>
+              <span class="feed-status" :class="{ active: feed.enabled }">{{ feed.enabled ? '已启用' : '已停用' }}</span>
+              <VIcon :icon="openId === feed.id ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="20" />
+            </button>
+            <VBtn type="button" variant="tonal" color="primary" size="small" prepend-icon="mdi-play"
+              :aria-label="`立即执行：${feed.name || '未命名订阅'}`" :aria-describedby="`${prefix}-run-${index}`"
+              :disabled="runBlocks.has(feed.id) || Boolean(runs.get(feed.id)?.pending)"
+              :loading="Boolean(runs.get(feed.id)?.pending)" @click="runFeed(feed)">立即执行</VBtn>
+          </div>
+          <p :id="`${prefix}-run-${index}`" role="status" class="run-feedback" :class="runs.get(feed.id)?.type">{{
+            runBlocks.get(feed.id) || runs.get(feed.id)?.text
+          }}</p>
           <div v-if="openId === feed.id" :id="`${prefix}-panel-${index}`" role="region" :aria-labelledby="`${prefix}-toggle-${index}`" class="feed-editor">
             <fieldset>
               <legend>基本设置</legend>
@@ -403,8 +451,12 @@ function backupOriginal() {
 .empty-list .v-btn { margin-top: .5rem; }
 .feed-card { min-width: 0; border: 1px solid var(--line); border-radius: .8rem; }
 .feed-card.expanded { border-color: rgba(var(--v-theme-primary), .55); }
+.feed-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding-inline-end: .8rem; border-radius: inherit; }
+.run-feedback:not(:empty) { margin: 0 1rem .65rem; color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.run-feedback.error { color: rgb(var(--v-theme-error)); }
+.run-feedback.warning { color: rgb(var(--v-theme-warning)); }
 .feed-toggle { width: 100%; gap: .75rem; padding: .8rem 1rem; text-align: start; color: inherit; border-radius: inherit; }
-.feed-toggle:is(:hover, :focus-visible), .expanded > .feed-toggle { background: rgba(var(--v-theme-primary), .05); }
+.feed-toggle:is(:hover, :focus-visible), .expanded > .feed-heading { background: rgba(var(--v-theme-primary), .05); }
 .feed-toggle:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 2px; }
 .feed-icon { width: 2.15rem; height: 2.15rem; color: var(--muted); background: rgba(var(--v-theme-on-surface), .06); }
 .feed-summary { display: grid; flex: 1; min-width: 0; gap: .15rem; }

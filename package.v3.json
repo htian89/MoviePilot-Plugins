@@ -95,7 +95,7 @@
     "name": "多源 RSS 自动下载",
     "description": "定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。",
     "labels": "RSS,订阅,下载",
-    "version": "1.14.0",
+    "version": "1.15.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -103,6 +103,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.15.0": "订阅列表支持逐条立即执行，在卡片上查看本次读取、新增下载、重复和失败等结果。",
       "v1.14.0": "运行历史支持按下载器里的任务名称搜索，可与订阅、状态、标签及分类组合筛选。已保存的名称在任务移除后仍能搜索。",
       "v1.13.0": "新增每订阅的超大任务暂停阈值，默认 100 GiB。超限任务暂停添加，大小未知时先下载，待下载器上报后再判断。",
       "v1.12.1": "收藏写入后立即返回，种子文件在后台逐条缓存，慢链接不再阻塞批量收藏进度。批量操作显示当前条目，展开运行历史可查看下载器中的任务名称。",

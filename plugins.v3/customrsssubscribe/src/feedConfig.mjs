@@ -144,6 +144,28 @@ export function refreshLabel(value) {
   return period ? `Cron · ${period}` : '刷新周期待填写'
 }
 
+export function runFeedback(response, feedId) {
+  const data = response?.data ?? response
+  if (response?.success === false || data?.success === false) {
+    return { type: 'error', text: '订阅未能执行，请确认自动下载和此订阅已启用。' }
+  }
+  const result = data?.results && Object.hasOwn(data.results, feedId) ? data.results[feedId] : null
+  if (data?.success !== true || !result || typeof result !== 'object') {
+    return { type: 'error', text: '未收到此订阅的执行结果，请查看插件日志。' }
+  }
+  if (result.skipped) return { type: 'warning', text: '本次未执行，订阅正在读取或配置已变更。' }
+  if (result.fetch_failed) return { type: 'error', text: 'RSS 读取失败，请检查订阅地址或插件日志。' }
+  if (!Number.isInteger(result.seen) || !Number.isInteger(result.downloaded)) {
+    return { type: 'error', text: '未能确认刷新结果，请查看插件日志。' }
+  }
+  const parts = [`读取 ${result.seen} 条`, `新增下载 ${result.downloaded} 条`]
+  for (const [key, label] of [['duplicate', '重复'], ['filtered', '过滤'], ['invalid', '无效'],
+    ['held', '超限暂缓'], ['failed', '失败'], ['uncertain', '待确认']]) {
+    if (Number.isSafeInteger(result[key]) && result[key] > 0) parts.push(`${label} ${result[key]} 条`)
+  }
+  return { type: result.held || result.failed || result.uncertain ? 'warning' : 'success', text: parts.join('，') + '。' }
+}
+
 export function feedErrors(feed) {
   const errors = {}
   if (!feed.name?.trim()) errors.name = '请输入订阅名称'

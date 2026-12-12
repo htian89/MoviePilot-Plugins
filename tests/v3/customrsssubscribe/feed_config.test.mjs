@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createFeed, feedErrors, feedTags, readConfig, saveConfig } from '../../../plugins.v3/customrsssubscribe/src/feedConfig.mjs'
+import { createFeed, feedErrors, feedTags, readConfig, runFeedback, saveConfig } from '../../../plugins.v3/customrsssubscribe/src/feedConfig.mjs'
+
+test('manual execution displays counters only for the requested subscription', () => {
+  const response = { success: true, results: { other: { seen: 99 }, selected: { seen: 4, downloaded: 1, duplicate: 2, filtered: 1 } } }
+  const status = runFeedback({ data: response }, 'selected')
+  assert.equal(status.type, 'success')
+  for (const part of ['读取 4', '新增下载 1', '重复 2', '过滤 1']) assert.ok(status.text.includes(part))
+  assert.equal(runFeedback(response, 'absent').type, 'error')
+  assert.equal(runFeedback({ success: false, data: response }, 'selected').type, 'error')
+  for (const [result, type] of [[{ fetch_failed: 1 }, 'error'], [{ skipped: true }, 'warning'],
+    [{ seen: 3, downloaded: 0, held: 3 }, 'warning'], [{ failed: 1 }, 'error'],
+    [{ seen: 1, downloaded: 0, uncertain: 1 }, 'warning']]) {
+    assert.equal(runFeedback({ success: true, results: { selected: result } }, 'selected').type, type)
+  }
+})
 
 const legacyFeed = {
   url: 'https://rss.example.org/feed?secret=a%2Bb&sort=desc',

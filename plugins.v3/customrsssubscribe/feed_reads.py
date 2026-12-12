@@ -38,7 +38,7 @@ class FeedReads:
                 VALUES(?,?,?,?)""", [(*key, feed['retry_count'], feed['retry_interval_minutes'])
                                       for key, feed in active.items()])
 
-    def _claim(self, key, retry_only):
+    def _claim(self, key, retry_only, manual):
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute("""SELECT attempts,lease_until,next_retry_at FROM rss_reads
@@ -47,7 +47,7 @@ class FeedReads:
             if not row or (row['lease_until'] and row['lease_until'] > now):
                 return None
             due = row['next_retry_at']
-            if (due is None and retry_only) or (due and due > now):
+            if (due is None and retry_only) or (due and due > now and not manual):
                 return None
             # RSS reads have no downloader side effect. A new worker may repeat
             # a lost read after the lease expires; only the current token wins.
@@ -57,10 +57,10 @@ class FeedReads:
                        (token, until, *key))
             return token, row['attempts'] + 1 if due else 1
 
-    def read(self, feed, fetch, *, retry_only=False):
+    def read(self, feed, fetch, *, retry_only=False, manual=False):
         """Return items, SKIPPED_READ for skipped work, or False for a recorded read failure."""
         key = (feed['id'], _digest(feed['url']))
-        claim = self._claim(key, retry_only)
+        claim = self._claim(key, retry_only, manual)
         if not claim:
             return SKIPPED_READ
         token, attempt = claim

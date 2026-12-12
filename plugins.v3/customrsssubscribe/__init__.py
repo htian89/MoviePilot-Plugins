@@ -12,7 +12,7 @@ from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
 
 from .downloader import DownloaderAdapter
-from .engine import HistoryBusy, HistoryStore, RssEngine, SubmissionRejected, _digest, parse_feeds
+from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, parse_feeds
 from .favorite_cache import FavoriteCache
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
@@ -25,7 +25,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.14.0'
+    plugin_version = '1.15.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -210,11 +210,11 @@ class CustomRssSubscribe(_PluginBase):
     def _fetch(feed):
         return RssHelper().parse(feed['url'], proxy=feed.get('proxy', False))
 
-    def _read(self, feed, generation, *, retry_only=False):
+    def _read(self, feed, generation, **read_options):
         reads = self._reads
         if not self._current(generation):
             return []
-        items = reads.read(feed, self._fetch, retry_only=retry_only)
+        items = reads.read(feed, self._fetch, **read_options)
         # A reload during RSS I/O invalidates the result before the engine claims any items.
         return items if self._current(generation) else []
 
@@ -273,7 +273,7 @@ class CustomRssSubscribe(_PluginBase):
 
         return DownloaderAdapter(DownloaderHelper()).submit(feed, item, url, claim_hash=claim, capture_receipt=True)
 
-    def refresh_feed(self, feed_id, generation=None):
+    def refresh_feed(self, feed_id, generation=None, *, manual=False):
         generation = self._generation if generation is None else generation
         engine, feeds = self._engine, self._feeds
         if not self._current(generation):
@@ -282,7 +282,13 @@ class CustomRssSubscribe(_PluginBase):
         if not feed:
             return {'skipped': True}
         try:
-            result = engine.refresh(feed)
+            if manual:
+                items = self._read(feed, generation, manual=True)
+                if items is SKIPPED_READ or not self._current(generation):
+                    return {'skipped': True}
+                result = engine.refresh(feed, fetch=lambda _: items)
+            else:
+                result = engine.refresh(feed)
             if not self._current(generation):
                 return {'skipped': True}
             self._log_summary(feed, '刷新完成', result)
@@ -592,7 +598,8 @@ class CustomRssSubscribe(_PluginBase):
                     if feed['enabled'] and (not feed_id or feed['id'] == feed_id)]
         if not selected:
             return {'success': False, 'message': '未找到已启用的RSS配置'}
-        return {'success': True, 'results': {feed['id']: self.refresh_feed(feed['id'], generation) for feed in selected}}
+        return {'success': True, 'results': {feed['id']: self.refresh_feed(feed['id'], generation, manual=bool(feed_id))
+                                             for feed in selected}}
 
     @staticmethod
     def get_render_mode():
