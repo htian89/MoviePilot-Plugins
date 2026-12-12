@@ -61,7 +61,6 @@ const runBlocks = computed(() => {
     else if (draft.value.enabled !== saved.enabled || draft.value.notify !== saved.notify ||
       JSON.stringify(feed) !== JSON.stringify(prior)) reason = '请先保存修改，再执行此订阅。'
     else if (!saved.enabled) reason = '启用自动下载后可执行。'
-    else if (!feed.enabled) reason = '启用此订阅后可执行。'
     if (reason) blocks.set(feed.id, reason)
   }
   return blocks

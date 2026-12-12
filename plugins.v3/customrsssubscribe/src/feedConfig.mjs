@@ -147,7 +147,7 @@ export function refreshLabel(value) {
 export function runFeedback(response, feedId) {
   const data = response?.data ?? response
   if (response?.success === false || data?.success === false) {
-    return { type: 'error', text: '订阅未能执行，请确认自动下载和此订阅已启用。' }
+    return { type: 'error', text: '订阅未能执行，请确认已开启自动下载，并已保存此订阅。' }
   }
   const result = data?.results && Object.hasOwn(data.results, feedId) ? data.results[feedId] : null
   if (data?.success !== true || !result || typeof result !== 'object') {

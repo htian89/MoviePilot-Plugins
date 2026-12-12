@@ -104,6 +104,20 @@ class FeedReadTests(unittest.TestCase):
             self.assertEqual((current['attempts'], current['failure_streak'], current['failed_at'],
                               current['next_retry_at']), (0, 0, None, None))
 
+    def test_disabled_manual_read_shares_lease_and_discards_result_after_reenable(self):
+        feed = dict(self.config, enabled=False)
+        self.reads.configure([], configured=[feed])
+        def reenable_during_read(_):
+            unexpected = lambda _: self.fail('second read while disabled')
+            self.assertIs(self.reads.read(feed, unexpected, manual=True), self.skipped)
+            self.assertIs(self.reads.read(feed, unexpected, retry_only=True), self.skipped)
+            self.reads.configure([self.config], configured=[self.config])
+            return False
+        self.assertIs(self.reads.read(feed, reenable_during_read, manual=True), self.skipped)
+        with self.store._connection() as db:
+            self.assertEqual(tuple(db.execute('SELECT enabled,failure_streak,next_retry_at FROM rss_reads').fetchone()),
+                             (1, 0, None))
+
     def test_concurrent_read_and_changed_source_discard_stale_results(self):
         started = threading.Event()
         release = threading.Event()

@@ -986,11 +986,72 @@ class PluginTests(unittest.TestCase):
                 with self.plugin._store._connection() as db:
                     self.assertFalse(db.execute(due).fetchall())
 
-    def test_disabled_feed_has_no_job_and_cannot_run_manually(self):
-        self.feeds[0]['enabled']=False
-        self.plugin.init_plugin({'enabled':True,'feeds':self.feeds})
-        self.assertEqual(len(self.plugin.get_service()),2)
+    def test_disabled_feed_runs_once_with_filters_batch_limit_and_dedup(self):
+        self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})
+        first = dict(self.feeds[0], enabled=False, whitelist=['match'], max_new_per_refresh=1)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [first, self.feeds[1]]})
+        items = [{'title': title, 'link': f'https://example.test/item/{i}'}
+                 for i, title in enumerate(['Match A', 'Match B', 'Excluded'])]
+        self.plugin._fetch = Mock(return_value=items)
+        self.plugin._submit = Mock(return_value=('qb', 'a' * 40))
+        self.assertEqual(self.plugin.run('first')['results']['first']['held'], 2)
+        self.plugin._submit.assert_not_called()
+        items.pop(1)
+        result = self.plugin.run('first')['results']['first']
+        self.assertEqual((result['downloaded'], result['filtered']), (1, 1))
+        self.assertEqual(self.plugin.run('first')['results']['first']['duplicate'], 1)
+        self.plugin._submit.assert_called_once()
+        self.assertFalse(self.plugin._submit.call_args.args[0]['enabled'])
+        self.assertEqual({call.args[0]['id'] for call in self.plugin._fetch.call_args_list}, {'first'})
+        self.assertTrue(self.plugin.refresh_feed('first')['skipped'])
+        self.assertEqual(set(self.plugin.run()['results']), {'second'})
+        self.assertEqual([j['func_kwargs'].get('feed_id') for j in self.plugin.get_service()], ['second', None])
+
+    def test_only_disabled_feeds_manual_failures_never_schedule_retries(self):
+        feed = dict(self.feeds[0], enabled=False, retry_count=3)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [feed]})
+        items = [{'title': 'A', 'link': 'https://example.test/item'}]
+        self.plugin._fetch = Mock(side_effect=[False, items, items])
+        adapter = self.enterContext(patch.object(self.plugin_module, 'DownloaderAdapter')).return_value
+        adapter.submit.side_effect = [self.plugin_module.SubmissionRejected.known('拒绝'), ('qb', 'b' * 40)]
+        self.assertEqual(self.plugin.run('first')['results']['first']['fetch_failed'], 1)
+        self.assertEqual(self.plugin.run('first')['results']['first']['failed'], 1)
+        with self.plugin._store._connection() as db:
+            self.assertEqual(tuple(db.execute('SELECT enabled,next_retry_at FROM rss_reads').fetchone()), (0, None))
+            self.assertEqual(tuple(db.execute('SELECT retry_enabled,next_retry_at FROM downloads').fetchone()), (0, None))
+        self.plugin.retry_pending()
+        self.assertFalse(self.plugin.run()['success'])
+        self.assertFalse(self.plugin.run('missing')['success'])
+        self.assertEqual(self.plugin._fetch.call_count, 2)
+        self.assertEqual(self.plugin.run('first')['results']['first']['downloaded'], 1)
+        self.plugin.init_plugin({'enabled': False, 'feeds': [feed]})
         self.assertFalse(self.plugin.run('first')['success'])
+
+    def test_disabled_manual_download_still_checks_unknown_size_only_for_that_task(self):
+        from _customrss_plugin_test.engine import CreatedTask
+        raw = self.feeds[0]
+        feed = dict(raw, enabled=False)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [raw]})
+        self.plugin._fetch = Mock(side_effect=[[{'title': k, 'link': 'https://example.test/' + k}] for k in ('old', 'once')])
+        self.plugin._submit = Mock(side_effect=[
+            CreatedTask('qb', k * 40, 123, 'qbittorrent', 'service', size_check_pending=True) for k in 'ab'])
+        self.assertEqual(self.plugin.run('first')['results']['first']['downloaded'], 1)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [feed]})
+        self.assertEqual(self.plugin.run('first')['results']['first']['downloaded'], 1)
+        self.plugin.init_plugin({'enabled': True, 'feeds': [feed]})
+        client = self.plugin._monitor.client = Mock()
+        client.size_observation.return_value = ('active', 101 * 2**30)
+        def pause(*args, authorize, **kwargs):
+            self.assertTrue(authorize())
+            return 'paused'
+        client.pause_large.side_effect = pause
+        job, = self.plugin.get_service()
+        self.assertNotIn('feed_id', job['func_kwargs'])
+        for _ in range(2):
+            job['func'](**job['func_kwargs'])
+        self.assertEqual(client.pause_large.call_count, 1)
+        self.assertEqual(client.pause_large.call_args.args[:2], ('qb', 'b' * 40))
+        self.assertEqual(self.plugin._fetch.call_count, 2)
 
     def test_manual_run_reads_only_selected_feed_immediately_during_retry_wait(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})

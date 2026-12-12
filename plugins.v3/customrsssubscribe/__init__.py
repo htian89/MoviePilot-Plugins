@@ -25,7 +25,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = '多源 RSS 自动下载'
     plugin_desc = '定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/rss.png'
-    plugin_version = '1.15.0'
+    plugin_version = '1.15.1'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -102,15 +102,16 @@ class CustomRssSubscribe(_PluginBase):
                 instance = configs.get(feed['downloader'])
                 if feed['tags'] is None and getattr(instance, 'type', None) == 'qbittorrent':
                     feed['tags'] = 'MoviePilot,RSS'
-            active = [feed for feed in self._feeds if self._enabled and feed['enabled']]
-            self._store.cancel_inactive(feed['id'] for feed in active)
-            for feed in active:
+            available = self._feeds if self._enabled else []
+            active = [feed for feed in available if feed['enabled']]
+            self._store.cancel_inactive(feed['id'] for feed in available)
+            for feed in available:
                 self._store.configure_retries(feed)
             self._reads = FeedReads(self._store, on_event=on_event, log=self._log_event)
             self._reads.configure(active, configured=self._feeds if not self._error else None)
             transfer_client = TransferClient(helper)
             self._monitor = TransferMonitor(self._store, transfer_client, on_event=on_event, log=self._log_event)
-            self._monitor.configure(active, configured=self._feeds if not self._error else None)
+            self._monitor.configure(active, configured=self._feeds if not self._error else None, size_feeds=available)
         except Exception:
             self._error = '无法初始化重试计划，请检查插件历史数据库和下载器配置。'
             self._enabled = False
@@ -175,7 +176,7 @@ class CustomRssSubscribe(_PluginBase):
 
     def get_state(self):
         return bool(getattr(self, '_enabled', False) and not getattr(self, '_stopped', True)
-                    and any(feed['enabled'] for feed in self._feeds))
+                    and self._feeds)
 
     def get_service(self):
         if not self.get_state():
@@ -198,7 +199,10 @@ class CustomRssSubscribe(_PluginBase):
                          'trigger': trigger, 'func': self.refresh_feed,
                          'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
                          'kwargs': {**timing, 'max_instances': 1, 'coalesce': True}})
-        jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': f'{self.plugin_name}：重试与下载任务检查',
+        if not jobs and not any(f['pause_over_gib'] for f in self._feeds):
+            return []
+        maintenance = '重试与下载任务检查' if jobs else '手动下载任务大小检查'
+        jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': f'{self.plugin_name}：{maintenance}',
                      'trigger': 'interval', 'func': self.retry_pending, 'func_kwargs': {'generation': generation},
                      'kwargs': {'minutes': 1, 'max_instances': 1, 'coalesce': True}})
         return jobs
@@ -233,14 +237,14 @@ class CustomRssSubscribe(_PluginBase):
         scan = ('下载任务检查', lambda feed: monitor.scan(feed, current=current))
         retry_and_scan = (('种子提交重试', engine.retry_due), ('RSS 读取重试', retry_read), scan)
         for feed in feeds:
-            if not feed['enabled']:
-                continue
-            phases = retry_and_scan if feed['retry_count'] else (scan,)
+            phases = ()
+            if feed['enabled']:
+                phases = retry_and_scan if feed['retry_count'] else (scan,)
             if feed.get('pause_over_gib', 0):
                 phases += (('任务大小检查', lambda f: monitor.check_sizes(f, current=current)),)
-            if feed.get('remove_missing_content'):
+            if feed['enabled'] and feed.get('remove_missing_content'):
                 phases += (('下载内容检查', lambda f: monitor.clean_missing(f, current=current)),)
-            if feed.get('auto_remove_hours'):
+            if feed['enabled'] and feed.get('auto_remove_hours'):
                 phases += (('自动删种检查', lambda f: monitor.expire(f, current=current)),)
             for label, action in phases:
                 if not current():
@@ -251,7 +255,7 @@ class CustomRssSubscribe(_PluginBase):
                         self._log_summary(feed, label, result)
                 except Exception:
                     self._log_event(feed, f'{label}失败，请检查历史数据库和下载器状态', error=True)
-        if current():
+        if current() and any(f['enabled'] for f in feeds):
             try:
                 monitor.refresh_history_names(current)
             except (sqlite3.Error, OSError):
@@ -278,7 +282,7 @@ class CustomRssSubscribe(_PluginBase):
         engine, feeds = self._engine, self._feeds
         if not self._current(generation):
             return {'skipped': True}
-        feed = next((item for item in feeds if item['id'] == feed_id and item['enabled']), None)
+        feed = next((item for item in feeds if item['id'] == feed_id and (manual or item['enabled'])), None)
         if not feed:
             return {'skipped': True}
         try:
@@ -286,7 +290,7 @@ class CustomRssSubscribe(_PluginBase):
                 items = self._read(feed, generation, manual=True)
                 if items is SKIPPED_READ or not self._current(generation):
                     return {'skipped': True}
-                result = engine.refresh(feed, fetch=lambda _: items)
+                result = engine.refresh(feed, fetch=lambda _: items, manual=True)
             else:
                 result = engine.refresh(feed)
             if not self._current(generation):
@@ -340,7 +344,7 @@ class CustomRssSubscribe(_PluginBase):
             {'path': '/history-options', 'endpoint': self.history_options, 'methods': ['GET'],
              'summary': '查询可筛选的订阅及历史页初始条件', 'auth': 'bear'},
             {'path': '/run', 'endpoint': self.run, 'methods': ['POST'],
-             'summary': '手动刷新已启用RSS订阅', 'auth': 'bear'},
+             'summary': '手动刷新指定 RSS，省略订阅编号时刷新全部启用的订阅', 'auth': 'bear'},
         ]
 
     def preview(self, payload: dict, _user: Any = Depends(get_current_active_superuser)):
@@ -593,11 +597,13 @@ class CustomRssSubscribe(_PluginBase):
     def run(self, feed_id: str = '', _user: Any = Depends(get_current_active_superuser)):
         generation = self._generation
         if not self._current(generation):
-            return {'success': False, 'message': '插件未启用或没有有效的启用RSS'}
-        selected = [feed for feed in self._feeds
-                    if feed['enabled'] and (not feed_id or feed['id'] == feed_id)]
+            return {'success': False, 'message': '请先启用自动下载并保存有效的 RSS 订阅'}
+        if feed_id:
+            selected = [feed for feed in self._feeds if feed['id'] == feed_id]
+        else:
+            selected = [feed for feed in self._feeds if feed['enabled']]
         if not selected:
-            return {'success': False, 'message': '未找到已启用的RSS配置'}
+            return {'success': False, 'message': '未找到已保存的订阅' if feed_id else '没有已启用的订阅'}
         return {'success': True, 'results': {feed['id']: self.refresh_feed(feed['id'], generation, manual=bool(feed_id))
                                              for feed in selected}}
 

@@ -41,15 +41,15 @@ class TransferMonitor:
                     self.store.save_history_names((row, names[row['id']]) for row in batch if row['id'] in names)
             self._next_name_refresh = time.monotonic() + 60
 
-    def configure(self, feeds, *, configured=None):
+    def configure(self, feeds, *, configured=None, size_feeds=None):
         by_id = {feed['id']: feed for feed in feeds}
         known = None if configured is None else {(f['id'], _digest(f['url'])) for f in configured}
         with self.store._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM size_policies')
-            db.executemany('INSERT INTO size_policies(feed_id,url_hash,threshold) VALUES(?,?,?)',
-                           [(f['id'], _digest(f['url']), f['pause_over_gib']) for f in feeds
-                            if f['enabled'] and f.get('pause_over_gib', 0) > 0])
+            db.executemany('INSERT INTO size_policies(feed_id,url_hash,threshold,manual_only) VALUES(?,?,?,?)',
+                           [(f['id'], _digest(f['url']), f['pause_over_gib'], not f['enabled'])
+                            for f in (feeds if size_feeds is None else size_feeds) if f.get('pause_over_gib', 0) > 0])
             db.executemany("""UPDATE rss_submissions SET size_check_pending=0,pause_reason=''
                 WHERE size_check_pending=1 AND download_id IN
                 (SELECT id FROM downloads WHERE feed_id=? AND feed_url_hash=?)""",
@@ -82,14 +82,16 @@ class TransferMonitor:
                               retry_enabled=1,next_retry_at=? WHERE id=?""", (count, interval, due, row['id']))
 
     def check_sizes(self, feed, current=lambda: True):
-        if not feed['enabled'] or not feed.get('pause_over_gib') or not current():
+        if not feed.get('pause_over_gib') or not current():
             return
         policy = (feed['id'], _digest(feed['url']), feed['pause_over_gib'])
         with self.store._connection() as db:
             rows = db.execute("""SELECT d.id,d.task_generation,d.downloader,d.torrent_hash,
-                s.added_at,s.client_type,s.service_key FROM rss_submissions s JOIN downloads d ON d.id=s.download_id
+                s.added_at,s.client_type,s.service_key,s.from_disabled_feed
+                FROM rss_submissions s JOIN downloads d ON d.id=s.download_id
                 JOIN size_policies p ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash
-                WHERE s.size_check_pending=1 AND p.feed_id=? AND p.url_hash=? AND p.threshold=?
+                WHERE s.size_check_pending=1 AND (p.manual_only=0 OR s.from_disabled_feed=1)
+                AND p.feed_id=? AND p.url_hash=? AND p.threshold=?
                 AND d.status='success' AND d.task_removed_at IS NULL""", policy).fetchall()
         for row in rows:
             if not current():
@@ -116,8 +118,8 @@ class TransferMonitor:
                 return False
             with self.store._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
-                if pending and not db.execute('SELECT 1 FROM size_policies WHERE feed_id=? AND url_hash=? AND threshold=?',
-                                              policy).fetchone():
+                if pending and not db.execute('''SELECT 1 FROM size_policies WHERE feed_id=? AND url_hash=?
+                        AND threshold=? AND (manual_only=0 OR ?)''', (*policy, row['from_disabled_feed'])).fetchone():
                     return False
                 changed = db.execute("""UPDATE rss_submissions SET size_check_pending=0,pause_reason=?
                     WHERE download_id=? AND size_check_pending=?""", (reason, row['id'], pending)).rowcount

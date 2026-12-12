@@ -452,6 +452,8 @@ class HistoryStore:
             connection.execute("""CREATE TABLE IF NOT EXISTS size_policies (
                 feed_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, threshold REAL NOT NULL
             )""")
+            if 'manual_only' not in {r['name'] for r in connection.execute('PRAGMA table_info(size_policies)')}:
+                connection.execute('ALTER TABLE size_policies ADD COLUMN manual_only INTEGER NOT NULL DEFAULT 0')
             connection.execute("""CREATE TABLE IF NOT EXISTS expiry_policies (
                 feed_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, hours INTEGER NOT NULL
             )""")
@@ -520,7 +522,8 @@ class HistoryStore:
             for name, definition in (('added_at', 'INTEGER'), ('client_type', 'TEXT'),
                                      ('service_key', 'TEXT'), ('started_at', 'TEXT'),
                                      ('pause_reason', "TEXT NOT NULL DEFAULT ''"),
-                                     ('size_check_pending', 'INTEGER NOT NULL DEFAULT 0')):
+                                     ('size_check_pending', 'INTEGER NOT NULL DEFAULT 0'),
+                                     ('from_disabled_feed', 'INTEGER NOT NULL DEFAULT 0')):
                 if name not in receipt_columns:
                     connection.execute(f'ALTER TABLE rss_submissions ADD COLUMN {name} {definition}')
             connection.execute('''CREATE INDEX IF NOT EXISTS ix_rss_size_pending ON rss_submissions(download_id)
@@ -704,7 +707,7 @@ class HistoryStore:
                 return success
         return prior
 
-    def batch_plan(self, feed, batch, received):
+    def batch_plan(self, feed, batch, received, *, manual=False):
         """Test reservations on a single snapshot, rolling back every speculative write."""
         limit = feed['max_new_per_refresh']
         key = (feed['id'], _digest(feed['url']), limit)
@@ -724,7 +727,7 @@ class HistoryStore:
                 db.execute('SAVEPOINT batch_check')
                 permitted = set()
                 for idx, (item, url) in enumerate(batch):
-                    if self._reserve(db, feed, item, url, rediscovered=True, may_submit=True) is not None:
+                    if self._reserve(db, feed, item, url, rediscovered=True, may_submit=True, manual=manual) is not None:
                         permitted.add(idx)
                 db.execute('ROLLBACK TO batch_check')
                 db.execute('RELEASE batch_check')
@@ -739,7 +742,7 @@ class HistoryStore:
             db.execute('DELETE FROM rss_batch_holds WHERE feed_id=?', (key[0],))
             return permitted, 0, ''
 
-    def prepare(self, feed, item, url, *, rediscovered=True, may_submit=True):
+    def prepare(self, feed, item, url, *, rediscovered=True, may_submit=True, manual=False):
         """Claim a new or due URL atomically before contacting the downloader."""
         with self._connection() as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -747,7 +750,7 @@ class HistoryStore:
                     'SELECT 1 FROM rss_batch_holds WHERE feed_id=? AND source=?',
                     (feed['id'], _digest(feed['url']))).fetchone():
                 return None
-            return self._reserve(db, feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
+            return self._reserve(db, feed, item, url, rediscovered=rediscovered, may_submit=may_submit, manual=manual)
 
     @staticmethod
     def _remember_detail(db, row, feed_id, source, url, detail_url):
@@ -764,7 +767,10 @@ class HistoryStore:
             AND ((feed_url_hash=? AND feed_url_hash!='') OR feed_url=?) AND (url=? OR current_history_id=?)""",
                    (detail_url, feed_id, source, origin, url, record_id))
 
-    def _reserve(self, connection, feed, item, url, *, rediscovered, may_submit):
+    def _reserve(self, connection, feed, item, url, *, rediscovered, may_submit, manual):
+        enabled = feed.get('enabled', True)
+        if not enabled and not (manual and rediscovered):
+            return None
         url = url.strip()
         key = _digest(url)
         detail_key = _detail_key(feed['url'], item, url) if rediscovered else None
@@ -831,7 +837,7 @@ class HistoryStore:
             if rediscovered and (row['retry_policy'] != policy or row['feed_url_hash'] != source
                                  or row['title'] != values[1] or row['description'] != values[2] or alias):
                 due = self._configure_row(connection, row, feed, item, source, policy)
-            if not may_submit or due is None or due > now:
+            if not may_submit or (enabled and (due is None or due > now)):
                 return None
             if row['torrent_hash']:
                 # Old versions sometimes recorded several failed owners for
@@ -846,15 +852,15 @@ class HistoryStore:
                 message='',attempts=attempts+1,next_retry_at=NULL,favorite_settings=? WHERE id=?""",
                 values + stats + (now, json.dumps(_favorite_settings(feed)), row['id']))
             return row['id']
-        if not may_submit or not rediscovered or not feed.get('enabled', True):
+        if not may_submit or not rediscovered:
             return None
         cursor = connection.execute("""INSERT INTO downloads
             (feed_name,title,description,downloader,save_path,tags,category,size,seeders,leechers,status,
              url,feed_id,url_hash,created_at,updated_at,retry_count,retry_interval_minutes,feed_url_hash,retry_policy,torrent_hash,
-             favorite_settings,detail_url) VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?,?,?,?)""",
+             favorite_settings,detail_url,retry_enabled) VALUES (?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             values + stats + (url, feed['id'], key, now, now, feed.get('retry_count', DEFAULT_RETRY_COUNT),
                       feed.get('retry_interval_minutes', 10), source, policy, magnet_hash or '',
-                      json.dumps(_favorite_settings(feed)), detail_url))
+                      json.dumps(_favorite_settings(feed)), detail_url, enabled))
         if detail_key:
             connection.execute('INSERT INTO rss_detail_ids VALUES (?,?)', (detail_key, cursor.lastrowid))
         return cursor.lastrowid
@@ -955,11 +961,12 @@ class HistoryStore:
                        (added_at, client_type, identifier))
 
     @staticmethod
-    def _record_submission(db, identifier, now, started_at, receipt, added_at, client_type):
+    def _record_submission(db, identifier, now, started_at, receipt, added_at, client_type, from_disabled_feed=False):
         pending = False
         if receipt and receipt.size_check_pending:
             pending = db.execute("""SELECT 1 FROM downloads d JOIN size_policies p
-                ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=?""", (identifier,)).fetchone() is not None
+                ON p.feed_id=d.feed_id AND p.url_hash=d.feed_url_hash WHERE d.id=? AND (p.manual_only=0 OR ?)""",
+                                 (identifier, from_disabled_feed)).fetchone() is not None
         reason = (receipt.pause_reason if receipt else '') or ('已开始下载，等待下载器上报大小' if pending else '')
         db.execute('UPDATE downloads SET task_name=? WHERE id=?',
                    (safe_task_name(receipt.task_name) if receipt else '', identifier))
@@ -968,16 +975,17 @@ class HistoryStore:
             if _rss_number(receipt.payload_size, 0) is not None:
                 db.execute('UPDATE downloads SET size=? WHERE id=?', (receipt.payload_size, identifier))
         db.execute("""INSERT INTO rss_submissions(download_id,submitted_at,started_at,added_at,client_type,service_key,
-            pause_reason,size_check_pending)
-            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at,
+            pause_reason,size_check_pending,from_disabled_feed)
+            VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(download_id) DO UPDATE SET submitted_at=excluded.submitted_at,
             started_at=excluded.started_at,added_at=excluded.added_at,client_type=excluded.client_type,
-            service_key=excluded.service_key,pause_reason=excluded.pause_reason,size_check_pending=excluded.size_check_pending""",
+            service_key=excluded.service_key,pause_reason=excluded.pause_reason,size_check_pending=excluded.size_check_pending,
+            from_disabled_feed=excluded.from_disabled_feed""",
                    (identifier, now, started_at, added_at, client_type, receipt.service_key if receipt else None,
-                    reason, pending))
+                    reason, pending, from_disabled_feed))
         return reason
 
     def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True,
-               receipt=None, started_at=None):
+               receipt=None, started_at=None, from_disabled_feed=False):
         if not isinstance(downloader, str) or not downloader.strip() or not isinstance(torrent_hash, str) or not torrent_hash.strip():
             raise ValueError('下载器名称及任务哈希不能为空')
         with self._connection() as connection, connection:
@@ -990,7 +998,8 @@ class HistoryStore:
             if cursor.rowcount != 1:
                 raise ValueError('历史记录不存在或已经完成')
             if submitted:
-                reason = self._record_submission(connection, identifier, now, started_at, receipt, added_at, client_type)
+                reason = self._record_submission(connection, identifier, now, started_at, receipt, added_at, client_type,
+                                                 from_disabled_feed)
                 self.track_created(connection, identifier, added_at, client_type)
                 return reason
 
@@ -1595,9 +1604,9 @@ class RssEngine:
                 self._process(feed, item, item['enclosure'], counters, rediscovered=False)
         return counters
 
-    def refresh(self, feed, *, fetch=None):
+    def refresh(self, feed, *, fetch=None, manual=False):
         counters = self._counters()
-        if not self.current() or not feed.get('enabled', True):
+        if not self.current() or (not manual and not feed.get('enabled', True)):
             return counters
         try:
             items = (fetch or self.fetch)(feed)
@@ -1625,7 +1634,7 @@ class RssEngine:
 
         permitted = None
         if feed.get('max_new_per_refresh') and self.current():
-            permitted, held, notice = self.store.batch_plan(feed, batch, len(items))
+            permitted, held, notice = self.store.batch_plan(feed, batch, len(items), manual=manual)
             if held:
                 counters['held'] = held
                 self.log(feed, '整批暂缓。' + (notice or f'本次暂缓 {held} 条'))
@@ -1635,12 +1644,13 @@ class RssEngine:
         for idx, (item, url) in enumerate(batch):
             if not self.current():
                 break
-            self._process(feed, item, url, counters, rediscovered=True, may_submit=permitted is None or idx in permitted)
+            self._process(feed, item, url, counters, rediscovered=True,
+                          may_submit=permitted is None or idx in permitted, manual=manual)
         return counters
 
-    def _process(self, feed, item, url, counters, *, rediscovered, may_submit=True):
+    def _process(self, feed, item, url, counters, *, rediscovered, may_submit=True, manual=False):
         try:
-            identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered, may_submit=may_submit)
+            identifier = self.store.prepare(feed, item, url, rediscovered=rediscovered, may_submit=may_submit, manual=manual)
         except Exception:
             # Without a durable claim, never send a request to a downloader.
             self.log(feed, '下载提交失败，无法保存提交前的去重记录', error=True)
@@ -1689,7 +1699,8 @@ class RssEngine:
         else:
             try:
                 detail = self.store.finish(identifier, result[0], result[1], added_at=added_at, client_type=client_type,
-                                           submitted=submitted, receipt=receipt, started_at=started_at)
+                                           submitted=submitted, receipt=receipt, started_at=started_at,
+                                           from_disabled_feed=not feed.get('enabled', True))
             except Exception:
                 # The committed submitting row still prevents duplicates if
                 # persisting the accepted result fails or the process exits.
