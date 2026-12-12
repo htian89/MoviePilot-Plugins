@@ -8,6 +8,8 @@
 
 **多源 RSS 自动下载**　定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。[插件配置说明](plugins.v3/customrsssubscribe/README.md)
 
+**下载器分类管理**为各 qBittorrent 实例分别配置电影、电视剧和音乐的下载目录，预填分类，支持添加自定义子分类并预览同步差异。[插件配置说明](plugins.v3/downloadercategorymanager/README.md)
+
 ## 在 MoviePilot V3 中安装
 
 1. 打开「插件 → 插件市场设置」，将下面的地址追加到现有市场源。
