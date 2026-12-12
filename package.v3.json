@@ -3,7 +3,7 @@
     "name": "通用视频剧集整理",
     "description": "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。",
     "labels": "媒体库,整理,Emby",
-    "version": "1.13.1",
+    "version": "1.13.2",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/localseriesorganizer/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": false,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.13.2": "AI 单张封面的等待上限延长至 5 分钟，等待过程中支持取消，并分别提示连接失败、等待超时和服务状态码。",
       "v1.13.1": "确认 AI 封面后按整剧一次提交横竖图和季海报，多季共用一次清单读取，保留手工图片和整批撤销。",
       "v1.13.0": "AI 按横竖画幅分别构图，直接将剧名设计进海报，预览显示实际尺寸。各季原样复用剧竖图。",
       "v1.12.0": "AI 封面在整理或图片管理中均可预览、修改提示词并成对重做。剧横竖图使用同一原画，各季复用底图替换标题。海报入口合并，整剧显示横竖图，季显示竖图。",

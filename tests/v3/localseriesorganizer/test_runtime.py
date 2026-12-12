@@ -373,7 +373,7 @@ def test_retry_repairs_missing_sidecars_without_republishing_video(tmp_path, mon
 def test_cover_failure_leaves_preview_and_library_untouched(tmp_path, monkeypatch):
     engine, task = setup_job(tmp_path)
     engine.config["tasks"][0].update(art="ai", ai_theme="paper")
-    def fail(config, prompt, kind, *, title):
+    def fail(config, prompt, kind, *, title, cancelled=None):
         raise ValueError("provider failed")
     monkeypatch.setattr(runtime.art, "generate", fail)
     finish(engine, "preview")
@@ -893,7 +893,7 @@ def test_reviewed_covers_preserve_existing_unmanaged_poster(tmp_path, monkeypatc
     monkeypatch.setattr(runtime.art, "frame", lambda *a: None)
     calls = []
 
-    def generate(config, theme, kind, *, title):
+    def generate(config, theme, kind, *, title, cancelled=None):
         calls.append(kind)
         return Image.new("RGB", (4, 4), "green")
 
@@ -1600,7 +1600,7 @@ def test_reviewed_ai_pair_is_required_and_reused_for_seasons(tmp_path, monkeypat
         path.mkdir()
         (path / "01.mp4").write_bytes(season.encode())
     calls = []
-    def generate(config, prompt, kind, *, title):
+    def generate(config, prompt, kind, *, title, cancelled=None):
         calls.append((prompt, kind))
         return Image.new("RGB", (80, 80), "red" if prompt == "new" else "blue")
     monkeypatch.setattr(runtime.art, "generate", generate)
@@ -1650,7 +1650,7 @@ def test_ai_review_uses_renamed_show_and_updates_other_seasons_on_scoped_executi
     (source / "Winter").mkdir()
     (source / "Winter" / "01.mp4").write_bytes(b"winter")
     calls = []
-    def generate(config, prompt, kind, *, title):
+    def generate(config, prompt, kind, *, title, cancelled=None):
         calls.append(kind)
         return Image.new("RGB", (16, 16), "red" if len(calls) == 1 else "blue")
     monkeypatch.setattr(runtime.art, "generate", generate)

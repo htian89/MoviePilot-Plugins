@@ -8,6 +8,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
+from .request_wait import wait_for_response
+
 
 MAX_CANDIDATES = 128
 MAX_REQUESTS = 24
@@ -101,17 +103,8 @@ async def _read_order(url, headers, payload, cancelled):
 
 async def _timed_request(url, headers, payload, cancelled, max_seconds):
     """通过总时限约束慢速响应，等待首字节时也响应任务取消。"""
-    async with asyncio.timeout(max_seconds):
-        task = asyncio.create_task(_read_order(url, headers, payload, cancelled))
-        try:
-            while not task.done():
-                await asyncio.wait((task,), timeout=0.25)
-                _check_cancel(cancelled)
-            return task.result()
-        finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+    return await wait_for_response(_read_order(url, headers, payload, cancelled), cancelled,
+                                   max_seconds, "课程排序已取消")
 
 
 def request_order(url, model, api_key, kind, context, items, cancelled=None, *, max_seconds=MAX_REQUEST_SECONDS):

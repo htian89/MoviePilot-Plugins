@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 from pathlib import Path
@@ -58,7 +59,7 @@ def test_provider_request_only_sends_approved_theme_and_no_redirect(monkeypatch)
     Image.new("RGB", (64, 64)).save(raw, "PNG")
     captured = {}
 
-    def fake(url, headers, payload):
+    def fake(url, headers, payload, cancelled=None):
         captured.update(url=url, headers=headers, payload=payload)
         return {"data": [{"b64_json": base64.b64encode(raw.getvalue()).decode()}]}
 
@@ -313,7 +314,7 @@ def test_110_reference_uses_old_palette_layout_and_unifont_before_wqy(
 def test_series_covers_request_native_title_and_keep_all_four_edges(monkeypatch, tmp_path):
     from app.plugins.localseriesorganizer.cover_draft import CoverDraft
     requests = []
-    def provider(url, headers, payload):
+    def provider(url, headers, payload, cancelled=None):
         requests.append(payload)
         size = (144, 81) if len(requests) == 2 else (80, 120)
         canvas = Image.new("RGB", size, "green")
@@ -341,7 +342,7 @@ def test_rejected_wide_size_falls_back_without_changing_the_title_or_cropping(mo
     raw = io.BytesIO()
     Image.new("RGB", (150, 100), "green").save(raw, "PNG")
     payloads = []
-    def request(url, headers, payload):
+    def request(url, headers, payload, cancelled=None):
         payloads.append(payload)
         if len(payloads) == 1:
             raise artwork.UnsupportedImageSize("size")
@@ -354,3 +355,55 @@ def test_rejected_wide_size_falls_back_without_changing_the_title_or_cropping(mo
         assert canvas.size == (160, 90) and canvas.getpixel((80,0))[0] > 230 and canvas.getpixel((80,89))[0] > 230
     assert [p["size"] for p in payloads] == ["1792x1024","1536x1024"]
     assert payloads[0]["prompt"] == payloads[1]["prompt"]
+
+@pytest.mark.parametrize("failure,expected", [
+    ("connect_timeout", "连接图像服务超时"),
+    ("read_timeout", "等待图像服务返回图片超时"),
+    ("connect_error", "无法连接图像服务"),
+    ("http_error", "HTTP 500"),
+    ("size", "不支持请求的尺寸"),
+    ("ok", None),
+])
+def test_image_request_distinguishes_failures_without_retry(monkeypatch, failure, expected):
+    httpx = artwork.httpx
+    calls = []
+    async def handle(request):
+        calls.append(request)
+        assert request.extensions["timeout"]["connect"] == 8
+        assert request.extensions["timeout"]["read"] == 300
+        assert request.headers["Authorization"] == "Bearer fixture"
+        if failure == "ok":
+            return httpx.Response(200, json={"data": ["image"]})
+        if failure == "size":
+            return httpx.Response(422, json={"error": {"param":"size"}})
+        if failure == "http_error":
+            return httpx.Response(500, json={"error": {"message":"private diagnostics"}})
+        exception = {"connect_timeout": httpx.ConnectTimeout, "read_timeout": httpx.ReadTimeout,
+                     "connect_error": httpx.ConnectError}[failure]
+        raise exception("private diagnostics")
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    args = "https://images.test/generate", {"Authorization": "Bearer fixture"}, {"n": 1}
+    if expected:
+        with pytest.raises(ValueError, match=expected) as err:
+            artwork.request_image_json(*args)
+        assert "private diagnostics" not in str(err.value)
+    else:
+        assert artwork.request_image_json(*args) == {"data":["image"]}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_slow_image_can_be_cancelled_and_has_total_time_limit(monkeypatch, cancel):
+    entered, closed = [], []
+    async def slow(*args):
+        entered.append(True)
+        try:
+            await asyncio.sleep(10)
+        finally:
+            closed.append(True)
+    monkeypatch.setattr(artwork, "_image_response", slow)
+    monkeypatch.setattr(artwork, "IMAGE_REQUEST_SECONDS", 2 if cancel else 0.05)
+    with pytest.raises(InterruptedError if cancel else ValueError, match="已取消" if cancel else "等待图像服务"):
+        artwork.request_image_json("https://images.test", {}, {}, lambda: cancel and bool(entered))
+    assert entered == [True] and closed == [True]

@@ -49,7 +49,7 @@ class CoverDraft:
                 if cancelled():
                     return index * 2 + offset
                 progress(index * 2 + offset, total, f"正在为《{show}》生成带剧名的{label}")
-                with artwork.generate(config, prompt, kind, title=show) as image:
+                with artwork.generate(config, prompt, kind, title=show, cancelled=cancelled) as image:
                     cover = fit_canvas(image, artwork.SIZES[kind])
                     self.files[show, kind] = artwork.save_jpeg(cover, Path(self.storage.name))
             self.prompts[show] = prompt

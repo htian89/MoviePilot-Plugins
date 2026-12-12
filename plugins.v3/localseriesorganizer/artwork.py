@@ -1,5 +1,6 @@
 """Generate local NFO sidecar images and optionally request artwork for an approved topic."""
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -15,9 +16,15 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+import httpx
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
+from .request_wait import wait_for_response
+
+
+IMAGE_CONNECT_SECONDS = 8
+IMAGE_REQUEST_SECONDS = 300
 LIMIT = 16 * 1024 * 1024
 SIZES = {
     "poster": (600, 900),
@@ -112,30 +119,48 @@ class UnsupportedImageSize(ValueError):
     pass
 
 
-def request_image_json(url, headers, payload):
-    try:
-        with requests.post(
-            url,
-            headers=headers,
-            json=payload,
-            stream=True,
-            timeout=(8, 100),
-            allow_redirects=False,
-        ) as response:
-            if response.status_code in (400, 422):
-                body = next(response.iter_content(8192), b"")
+async def _image_response(url, headers, payload):
+    timeout = httpx.Timeout(IMAGE_REQUEST_SECONDS, connect=IMAGE_CONNECT_SECONDS)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with client.stream("POST", url, headers=headers, json=payload) as response:
+            status = response.status_code
+            if status in (400, 422):
+                body = bytearray()
+                async for chunk in response.aiter_bytes(8192):
+                    body.extend(chunk)
+                    if len(body) >= 8192:
+                        break
                 try:
                     error = json.loads(body).get("error", {})
                 except (ValueError, AttributeError):
                     error = {}
                 if isinstance(error, dict) and error.get("param") == "size":
                     raise UnsupportedImageSize("图像服务不支持请求的尺寸")
-            return json.loads(_bounded(response, LIMIT * 4 // 3 + 65536))
-    except requests.RequestException:
-        raise ValueError("连接图像服务失败或超时") from None
+            if not 200 <= status < 300:
+                raise ValueError(f"图像服务返回 HTTP {status}")
+            body = bytearray()
+            async for chunk in response.aiter_bytes(65536):
+                if len(body) + len(chunk) > LIMIT * 4 // 3 + 65536:
+                    raise ValueError("图像服务返回的数据过大")
+                body.extend(chunk)
+            return json.loads(body)
 
 
-def generate(config, theme, kind, *, title=None):
+def request_image_json(url, headers, payload, cancelled=None):
+    try:
+        return asyncio.run(wait_for_response(_image_response(url, headers, payload), cancelled,
+                                             IMAGE_REQUEST_SECONDS, "已取消等待图像服务"))
+    except httpx.ConnectTimeout:
+        raise ValueError(f"连接图像服务超时（{IMAGE_CONNECT_SECONDS} 秒），请检查服务地址及网络") from None
+    except (TimeoutError, httpx.ReadTimeout):
+        raise ValueError(f"等待图像服务返回图片超时（{IMAGE_REQUEST_SECONDS} 秒）") from None
+    except httpx.ConnectError:
+        raise ValueError("无法连接图像服务，请检查服务地址及网络") from None
+    except httpx.RequestError:
+        raise ValueError("与图像服务传输数据失败，请检查服务及网络") from None
+
+
+def generate(config, theme, kind, *, title=None, cancelled=None):
     url = image_endpoint(config.get("ai_url"))
     model = str(config.get("ai_model") or "").strip()
     theme = str(theme or "").strip()
@@ -169,11 +194,11 @@ def generate(config, theme, kind, *, title=None):
     key = config.get("ai_key")
     hdr = {"Authorization": "Bearer " + key} if key else {}
     try:
-        data = request_image_json(url, hdr, payload)
+        data = request_image_json(url, hdr, payload, cancelled)
     except UnsupportedImageSize:
         if title is None or size != "1792x1024":
             raise
-        data = request_image_json(url, hdr, dict(payload, size="1536x1024"))
+        data = request_image_json(url, hdr, dict(payload, size="1536x1024"), cancelled)
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         raise ValueError("图像服务没有返回图片")

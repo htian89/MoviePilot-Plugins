@@ -803,7 +803,7 @@ class Engine:
                     result = self.organize("preview", task, args, None)
                 result.update(awaiting_covers=True, rollback_available=False)
             elif kind == "test_image":
-                image = art.generate(self.config, task["ai_theme"], "poster")
+                image = art.generate(self.config, task["ai_theme"], "poster", cancelled=self.stop_flag.is_set)
                 result = {"image": uri(image)}
             elif kind == "artwork":
                 result = self.images(
