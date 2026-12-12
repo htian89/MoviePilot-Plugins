@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { apiData, artworkQuery, artworkScope, fanartTarget } from './organizer.mjs'
+import { apiData, artworkQuery, artworkScope } from './organizer.mjs'
 
 import SnapshotNotice from './SnapshotNotice.vue'
 
@@ -21,7 +21,6 @@ const seasonMissing = computed(() => artSeason.value !== '' && !seasons.value.so
 const listReadOnly = computed(() => !confirmed.value || Boolean(error.value) || confirmed.value.stale === true)
 const artworkBusy = computed(() => props.busy || loading.value || listReadOnly.value)
 const scope = computed(() => loading.value ? null : artworkScope(artShow.value,artSeason.value,confirmed.value))
-const backgroundTarget = computed(() => loading.value ? null : fanartTarget(artShow.value,confirmed.value))
 function seasonLabel(item) {
   const label = '第 ' + item.season + ' 季'
   return label + (item.season_name && item.season_name !== label ? ' · ' + item.season_name : '')
@@ -55,14 +54,11 @@ function changeShow() {
 function openPoster() {
   if (scope.value?.show) emit('poster',scope.value,listReadOnly.value)
 }
-function openBackground() {
-  if (backgroundTarget.value) emit('poster',backgroundTarget.value,true)
-}
 function redoCovers() {
   if (!artworkBusy.value && !props.task.art_locked && props.task.art === 'local' && scope.value) emit('refreshCovers',scope.value)
 }
 function regenerateArt() {
-  if (!artworkBusy.value && !props.task.art_locked && props.task.art === 'ai') emit('refreshArt',{})
+  if (!artworkBusy.value && !props.task.art_locked && props.task.art === 'ai' && scope.value) emit('refreshArt',scope.value)
 }
 function testImage() {
   if (!artworkBusy.value && props.task.art === 'ai') emit('testImage')
@@ -100,8 +96,7 @@ defineExpose({refresh})
       <p v-if="confirmed?.pending" class="lso-hint">仅显示已提交的剧季记录，整理完成后可刷新。</p>
       <p v-if="confirmed && !shows.length" class="lso-hint">暂无已入库剧季。</p>
       <p v-if="artShow && !loading && !scope" class="lso-hint">当前剧季尚未确认，请刷新或重新选择。</p>
-      <div class="lso-buttons"><button type="submit" class="lso-btn" :disabled="!scope?.show">查看海报</button><button type="button" class="lso-btn" :disabled="!backgroundTarget" @click="openBackground">查看横版背景</button></div>
-      <p class="lso-hint">横版背景为整剧共享图片，不区分季号，仅供查看。</p>
+      <div class="lso-buttons"><button type="submit" class="lso-btn" :disabled="!scope?.show">查看海报</button></div>
     </form>
     <div class="lso-line"></div>
     <template v-if="task.art === 'local'">
@@ -109,7 +104,7 @@ defineExpose({refresh})
       <p class="lso-hint">选择剧名和季号可缩小范围；不选剧名时重做整个任务的自动生成封面，不选季号时重做整剧。</p>
     </template>
     <div v-else-if="task.art === 'ai'" class="lso-buttons">
-      <button type="button" class="lso-btn" :disabled="artworkBusy || task.art_locked" @click="regenerateArt">重新生成任务图片</button>
+      <button type="button" class="lso-btn" :disabled="artworkBusy || task.art_locked || !scope" @click="regenerateArt">{{scope?.season != null ? '重新生成季海报' : scope?.show ? '重新生成剧海报' : '重新生成任务海报'}}</button>
       <button type="button" class="lso-btn" :disabled="artworkBusy" @click="testImage">测试图像服务</button>
     </div>
   </section>

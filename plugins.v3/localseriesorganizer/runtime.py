@@ -18,6 +18,7 @@ from pathlib import Path
 
 from PIL import ImageOps
 
+from .cover_draft import CoverDraft
 from . import artwork as art
 from . import backup_cleanup, directory_status, forget, mappings, ordering, planner, poster_preview, retry, titles, writer
 
@@ -286,7 +287,7 @@ class Engine:
         self.lock = threading.RLock()
         self.stop_flag = threading.Event()
         self.stopped = False
-        self.job = self.preview = None
+        self.job = self.preview = self.cover_draft = None
         self._recent_history = []
         self.mapping_cache = mappings.SnapshotCache()
         self.pending = {}
@@ -547,10 +548,12 @@ class Engine:
             if self.retry_timer:
                 self.retry_timer.cancel()
             self.stop_flag.set()
-            self.preview = None
+            self.preview = self.cover_draft = None
 
-    def cancel(self):
+    def cancel(self, args=None):
         with self.lock:
+            if args and args.get("job_id") and (not self.job or self.job["id"] != args["job_id"] or self.job["task_id"] != args.get("task_id")):
+                return {"ok": False, "error": "本次操作已结束"}
             if self.job and self.job["status"] == "running":
                 self.stop_flag.set()
                 return {"ok": True}
@@ -582,6 +585,68 @@ class Engine:
             if self.pending:
                 self.defer(self.task({"task_id": next(iter(self.pending))}))
 
+    def cover_context(self, task, args, mode, preview):
+        if mode == "artwork":
+            rows = writer.previous(self.db, task, shows={args["show"]} if args.get("show") else None)
+            changes = {}
+        else:
+            rows = preview["rows"]
+            changes = args["_title_changes"]
+        selected = select_rows(rows, args)
+        shows = sorted({changes.get(titles.folder(r["rel"]), r["show"]) for r in selected
+                        if r["status"] in ("ready", "existing")})
+        if mode == "execute":
+            # 重建整目录时，所选行可能仅含独立资料。
+            extra = {key: name for key, name in changes.items()
+                     if preview["directory_names"][key]["organized"] and name not in shows}
+            if extra:
+                published = {titles.folder(r["rel"]) for r in writer.previous(self.db, task)}
+                shows = sorted(set(shows) | {name for key, name in extra.items() if key in published})
+        binding = (scope(task), mode, preview["token"] if mode == "execute" else None,
+                   args.get("show"), args.get("season"), args.get("episode"), sorted(changes.items()), shows)
+        return binding, shows, selected
+
+    def cover_preview(self, args):
+        """仅在生成结束后按剧返回两张缩小的预览，轮询不携带图片或扫描清单。"""
+        with self.lock:
+            job = self.job or {}
+            current = (job.get("id") == args.get("job_id") and job.get("kind") == "prepare_covers"
+                       and job.get("task_id") == args.get("task_id"))
+            if current and job["status"] == "running":
+                return dict(ok=True, status="running", message=job["message"])
+            if current and job["status"] != "done":
+                return dict(ok=False, error=job["message"])
+            draft = self.cover_draft
+            if (not draft or self.stopped or draft.job_id != args.get("job_id")
+                    or draft.task_id != args.get("task_id")):
+                return {"ok": False, "error": "封面预览已更新，请重新打开"}
+            show = args.get("cover_show") or next(iter(draft.shows), "")
+            if show and show not in draft.shows:
+                return dict(ok=False, error="该剧不在本次封面预览中")
+            kinds = ("poster",) if draft.season is not None else ("poster", "fanart")
+            title = draft.titles.get(show, show)
+            return dict(ok=True, status="done", cover_id=draft.id, shows=draft.shows, show=show, title=title,
+                        images={k: uri(draft.render(show, k, title)) for k in kinds} if show else {},
+                        prompt=draft.prompts.get(show, ""))
+
+    def season_cover(self, task, rows, draft):
+        if not rows or len(draft.shows) != 1:
+            raise ValueError("请选择已入库的剧和季")
+        row = rows[0]
+        marks = self.state(task, "artwork")
+        for kind in ("poster", "fanart", "season"):
+            dest = art.locations(row)[kind]
+            if dest in row.get("protected_art", ()):
+                continue
+            key = marks.get(art_signature(Path(task["target"]) / dest), "")
+            if re.fullmatch(r"master:[0-9a-f]{64}", key):
+                path = self.directory / "covers" / "masters" / (key[7:] + ".jpg")
+                if path.is_file():
+                    draft.files[row["show"]] = path
+                    draft.titles[row["show"]] = art.title_of("season", row)
+                    return
+        raise ValueError("此剧还没有可复用的 AI 底图。请先选择整剧，生成并确认一次横竖封面。")
+
     def start(self, kind, args):
         try:
             with self.lock:
@@ -595,27 +660,31 @@ class Engine:
                         return self.defer(task)
                     raise ValueError("有任务正在执行，请稍后再试")
                 preview = self.preview
-                if kind == "execute" and (
+                preparing = kind == "prepare_covers"
+                mode = args.get("cover_mode", "execute") if preparing else kind
+                if preparing and (mode not in ("execute", "artwork") or task["art"] != "ai" or task["art_locked"]):
+                    raise ValueError("请选择已解锁的 AI 生图任务")
+                if mode == "execute" and (
                     not preview
                     or preview["task_id"] != task["id"]
                     or preview["token"] != args.get("token")
                 ):
                     raise ValueError("预览已失效，请重新扫描")
-                if kind == "execute":
+                if mode == "execute":
                     args = dict(args, _title_changes=titles.requested(preview, args))
                 directory = args.get("source_dir")
-                if kind == "execute":
+                if mode == "execute":
                     if "source_dir" in args and directory != preview.get("source_dir"):
                         raise ValueError("执行范围与预览不一致，请重新扫描")
                     directory = preview.get("source_dir")
                 if directory is not None:
-                    if kind not in ("preview", "retry_preview", "execute"):
+                    if mode not in ("preview", "retry_preview", "execute"):
                         raise ValueError("此操作不支持选择子目录")
                     planner.validate_directory_name(directory)
                     planner.check_directory_owner(task, directory)
                     planner.scan_directory(Path(task["source"]), directory)
                     task = dict(task, _source_dir=directory)
-                if kind == "execute" and preview.get("ai_review_required"):
+                if mode == "execute" and preview.get("ai_review_required"):
                     unresolved = ai_unresolved_rows(preview["rows"], args)
                     if unresolved:
                         raise ValueError(f"AI 全局复核未通过：所选范围仍有 {len(unresolved)} 个视频待核对，请先处理预览中的疑点")
@@ -643,11 +712,43 @@ class Engine:
                     raise ValueError("图片已锁定，请先在配置页解锁")
                 handle = self.lease()
                 try:
+                    if mode in ("execute", "artwork") and task["art"] == "ai" and not task["art_locked"]:
+                        binding, shows, selected = self.cover_context(task, args, mode, preview)
+                        draft = self.cover_draft
+                        matches = draft and draft.binding == binding and draft.id and draft.id == args.get("cover_id")
+                        if preparing:
+                            prompt = args.get("prompt", task["ai_theme"])
+                            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+                                raise ValueError("提示词须为 1 至 4000 个字符")
+                            season = args.get("season") if mode == "artwork" else None
+                            if "cover_id" in args:
+                                show = args.get("cover_show")
+                                if not matches or show not in shows or season is not None:
+                                    raise ValueError("待重做的封面已失效，请重新预览")
+                                draft = draft.copy_for_edit()
+                                requests = [show]
+                            else:
+                                draft = CoverDraft(binding, shows, task["id"], season)
+                                requests = shows
+                                if season is not None:
+                                    self.season_cover(task, selected, draft)
+                                    requests = []
+                            if len(requests) > task["ai_limit"]:
+                                raise ValueError(f"这次需要生成 {len(requests)} 张底图，超过任务上限 {task['ai_limit']}。请缩小范围或调高上限。")
+                            args = dict(args, _draft=draft, _requests=requests, _prompt=prompt.strip())
+                        elif shows and not matches:
+                            raise ValueError("请先生成并确认本次执行范围的横图和竖图")
+                        elif matches:
+                            task = dict(task, _cover_draft=draft, ai_episodes=mode == "execute" and task["ai_episodes"],
+                                        _episode_budget={"left": max(0, task["ai_limit"] - len(shows))})
+                    scheduled_review = kind == "scheduled" and task["art"] == "ai" and not task["art_locked"]
                     # 在工作线程开始写入前保留最近一致清单；仅供页面查询忙锁时读旧快照。
                     if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback", "artwork"):
                         self.mapping_cache.seed(self.db, task)
-                    if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback"):
-                        self.preview = None
+                    if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback") and not scheduled_review:
+                        self.preview = self.cover_draft = None
+                    if kind == "artwork" and task.get("_cover_draft"):
+                        self.cover_draft = None
                     self.stop_flag.clear()
                     job = new_job(task, kind)
                     if directory is not None:
@@ -682,13 +783,25 @@ class Engine:
                         saved[name]["stale"] = True
                 self.state(task, "directory_status", saved)
                 result = writer.rollback(self.db, task, args["run_id"])
+            elif kind == "prepare_covers":
+                draft = args["_draft"]
+                draft.generate(self.config, args["_prompt"], args["_requests"], self.progress, self.stop_flag.is_set)
+                with self.lock:
+                    if not self.stop_flag.is_set():
+                        draft.job_id = self.job["id"]
+                        self.cover_draft = draft
+                result = dict(generated=len(args["_requests"]))
+            elif kind == "scheduled" and task["art"] == "ai" and not task["art_locked"]:
+                if preview is None:
+                    result = self.organize("preview", task, args, None)
+                result.update(awaiting_covers=True, rollback_available=False)
             elif kind == "test_image":
                 image = art.generate(self.config, task["ai_theme"], "poster")
                 result = {"image": uri(image)}
             elif kind == "artwork":
                 result = self.images(
                     task,
-                    select_rows(writer.previous(self.db, task), args),
+                    [] if task.get("_cover_draft") else select_rows(writer.previous(self.db, task), args),
                     bool(args.get("refresh")),
                     covers_only=args.get("covers_only") is True,
                 )
@@ -699,7 +812,7 @@ class Engine:
                 if self.stop_flag.is_set()
                 else "error"
                 if (result.get("failed") or result.get("attachments_failed") or result.get("standalone_failed")
-                    or result.get("duplicates_failed") or result.get("ai_blocked") or result.get("recovery_failed") or (result.get("retry_only") and (
+                    or result.get("duplicates_failed") or result.get("ai_blocked") or result.get("recovery_failed") or result.get("art_errors") or (result.get("retry_only") and (
                         result.get("errors") or result.get("art_errors") or result.get("artwork", {}).get("failed"))))
                 else "done"
             )
@@ -708,6 +821,8 @@ class Engine:
                 "error": "部分条目失败，请查看运行结果",
                 "done": "已完成",
             }[status]
+            if result.get("awaiting_covers"):
+                message = "请在扫描预览中确认 AI 封面后执行整理"
             if status == "error" and result.get("ai_blocked"):
                 message = f"AI 全局复核未通过：仍有 {result['ai_blocked']} 个视频待核对，未开始整理"
         except Exception as exc:
@@ -1000,10 +1115,9 @@ class Engine:
                     wanted = {path for r in rows if r["rel"] in selected_files
                               for kind in ("art", "ai_art") for path in r["retry_assets"].get(kind, [])}
                     image_rows = [r for r in image_rows if r["rel"] in selected_files]
-                    result["artwork"] = (self.images(task, image_rows, False, only_paths=wanted)
-                                         if wanted else {"written": 0, "generated": 0, "errors": []})
+                    result["artwork"] = self.images(task, image_rows, False, only_paths=wanted, exclude_shows=set(changes.values()))
                 else:
-                    result["artwork"] = self.images(task, image_rows, False)
+                    result["artwork"] = self.images(task, image_rows, False, exclude_shows=set(changes.values()))
                 if result["artwork"]["errors"]:
                     result.setdefault("art_errors", []).extend(
                         result["artwork"]["errors"]
@@ -1015,7 +1129,59 @@ class Engine:
         result["affected_directories"] = sorted(set(affected) | changes.keys())
         return titles.merge(result, title_results)
 
-    def images(self, task, rows, refresh, covers_only=False, only_paths=None, *, db=None, staged_marks=None):
+    def install_covers(self, db, task, marks, exclude_shows):
+        draft = task["_cover_draft"]
+        seen = set()
+        masters = {}
+        kept, written, errors = 0, 0, []
+        with tempfile.TemporaryDirectory(dir=self.directory) as scratch:
+            # 只选一集也会改变整剧的底图，因此同步同剧所有已经发布的季。
+            series = set(draft.shows).difference(exclude_shows)
+            library_task = {key: value for key, value in task.items() if key != "_source_dir"}
+            assets = writer.previous(db, library_task, shows=series)
+            for row in assets:
+                if self.stop_flag.is_set():
+                    break
+                show = row["show"]
+                if not row.get("target_identity"):
+                    continue
+                locations = art.locations(row)
+                season_title = art.title_of("season", row)
+                season_fanart = art.season_fanart(row)
+                slots = [("poster", locations["season"], season_title)]
+                if draft.season is None:
+                    slots += [("poster", locations["poster"], show), ("fanart", locations["fanart"], show),
+                              ("fanart", season_fanart, season_title)]
+                elif int(draft.season) != row["season"]:
+                    continue
+                files = {}
+                for kind, rel, title in slots:
+                    if rel in seen:
+                        continue
+                    seen.add(rel)
+                    if self.stop_flag.is_set():
+                        break
+                    signature = art_signature(Path(task["target"]) / rel)
+                    if rel in row.get("protected_art", ()) or marks.get(signature) == "manual" or rel in task.get("_manual_art", ()):
+                        kept += 1
+                        continue
+                    files[rel] = art.save_jpeg(draft.render(show, kind, title), Path(scratch))
+                if files and not self.stop_flag.is_set():
+                    if show not in masters:
+                        masters[show] = draft.store_master(show, self.directory / "covers" / "masters")
+                    out = writer.install_art(db, task, row, self.job["id"], files, replace=True, together=True)
+                    written += out["written"]
+                    kept += out["skipped"]
+                    errors.extend(out["errors"])
+                    for rel in files:
+                        signature = art_signature(Path(task["target"]) / rel)
+                        if signature and not out["errors"] and not out["skipped"]:
+                            marks[signature] = "master:" + masters[show]
+                for path in files.values():
+                    path.unlink(missing_ok=True)
+        return written, kept, errors
+
+    def images(self, task, rows, refresh, covers_only=False, only_paths=None, *, db=None, staged_marks=None, exclude_shows=()):
         """
         生成或重做任务范围内的受管图片。
 
@@ -1035,6 +1201,11 @@ class Engine:
         cache = self.directory / "covers"
         cache.mkdir(exist_ok=True)
         seen, calls, written, errors = set(), 0, 0, []
+        kept = 0
+        if task.get("_cover_draft"):
+            written, kept, errors = self.install_covers(db, task, marks, exclude_shows)
+            if staged_marks is None:
+                self.state(task, "artwork", marks)
         pending_marks = False
         for row in rows:
             if self.stop_flag.is_set():
@@ -1042,6 +1213,8 @@ class Engine:
             if not row.get("target_identity"):
                 continue
             for kind, rel in art.locations(row).items():
+                if task["art"] == "ai" and (kind != "episode" or not task["ai_episodes"]):
+                    continue
                 if only_paths is not None and rel not in only_paths:
                     continue
                 if covers_only and kind not in ("poster", "season"):
@@ -1077,8 +1250,6 @@ class Engine:
                     written += out["written"]
                     errors.extend(out["errors"])
                     continue
-                if kind == "fanart" or kind == "episode" and not task["ai_episodes"]:
-                    continue
                 key = art.art_cache_key(self.config, task, row, kind)
                 if not refresh and current == key:
                     continue
@@ -1097,10 +1268,13 @@ class Engine:
                     pending_marks = True
                 image_file = cache / (key + ".jpg")
                 if refresh or not image_file.exists():
-                    if calls >= task["ai_limit"]:
+                    budget = task.get("_episode_budget")
+                    if calls >= task["ai_limit"] or (budget is not None and budget["left"] <= 0):
                         continue
                     self.progress(calls, task["ai_limit"], "正在生成图片")
                     calls += 1
+                    if budget is not None:
+                        budget["left"] -= 1
                     try:
                         backdrop = art.generate(self.config, task["ai_theme"], kind)
                         cover = art.cover(
@@ -1128,7 +1302,7 @@ class Engine:
                     written += 1
         if pending_marks and staged_marks is None:
             self.state(task, "artwork", marks)
-        return dict(generated=calls, written=written, failed=len(errors), errors=errors)
+        return dict(generated=calls, written=written, kept=kept, failed=len(errors), errors=errors)
 
     def poster_row(self, args):
         task = self.task(args)
@@ -1159,6 +1333,21 @@ class Engine:
                     raise ValueError("设置已更改，请刷新页面")
                 task = self.task(args)
                 busy = bool(self.job and self.job["status"] == "running")
+            if args.get("pair") is True:
+                if any(k in args for k in ("season", "episode", "image_kind")):
+                    raise ValueError("只有整剧支持成对查看横竖海报")
+                shared = self.mapping_cache.read(self.db, writer._scope(task, writer._absolute(task["target"])))
+                indexed = poster_preview.index_records(shared[0])
+                pictures = {}
+                for kind in ("poster", "fanart"):
+                    query = dict(args, image_kind="fanart") if kind == "fanart" else args
+                    try:
+                        content, info = poster_preview.read_poster(self.db, task, query, self.mapping_cache, busy=busy,
+                                                                  snapshot=shared, indexed=indexed)
+                        pictures[kind] = dict(ok=True, image=uri(art._load(content)), **info)
+                    except (ValueError, OSError) as exc:
+                        pictures[kind] = dict(ok=False, error=str(exc))
+                return dict(ok=True, **pictures)
             content, snapshot = poster_preview.read_poster(self.db, task, args, self.mapping_cache, busy=busy)
             return {"ok": True, "image": uri(art._load(content)), **snapshot}
         except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as exc:

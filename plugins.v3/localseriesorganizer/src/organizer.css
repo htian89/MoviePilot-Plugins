@@ -131,8 +131,6 @@
 @media(max-width:440px){.lso-tabs{flex-wrap:wrap;gap:.4rem;justify-content:space-between}.lso-tabs button{font-size:.79rem}}
 
 
-.lso-dialog.lso-fanart{width:min(52rem,calc(100% - 2rem))}
-.lso-fanart .lso-image-area img{width:auto;height:auto;max-width:100%;max-height:60vh;object-fit:contain}
 
 .lso-directory-action {margin-top:12px;overflow-wrap:anywhere}
 .lso-saved-records {margin-block:16px;overflow-wrap:anywhere}
@@ -149,3 +147,13 @@
 .lso-pickable-row .lso-row{border:0;margin:0}
 .lso-row-check{display:grid;align-items:center;justify-items:start;min-height:2.7rem;cursor:pointer;padding-inline:.25rem}
 @media(max-width:700px){.lso-pickable-row{grid-template-columns:2rem minmax(0,1fr);margin-inline:.4rem}}
+
+.lso-cover-review {width:min(54rem,94vw);max-height:88vh;overflow:auto}
+.lso-cover-pair {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:1rem;margin:1rem 0}
+.lso-cover-pair section {display:grid;align-content:start;gap:.6rem;min-width:0}
+.lso-cover-pair h4 {margin:0}
+.lso-cover-pair img {display:block;width:100%;height:clamp(9rem,29vh,18rem);object-fit:contain;background:rgba(127,127,127,.09);border-radius:.5rem}
+.lso-cover-review textarea {width:100%;resize:vertical}
+@media(max-width:600px){.lso-cover-pair {grid-template-columns:1fr}.lso-cover-pair img {height:10rem}}
+.lso-cover-single {grid-template-columns:1fr}
+.lso-dialog.lso-series-poster {width:min(54rem,94vw)}

@@ -7,6 +7,7 @@ import DirectoryRecords from './DirectoryRecords.vue'
 import AttachmentList from './AttachmentList.vue'
 import PosterDialog from './PosterDialog.vue'
 import MappingList from './MappingList.vue'
+import CoverReview from './CoverReview.vue'
 import ArtworkPanel from './ArtworkPanel.vue'
 
 defineOptions({inheritAttrs:false})
@@ -25,6 +26,8 @@ const dialog = ref(null)
 const titleEntries = computed(() => (confirming.value?.directories || []).map(reviewTitle))
 const needsTitleReview = computed(() => titleEntries.value.some(e => e.rename || e.reasons.length))
 const invalidTitle = computed(() => titleEntries.value.some(e => e.invalid))
+const coverChoice = ref(null)
+const reviewAI = computed(() => task.value?.art === 'ai' && !task.value.art_locked)
 const poster = ref(null)
 const posterReadOnly = ref(false)
 const artworkPanel = ref(null)
@@ -93,8 +96,8 @@ async function load(background = false) {
   finally { if (id === ticket && !disposed) { loading.value = false; setTimer() } }
 }
 function refreshPage() { load(); artworkPanel.value?.refresh() }
-watch(() => props.pluginId, () => { lifetime++; data.value = null; error.value = ''; notice.value = ''; confirming.value=null; poster.value=null; load() }, {immediate:true})
-watch(selected, () => { error.value=''; notice.value=''; confirming.value=null; poster.value=null; historyPage.value=1 })
+watch(() => props.pluginId, () => { lifetime++; data.value = null; error.value = ''; notice.value = ''; confirming.value=null; coverChoice.value=null; poster.value=null; load() }, {immediate:true})
+watch(selected, () => { error.value=''; notice.value=''; confirming.value=null; coverChoice.value=null; poster.value=null; historyPage.value=1 })
 onBeforeUnmount(() => { disposed=true; lifetime++; ticket++; clearTimeout(timer) })
 async function post(name, body) {
   if (sending.value) return
@@ -153,10 +156,11 @@ function rollback(run) {
   ask('rollback',{run_id:run.result?.run_id || run.id},undoName(run) + '？','将核对本次运行的文件记录，移除新增产物或恢复已替换的文件。已被其他程序修改的产物会跳过。','确认撤销')
 }
 function refreshArt(scope = {}) {
-  if (scope.image_kind === 'fanart') return
   poster.value = null
   const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : '') : task.value.name
-  ask('artwork',{...scope,refresh:true},'重新生成图片？','将更新「' + label + '」范围内由插件管理且未锁定的图片。启用 AI 时会使用已配置的出图额度。','确认生成')
+  ask('artwork',{...scope,refresh:true},'重新生成图片？',scope.season != null
+    ? '使用「' + label + '」所属剧的底图，预览并确认本季竖版海报。'
+    : '将为「' + label + '」成对生成横竖图。确认后同步该剧与各季的受管封面。','生成封面预览')
 }
 function refreshCovers(scope) {
   if (!scope || task.value?.art !== 'local' || task.value.art_locked || busy.value) return
@@ -193,13 +197,17 @@ function confirmAction() {
     }
   }
   confirming.value=null
-  post(choice.name,choice.body)
+  if (reviewAI.value && ['execute','artwork'].includes(choice.name)) coverChoice.value=choice
+  else post(choice.name,choice.body)
+}
+async function useCovers(id) {
+  const choice=coverChoice.value
+  if (choice && await post(choice.name,{...choice.body,cover_id:id})) coverChoice.value=null
 }
 function openPoster(scope, contextReadOnly = false) {
   if (!scope?.show || !task.value) return
-  const fanart = scope.image_kind === 'fanart'
-  posterReadOnly.value = contextReadOnly || fanart
-  poster.value = fanart ? {show:scope.show,image_kind:'fanart'} : scope
+  posterReadOnly.value = contextReadOnly
+  poster.value = scope
 }
 </script>
 <template>
@@ -280,9 +288,10 @@ function openPoster(scope, contextReadOnly = false) {
       <div class="lso-buttons">
         <button v-if="confirming.reviewing" type="button" class="lso-btn" data-review-back @click="confirming.reviewing=false">返回修改剧名</button>
         <button v-else autofocus type="button" class="lso-btn" @click="confirming=null">{{confirming.directories?.length ? '取消' : '返回'}}</button>
-        <button type="button" class="lso-btn primary" :disabled="busy || invalidTitle" @click="confirmAction">{{confirming.reviewing ? '确认使用并执行' : needsTitleReview ? '下一步，核对剧名' : confirming.button}}</button>
+        <button type="button" class="lso-btn primary" :disabled="busy || invalidTitle" @click="confirmAction">{{!confirming.reviewing && needsTitleReview ? '下一步，核对剧名' : reviewAI && ['execute','artwork'].includes(confirming.name) ? (confirming.name === 'artwork' && confirming.body.season != null ? '预览季海报' : '生成横竖封面预览') : confirming.reviewing ? '确认使用并执行' : confirming.button}}</button>
       </div>
     </dialog>
+    <CoverReview v-if="coverChoice && task" :api="api" :plugin-id="pluginId" :choice="coverChoice" :task="task" :submitting="sending" :submit-error="error" @close="coverChoice=null; load()" @confirm="useCovers"/>
     <PosterDialog v-if="poster && task" :api="api" :plugin-id="pluginId" :target="poster" :task="task" :busy="busy" :context-read-only="posterReadOnly" @close="poster=null" @updated="load" @refresh="refreshArt"/>
   </section>
 </template>

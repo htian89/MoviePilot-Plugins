@@ -207,7 +207,7 @@ def _source(kind, data, pin, dest, owner_rel):
 def _target_season(dest, directories):
     """从已登记的集目录、季海报或标准季目录辨认资源归属。"""
     if len(dest.parts) == 2:
-        match = re.fullmatch(r"season([0-9]+)-poster\.jpg", dest.name, flags=re.I)
+        match = re.fullmatch(r"season([0-9]+)-(?:poster|fanart)\.jpg", dest.name, flags=re.I)
         return int(match[1]) if match else None
     if dest.parent in directories:
         return directories[dest.parent]

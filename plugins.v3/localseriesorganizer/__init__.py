@@ -17,7 +17,7 @@ class LocalSeriesOrganizer(_PluginBase):
         "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。"
     )
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.11.0"
+    plugin_version = "1.12.0"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "localseriesorganizer_"
@@ -86,8 +86,10 @@ class LocalSeriesOrganizer(_PluginBase):
                     return self.engine.source_directories(payload)
                 if kind == "directory_records":
                     return self.engine.directory_records(payload)
+                if kind == "cover_preview":
+                    return self.engine.cover_preview(payload)
                 if kind == "cancel":
-                    return self.engine.cancel()
+                    return self.engine.cancel(payload)
                 if kind == "forget_show":
                     return self.engine.forget_show(payload)
                 if kind == "mappings":
@@ -118,6 +120,8 @@ class LocalSeriesOrganizer(_PluginBase):
             ("mappings", "查询文件映射"),
             ("forget_show", "清理已删除剧的整理记录"),
             ("rollback", "撤销发布"),
+            ("prepare_covers", "生成待确认的封面"),
+            ("cover_preview", "读取本次横竖封面预览"),
             ("test_image", "测试图像服务"),
             ("artwork", "生成图片"),
             ("art_preview", "查看图片"),

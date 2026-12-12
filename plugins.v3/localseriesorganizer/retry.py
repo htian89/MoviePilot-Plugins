@@ -134,7 +134,7 @@ def _reason(row, assets):
 
 def _retry_ai(task, row, kind, path, target, files, uid, sourced):
     """仅重试已登记、身份未变且没有成功记录或原始素材的 AI 图片。"""
-    if task.get("art") != "ai" or kind == "fanart" or (kind == "episode" and not task.get("ai_episodes")):
+    if task.get("art") != "ai" or kind in ("fanart", "season_fanart") or (kind == "episode" and not task.get("ai_episodes")):
         return False
     saved = files.get(str(path))
     if not saved or saved["kind"] != "art" or saved["owner"] != (uid if kind == "episode" else ""):
@@ -180,7 +180,13 @@ def _assets(row, uid, task, source, target, files, registered, old_sources, shar
         if _needed(target, files, path, "shared", "", "NFO"):
             shared["nfo", str(path)].append(row)
     if not task.get("art_locked"):
-        for kind, name in artwork.locations(row).items():
+        locations = artwork.locations(row)
+        if task.get("art") == "ai":
+            # 新版受管的季横图也可补齐；旧库在下次普通执行时随确认的底图一并升级。
+            name = artwork.season_fanart(row)
+            if name in files:
+                locations["season_fanart"] = name
+        for kind, name in locations.items():
             path = Path(name)
             try:
                 present = target.present(path)

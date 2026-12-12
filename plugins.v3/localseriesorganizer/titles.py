@@ -221,6 +221,7 @@ def rebuild(db, task, key, title, rows, docs, run, progress, cancelled, image_pa
             raise ValueError("此目录没有可按新剧名整理的项目")
         # 手工更换或锁定的图片沿用原图；已有独立字幕在来源消失时仍可沿用。
         carried_subtitles = set()
+        stage_task["_manual_art"] = set()
         with writer._session(temporary_db, stage_task) as built, closing(writer._Transaction(built, run)) as carry:
             for name, meta in old_files.items():
                 if meta["kind"] not in ("art", "subtitle"):
@@ -244,6 +245,8 @@ def rebuild(db, task, key, title, rows, docs, run, progress, cancelled, image_pa
                     continue
                 if identity != meta["sig"]:
                     continue
+                if meta["kind"] == "art" and manual_art(store.target / old):
+                    stage_task["_manual_art"].add(str(new))
                 local = carry.temp()
                 writer._stage_owned_from(store.root, carry, old, meta, local, cancelled)
                 if meta["kind"] == "subtitle":

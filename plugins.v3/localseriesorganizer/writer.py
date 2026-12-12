@@ -416,7 +416,7 @@ class _Transaction:
         self.retained = needs_backup
 
 
-def previous(db: Path, task: dict) -> list[dict]:
+def previous(db: Path, task: dict, *, shows=None) -> list[dict]:
     target = _absolute(task["target"])
     if not Path(db).is_file():
         return []
@@ -439,6 +439,8 @@ def previous(db: Path, task: dict) -> list[dict]:
                 root = None
             for uid in store.pins.values():
                 row = store.objects["pin", uid]
+                if shows is not None and row["show"] not in shows:
+                    continue
                 attachments = []
                 for name in sorted(store.attachments.get(uid, ())):
                     meta = store.objects["file", name]
@@ -860,10 +862,10 @@ def _shows(store, run, selected, result, keep_backups=True, *, allowed=None):
 def _art_names(dest, season):
     folder = Path(dest.parts[0])
     return {folder / "poster.jpg", folder / "fanart.jpg", folder / f"season{int(season):02}-poster.jpg",
-            dest.with_name(dest.stem + "-thumb.jpg")}
+            folder / f"season{int(season):02}-fanart.jpg", dest.with_name(dest.stem + "-thumb.jpg")}
 
 
-def _images(store, row, run, files, replace):
+def _images(store, row, run, files, replace, together=False):
     result = _summary()
     uid = store.pins.get(row["rel"])
     pin = store.objects.get(("pin", uid))
@@ -874,41 +876,48 @@ def _images(store, row, run, files, replace):
         raise ValueError("目标视频身份已改变")
     dest = _relative(pin["dest"])
     allowed = _art_names(dest, pin["season"])
-    for rel, local in files.items():
+    groups = [files] if together else ((name,) for name in files)
+    for group in groups:
+        rel = dest
         try:
-            rel = _relative(rel)
-            if rel not in allowed:
-                raise ValueError("图片路径与已发布节目不匹配")
             with closing(_Transaction(store, run)) as tx:
-                prior = tx.current(rel)
-                live = _signature_at(store.root, rel)
-                owner = uid if rel.parent == dest.parent else ""
-                if live:
-                    if not prior or prior["kind"] != "art" or prior["sig"] != live or prior["owner"] != owner:
-                        result["skipped"] += 1
-                        continue
-                    if not replace:
-                        result["existing"] += 1
-                        continue
-                local = _absolute(local)
-                # Only regular files can enter the library; generated files are copied into our private area.
-                with _directory(local.parent) as pfd, _open_file(pfd, local.name) as src:
-                    if os.fstat(src.fileno()).st_size == 0:
-                        raise ValueError("图片为空")
-                    stage = tx.temp()
-                    _copy(src.fileno(), stage, None)
-                _managed_file(tx, rel, owner, stage, "art", live)
-                tx.commit()
-                result["written"] += 1
+                staged = 0
+                for name in group:
+                    local = files[name]
+                    rel = _relative(name)
+                    if rel not in allowed:
+                        raise ValueError("图片路径与已发布节目不匹配")
+                    prior = tx.current(rel)
+                    live = _signature_at(store.root, rel)
+                    owner = uid if rel.parent == dest.parent else ""
+                    if live:
+                        if not prior or prior["kind"] != "art" or prior["sig"] != live or prior["owner"] != owner:
+                            result["skipped"] += 1
+                            continue
+                        if not replace:
+                            result["existing"] += 1
+                            continue
+                    local = _absolute(local)
+                    # Only regular files can enter the library; generated files are copied into our private area.
+                    with _directory(local.parent) as pfd, _open_file(pfd, local.name) as src:
+                        if os.fstat(src.fileno()).st_size == 0:
+                            raise ValueError("图片为空")
+                        stage = tx.temp()
+                        _copy(src.fileno(), stage, None)
+                    _managed_file(tx, rel, owner, stage, "art", live)
+                    staged += 1
+                if staged:
+                    tx.commit()
+                    result["written"] += staged
         except (OSError, RuntimeError, ValueError) as exc:
             result["failed"] += 1
             result["errors"].append(f"{rel} · {exc}")
     return result
 
 
-def install_art(db: Path, task: dict, row: dict, run_id: str, files: dict, replace=False) -> dict:
+def install_art(db: Path, task: dict, row: dict, run_id: str, files: dict, replace=False, *, together=False) -> dict:
     with _session(db, task) as store:
-        return _images(store, row, run_id, files, replace)
+        return _images(store, row, run_id, files, replace, together)
 
 
 def _art_callback(store, task, row, run_id, artwork):
@@ -967,9 +976,9 @@ def _complete_season_moves(store, prepared):
     return moves
 
 
-def _season_poster(key):
+def _season_picture(key, kind):
     folder, number = key
-    return Path(folder) / f"season{number:02}-poster.jpg"
+    return Path(folder) / f"season{number:02}-{kind}.jpg"
 
 
 def _season_signature(root, path):
@@ -1016,9 +1025,9 @@ def _stage_season_moves(tx, moves, cancelled):
     """先保留各原季封面，再与媒体在同一事务交换或迁至空季，按新季号生成 NFO。"""
     if not moves:
         return
-    sources = {p for src, _, directory, _, _ in moves for p in (_season_poster(src), directory / "season.nfo")}
-    targets = {p for _, dst, _, directory, _ in moves for p in (_season_poster(dst), directory / "season.nfo")}
-    if len(sources) != 2 * len(moves) or len(targets) != 2 * len(moves):
+    sources = {p for src, _, directory, _, _ in moves for p in (_season_picture(src, "poster"), _season_picture(src, "fanart"), directory / "season.nfo")}
+    targets = {p for _, dst, _, directory, _ in moves for p in (_season_picture(dst, "poster"), _season_picture(dst, "fanart"), directory / "season.nfo")}
+    if len(sources) != 3 * len(moves) or len(targets) != 3 * len(moves):
         raise ValueError("多个季共用同一元数据目录，请核对季映射")
     live = {p: _season_asset(tx, p, "art" if p.suffix == ".jpg" else "shared", p in sources)
             for p in sorted(sources | targets)}
@@ -1028,13 +1037,14 @@ def _stage_season_moves(tx, moves, cancelled):
             tx.file(path, None, None, live[path])
     for src, dst, _, directory, title in moves:
         _check_cancel(cancelled)
-        old, new = _season_poster(src), _season_poster(dst)
-        if live[old]:
-            stage = tx.temp()
-            _stage_owned(tx, old, tx.current(old), stage, cancelled)
-            _managed_file(tx, new, "", stage, "art", live[new])
-        elif live[new]:
-            tx.file(new, None, None, live[new])
+        for kind in ("poster", "fanart"):
+            old, new = _season_picture(src, kind), _season_picture(dst, kind)
+            if live[old]:
+                stage = tx.temp()
+                _stage_owned(tx, old, tx.current(old), stage, cancelled)
+                _managed_file(tx, new, "", stage, "art", live[new])
+            elif live[new]:
+                tx.file(new, None, None, live[new])
         nfo = _xml("season", [("title", title), ("seasonnumber", dst[1])])
         _write_metadata(tx, directory / "season.nfo", "", _xml_bytes(nfo), "shared")
         tx.season_moves.append([src[0], src[1], dst[1]])
@@ -1880,7 +1890,7 @@ def _guard_season_members(store, journal, later_same_run=None):
                  and (uid in expected or store.objects["pin", uid].get("run") != later_same_run)}
     if remaining != expected:
         raise ValueError("季迁移后的成员已改变，请先核对并撤销后续分集批次")
-    return {str(_season_poster(key)) for key in affected}
+    return {str(_season_picture(key, kind)) for key in affected for kind in ("poster", "fanart")}
 
 
 def rollback(db: Path, task: dict, run_id: str) -> dict:

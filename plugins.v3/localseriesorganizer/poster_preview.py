@@ -7,7 +7,20 @@ from pathlib import Path
 from . import artwork, mappings, writer
 
 
-def _target(records, args):
+def index_records(records):
+    pins, files = {}, {}
+    for category, name, raw in records:
+        item = json.loads(raw)
+        if not isinstance(item, dict):
+            raise ValueError("整理清单存在无效记录")
+        if category == "pin":
+            pins[name] = item
+        elif category == "file":
+            files[name] = item
+    return pins, files
+
+
+def _target(records, args, indexed=None):
     """仅使用有实际媒体文件登记的分集，计算唯一的图片目标及其所有者。"""
     show = args.get("show")
     if not isinstance(show, str) or not show.strip():
@@ -25,15 +38,7 @@ def _target(records, args):
         if season is None:
             raise ValueError("查看分集图片须指定季号")
         episode = mappings._integer(episode, "集号", 1)
-    pins, files = {}, {}
-    for category, name, raw in records:
-        item = json.loads(raw)
-        if not isinstance(item, dict):
-            raise ValueError("整理清单存在无效记录")
-        if category == "pin":
-            pins[name] = item
-        elif category == "file":
-            files[name] = item
+    pins, files = indexed if indexed is not None else index_records(records)
     kind = image_kind or ("episode" if episode is not None else "season" if season is not None else "poster")
     candidates = set()
     for uid, pin in pins.items():
@@ -98,7 +103,7 @@ def _read_manual(db, scope, target, args, rel, meta):
         raise ValueError("整理清单正在更新，暂时无法核对手工图片，请稍后刷新") from exc
 
 
-def read_poster(db: Path, task: dict, args: dict, cache: mappings.SnapshotCache, *, busy: bool) -> tuple:
+def read_poster(db: Path, task: dict, args: dict, cache: mappings.SnapshotCache, *, busy: bool, snapshot=None, indexed=None) -> tuple:
     """
     基于已提交快照定位图片，以不会穿越链接的目录描述符只读打开文件。
 
@@ -107,8 +112,8 @@ def read_poster(db: Path, task: dict, args: dict, cache: mappings.SnapshotCache,
     """
     target = writer._absolute(task["target"])
     scope = writer._scope(task, target)
-    records, pending, at, stale = cache.read(db, scope)
-    rel, meta = _target(records, args)
+    records, pending, at, stale = snapshot if snapshot is not None else cache.read(db, scope)
+    rel, meta = _target(records, args, indexed)
     restricted = busy or pending or stale
     contents, verified = _read_image(target, rel, meta, restricted)
     if not verified:

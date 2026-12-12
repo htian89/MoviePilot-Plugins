@@ -277,13 +277,10 @@ test('poster reads and writes have independent guards', async () => {
   ]) assert.equal(posterMutationBlocked({snapshot:{},readFailed:false,...context}),true)
 })
 
-test('fanart lookup is show-only and cannot become a mutation target', async () => {
-  const { fanartTarget, posterMutationBlocked } = await import('../src/organizer.mjs')
-  const confirmed={show:'小学奥数',shows:[{show:'小学奥数',count:10}],seasons:[{season:1,count:10}]}
-  assert.deepEqual(fanartTarget('小学奥数',confirmed),{show:'小学奥数',image_kind:'fanart'})
-  assert.equal(fanartTarget('',confirmed),null)
-  assert.equal(fanartTarget('其他剧',confirmed),null)
-  assert.equal(fanartTarget('小学奥数',null),null)
+test('show viewer requests both covers, season viewer only its poster, and fanart is read-only', async () => {
+  const {posterViewRequest, posterMutationBlocked} = await import('../src/organizer.mjs')
+  assert.deepEqual(posterViewRequest('t',{show:'数学'}),{task_id:'t',show:'数学',pair:true})
+  assert.deepEqual(posterViewRequest('t',{show:'数学',season:2}),{task_id:'t',show:'数学',season:2})
   assert.equal(posterMutationBlocked({imageKind:'fanart',snapshot:{read_only:false,stale:false},readFailed:false}),true)
   assert.equal(posterMutationBlocked({imageKind:'fanart',snapshot:{},readFailed:false}),true)
   assert.equal(posterMutationBlocked({imageKind:'poster',snapshot:{},readFailed:false}),false)

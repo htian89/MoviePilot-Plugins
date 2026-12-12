@@ -134,10 +134,16 @@ def generate(config, theme, kind):
         if kind in ("poster", "season")
         else "widescreen editorial illustration"
     )
+    size = "1024x1024"
+    if kind == "series":
+        shape = ("One continuous illustration for matching landscape and portrait covers. "
+                 "Keep the focal subject in the middle third; extend the same scene to both sides")
+        if model.lower() != "dall-e-2":
+            size = "1792x1024" if model.lower() == "dall-e-3" else "1536x1024"
     payload = {
         "model": model,
         "n": 1,
-        "size": "1024x1024",
+        "size": size,
         "prompt": f"{shape}. Topic: {theme}. No lettering. Leave the lower quarter clear for a title.",
     }
     key = config.get("ai_key")
@@ -249,7 +255,7 @@ def _title_layout(title, size, margin):
     return font, positions, first + (bounds[0][1] if bounds else 0)
 
 
-def cover(kind, title, group, background=None, *, centering=(0.5, 0.5)):
+def cover(kind, title, group, background=None, *, centering=(0.5, 0.5), fixed_backdrop=False):
     """
     为同一剧名生成配色一致的封面。已有背景仅在文字附近渐暗以确保可读性。
     """
@@ -282,17 +288,20 @@ def cover(kind, title, group, background=None, *, centering=(0.5, 0.5)):
         # 衬底在第一行之前渐入，外部图片上部保持原色；白底即使在首行也有足够对比度。
         start = max(round(h * 0.04), top - round(h * 0.27))
         end = max(start + 1, top)
+        if fixed_backdrop:
+            start, end = round(h * 0.28), round(h * 0.72)
         shade = Image.new("L", (1, h))
         strength = 205 if background is not None else 148
         ramp = [min(1, max(0, (y - start) / (end - start))) for y in range(h)]
         shade.putdata([round(strength * t * t * (3 - 2 * t)) for t in ramp])
         im.paste((11, 17, 24), (0, 0, w, h), shade.resize((w, h)))
         draw = ImageDraw.Draw(im)
-        y = top - max(12, round(font.size * 0.30))
-        draw.rectangle(
-            (margin, y, margin + round(w * 0.115), y + max(3, round(w * 0.007))),
-            fill=accent,
-        )
+        if not fixed_backdrop:
+            y = top - max(12, round(font.size * 0.30))
+            draw.rectangle(
+                (margin, y, margin + round(w * 0.115), y + max(3, round(w * 0.007))),
+                fill=accent,
+            )
         for line, xy in lines:
             draw.text(xy, line, font=font, fill=TITLE_INK, anchor="ls")
     return im
@@ -351,6 +360,10 @@ def locations(row):
         "fanart": str(show / "fanart.jpg"),
         "episode": str(dest.with_name(dest.stem + "-thumb.jpg")),
     }
+
+
+def season_fanart(row):
+    return locations(row)["season"].removesuffix("-poster.jpg") + "-fanart.jpg"
 
 
 def title_of(kind, row):
@@ -527,6 +540,8 @@ def local_art(task, row, source, media, temp, *, only_paths=None):
     """生成缺失的本地图片；重试可限定已在预览内核对的目标路径。"""
     result = {}
     for kind, rel in locations(row).items():
+        if task.get("_cover_draft") and kind != "episode":
+            continue
         if only_paths is not None and rel not in only_paths:
             continue
         if (Path(task["target"]) / rel).exists():

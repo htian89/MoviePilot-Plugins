@@ -134,7 +134,7 @@ export function directorySummary(summary) {
 export const rowNeedsReview = row => rowState(row).category === 'review' || (row.status === 'duplicate' && row.duplicate_blocked === true)
 export const canPublish = row => row.status === 'ready' || row.status === 'existing' || (row.status === 'duplicate' && row.duplicate_registered === false && row.duplicate_blocked !== true)
 export const actionLabels = { link: '硬链接', hardlink:'硬链接', link_copy:'硬链接，失败时复制', copy:'复制', remux:'换封装', transcode:'转换编码', original:'原封装', skip:'跳过', duplicate:'重复忽略（仅登记）', existing:'复用已有文件' }
-export const runKinds = { preview:'扫描预览', retry_preview:'重试预览', execute:'执行整理', rollback:'撤销整理', test_image:'测试图像服务', artwork:'生成图片', art_replace:'更换图片', scheduled:'定时整理' }
+export const runKinds = { preview:'扫描预览', retry_preview:'重试预览', execute:'执行整理', prepare_covers:'生成封面预览', rollback:'撤销整理', test_image:'测试图像服务', artwork:'生成图片', art_replace:'更换图片', scheduled:'定时整理' }
 export const runStates = {running:'进行中', done:'已完成', error:'失败', cancelled:'已取消', queued:'等待中', interrupted:'已中断'}
 export function numbered(row) {
   const pad = n => String(n).padStart(2, '0')
@@ -307,9 +307,10 @@ export function posterMutationBlocked({busy,locked,contextReadOnly,readFailed,sn
   return Boolean(imageKind === 'fanart' || busy || locked || contextReadOnly || readFailed || snapshot?.read_only === true || snapshot?.stale === true)
 }
 
-export function fanartTarget(show, confirmed) {
-  const scope = artworkScope(show,'',confirmed)
-  return scope?.show ? {show:scope.show,image_kind:'fanart'} : null
+export function posterViewRequest(taskId, target) {
+  const body = {task_id:taskId,...target}
+  if (target.season == null && target.episode == null) body.pair = true
+  return body
 }
 
 export function aiReviewBlockers(preview, scope = {}) {

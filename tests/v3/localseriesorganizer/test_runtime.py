@@ -370,35 +370,20 @@ def test_retry_repairs_missing_sidecars_without_republishing_video(tmp_path, mon
     assert not engine.preview["rows"]
 
 
-def test_retry_ai_artwork_failure_selects_pending_managed_images_only(tmp_path, monkeypatch):
-    """AI 请求失败而本地图已写入时，重试仅调用之前未完成的 AI 图片，不重做已成功媒体。"""
+def test_cover_failure_leaves_preview_and_library_untouched(tmp_path, monkeypatch):
     from PIL import Image
-
     engine, task = setup_job(tmp_path)
-    engine.config["tasks"][0].update(art="ai", ai_limit=3, ai_episodes=False)
-    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
-    def fail(*args):
+    engine.config["tasks"][0].update(art="ai", ai_theme="paper")
+    def fail(config, prompt, kind):
         raise ValueError("provider failed")
     monkeypatch.setattr(runtime.art, "generate", fail)
     finish(engine, "preview")
-    initial = finish(engine, "execute", token=engine.preview["token"])
-    assert initial["result"]["artwork"]["failed"] == 1
-    original = engine.mappings({"task_id": "one", "kind": "media"})["rows"]
-    calls = []
-    def generate(*args):
-        calls.append(args[-1])
-        return Image.new("RGB", (20, 20), "red")
-    monkeypatch.setattr(runtime.art, "generate", generate)
-    assert finish(engine, "retry_preview")["status"] == "done"
-    [row] = engine.preview["rows"]
-    assert sorted(row["retry_assets"]["ai_art"]) == ["Show/poster.jpg", "Show/season01-poster.jpg"]
-    assert not row["retry_assets"]["art"] and not row["retry_assets"]["media"]
-    result = finish(engine, "execute", token=engine.preview["token"])
-    assert result["status"] == "done" and result["result"]["artwork"]["written"] == 2
-    assert sorted(calls) == ["poster", "season"]
-    assert engine.mappings({"task_id": "one", "kind": "media"})["rows"] == original
-    assert finish(engine, "retry_preview")["status"] == "done"
-    assert not engine.preview["rows"]
+    token = engine.preview["token"]
+    initial = finish(engine, "prepare_covers", token=token)
+    assert initial["status"] == "error" and initial["message"] == "provider failed"
+    assert not engine.cover_preview(dict(task_id="one", job_id=initial["id"]))["ok"]
+    assert engine.preview["token"] == token and not Path(task["target"]).exists()
+    assert not engine.start("execute", dict(task_id="one", token=token))["ok"]
 
 
 def test_mapping_cache_is_seeded_before_worker_and_remains_readable_under_write_lock(tmp_path, monkeypatch):
@@ -849,29 +834,16 @@ def test_publish_repeat_replace_and_rollback(tmp_path, monkeypatch):
     assert (other / "EP01.mp4").exists()
 
 
-def test_local_and_ai_images_survive_provider_failure(tmp_path, monkeypatch):
-    from PIL import Image
-
+def test_cover_budget_and_scheduled_tasks_wait_for_confirmation(tmp_path, monkeypatch):
     engine, task = setup_job(tmp_path)
-    task = engine.config["tasks"][0]
-    task.update(art="ai", ai_theme="paper", ai_limit=1)
-    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
-    calls = []
-
-    def generate(config, theme, kind):
-        calls.append(theme)
-        if len(calls) > 1:
-            raise ValueError("受限")
-        return Image.new("RGB", (48, 48), "blue")
-
-    monkeypatch.setattr(runtime.art, "generate", generate)
-    finish(engine, "preview")
-    result = finish(engine, "execute", token=engine.preview["token"])
-    assert result["status"] == "done" and result["result"]["artwork"]["written"] == 1
-    finish(engine, "preview")
-    result = finish(engine, "execute", token=engine.preview["token"])
-    assert result["status"] == "done" and result["result"]["art_errors"] == ["受限"]
-    assert calls == ["paper", "paper"]
+    engine.config["tasks"][0].update(art="ai", ai_theme="paper", ai_limit=0, interval=2)
+    monkeypatch.setattr(runtime.art, "generate", lambda *a: pytest.fail("unexpected provider request"))
+    job = finish(engine, "scheduled")
+    assert job["result"]["awaiting_covers"] and not Path(task["target"]).exists()
+    token = engine.preview["token"]
+    assert finish(engine, "scheduled")["result"]["awaiting_covers"] and engine.preview["token"] == token
+    reply = engine.start("prepare_covers", dict(task_id="one", token=token))
+    assert not reply["ok"] and "上限" in reply["error"]
 
 
 def test_manual_image_undo_restores_art_and_history(tmp_path, monkeypatch):
@@ -909,12 +881,12 @@ def test_simultaneous_timers_queue_each_task_once(tmp_path):
     assert not engine.pending
 
 
-def test_manual_poster_leaves_ai_quota_available_for_season(tmp_path, monkeypatch):
+def test_reviewed_covers_preserve_existing_unmanaged_poster(tmp_path, monkeypatch):
     from PIL import Image
 
     engine, task = setup_job(tmp_path)
     task = engine.config["tasks"][0]
-    task.update(art="ai", ai_theme="纸艺", ai_limit=1)
+    task.update(art="ai", ai_theme="纸艺", ai_limit=2)
     external = Path(task["target"]) / "Show" / "poster.jpg"
     external.parent.mkdir(parents=True)
     Image.new("RGB", (4, 4), "red").save(external)
@@ -928,8 +900,11 @@ def test_manual_poster_leaves_ai_quota_available_for_season(tmp_path, monkeypatc
 
     monkeypatch.setattr(runtime.art, "generate", generate)
     finish(engine, "preview")
-    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
-    assert calls == ["season"] and external.read_bytes() == original
+    job = finish(engine, "prepare_covers", token=engine.preview["token"])
+    receipt = engine.cover_preview(dict(task_id="one", job_id=job["id"]))
+    run = finish(engine, "execute", token=engine.preview["token"], cover_id=receipt["cover_id"])
+    assert run["status"] == "done" and run["result"]["artwork"]["kept"] == 1
+    assert calls == ["series"] and external.read_bytes() == original
 
 
 def test_market_installer_supplies_empty_dict_for_new_plugin(tmp_path):
@@ -1614,3 +1589,140 @@ def test_title_retry_keeps_reviewed_whole_directory_revision(tmp_path):
                  directory_titles={"Show":"学习"},confirm_reorganize=True)
     assert run["status"] == "error" and not (dst/"学习").exists()
     assert list((dst/"Show").rglob("*.mp4"))
+
+
+def test_reviewed_ai_pair_is_required_and_reused_for_seasons(tmp_path, monkeypatch):
+    from PIL import Image
+    engine, task = setup_job(tmp_path)
+    engine.config["tasks"][0].update(art="ai", ai_theme="default", interval=5)
+    for season in ("Spring", "Winter"):
+        path = Path(task["source"]) / "Show" / season
+        path.mkdir()
+        (path / "01.mp4").write_bytes(season.encode())
+    calls = []
+    def generate(config, prompt, kind):
+        calls.append((prompt, kind))
+        return Image.new("RGB", (80, 80), "red" if prompt == "new" else "blue")
+    monkeypatch.setattr(runtime.art, "generate", generate)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    finish(engine, "preview")
+    base = dict(task_id="one", token=engine.preview["token"])
+    assert not engine.start("execute", base)["ok"]
+    prepared = finish(engine, "prepare_covers", **base)
+    assert prepared["status"] == "done", prepared
+    view = engine.cover_preview(dict(base, job_id=prepared["id"]))
+    assert view["shows"] == ["Show"] and set(view["images"]) == {"poster", "fanart"}
+    redo = finish(engine, "prepare_covers", **base, cover_id=view["cover_id"],
+                  cover_show="Show", prompt="new")
+    second = engine.cover_preview(dict(base, job_id=redo["id"]))
+    assert second["images"]["fanart"] != view["images"]["fanart"]
+    assert second["images"]["poster"] != view["images"]["poster"]
+    assert not Path(task["target"]).exists()
+    assert not engine.start("execute", dict(base, cover_id=view["cover_id"]))["ok"]
+    assert not engine.start("execute", dict(base, show="Show", cover_id=second["cover_id"]))["ok"]
+    job = finish(engine, "execute", **base, cover_id=second["cover_id"])
+    assert job["status"] == "done", job
+    assert calls == [("default", "series"), ("new", "series")]
+    root = Path(task["target"]) / "Show"
+    for kind, size in (("poster", (600, 900)), ("fanart", (960, 540))):
+        with Image.open(root / (kind + ".jpg")) as series:
+            assert series.size == size
+            seasons = sorted(root.glob("season*-" + kind + ".jpg"))
+            assert len(seasons) >= 2
+            for path in seasons:
+                with Image.open(path) as season:
+                    assert season.size == size
+                    assert series.crop((0, 0, 100, 100)).tobytes() == season.crop((0, 0, 100, 100)).tobytes()
+                    assert series.tobytes() != season.tobytes()
+    finish(engine, "preview")
+    assert not engine.start("execute", dict(base, token=engine.preview["token"], cover_id=second["cover_id"]))["ok"]
+
+
+def test_ai_review_uses_renamed_show_and_updates_other_seasons_on_scoped_execution(tmp_path, monkeypatch):
+    from PIL import Image
+    engine, task = setup_job(tmp_path)
+    current = engine.config["tasks"][0]
+    current.update(art="ai", ai_theme="sky", ai_limit=3)
+    source = Path(task["source"]) / "Show"
+    video = source / "EP03 Video.mp4"
+    (source / "Spring").mkdir()
+    video.rename(source / "Spring" / video.name)
+    (source / "Winter").mkdir()
+    (source / "Winter" / "01.mp4").write_bytes(b"winter")
+    calls = []
+    def generate(config, prompt, kind):
+        calls.append(kind)
+        return Image.new("RGB", (16, 16), "red" if len(calls) == 1 else "blue")
+    monkeypatch.setattr(runtime.art, "generate", generate)
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    finish(engine, "preview")
+    def run(**args):
+        base = dict(token=engine.preview["token"], **args)
+        job = finish(engine, "prepare_covers", **base)
+        receipt = engine.cover_preview(dict(task_id="one", job_id=job["id"]))
+        assert receipt["shows"] == ["Nature"]
+        return finish(engine, "execute", **base, cover_id=receipt["cover_id"])
+    assert run(directory_titles={"Show": "Nature"})["status"] == "done"
+    root = Path(task["target"]) / "Nature"
+    other = root / "season02-fanart.jpg"
+    previous = other.read_bytes()
+    finish(engine, "preview")
+    result = run(show="Nature", season=1)
+    assert result["status"] == "done" and result["result"]["existing"] == 1
+    assert other.read_bytes() != previous
+    assert finish(engine, "rollback", run_id=result["id"])["status"] == "done"
+    assert other.read_bytes() == previous
+    assert calls == ["series"] * 2
+
+    # 图片管理选中季时只预览和重做季竖图，复用上次确认的整剧底图。
+    scope = dict(show="Nature", season=2, refresh=True)
+    poster = root / "season02-poster.jpg"
+    poster.unlink()
+    old = {p.name:p.read_bytes() for p in root.glob("*.jpg")}
+    prepared = finish(engine, "prepare_covers", cover_mode="artwork", **scope)
+    view = engine.cover_preview(dict(task_id="one", job_id=prepared["id"]))
+    assert set(view["images"]) == {"poster"} and view["title"] == "Winter"
+    restored = finish(engine, "artwork", cover_id=view["cover_id"], **scope)
+    assert restored["status"] == "done" and restored["result"]["written"] == 1
+    assert calls == ["series"] * 2 and poster.is_file()
+    assert all((root / name).read_bytes() == original for name, original in old.items())
+
+
+def test_poster_pair_uses_one_snapshot_and_handles_absent_fanart(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *a: None)
+    finish(engine, "preview")
+    finish(engine, "execute", token=engine.preview["token"])
+    original = engine.mapping_cache.read
+    reads = []
+    def read(*args, **kwargs):
+        reads.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(engine.mapping_cache, "read", read)
+    args = dict(task_id="one", show="Show", pair=True)
+    both = engine.poster(args)
+    assert both["poster"]["ok"] and both["fanart"]["ok"] and len(reads) == 1
+    assert both["poster"]["image"] != both["fanart"]["image"]
+    (Path(task["target"]) / "Show/fanart.jpg").unlink()
+    partial = engine.poster(args)
+    assert partial["poster"]["ok"] and not partial["fanart"]["ok"]
+    assert not engine.poster(dict(args, season=1))["ok"]
+    assert engine.poster(dict(task_id="one", show="Show", season=1))["image"]
+
+
+def test_managed_cover_pair_is_published_in_one_transaction(tmp_path, monkeypatch):
+    engine, task = setup_job(tmp_path)
+    monkeypatch.setattr(runtime.art, "frame", lambda *a: None)
+    finish(engine, "preview")
+    finish(engine, "execute", token=engine.preview["token"])
+    row, = runtime.writer.previous(engine.db, task)
+    folder = Path(task["target"]) / "Show"
+    before = {p.name:p.read_bytes() for p in folder.glob("*.jpg")}
+    # 第二张图无法读取时，也要保留第一张图的原始版本。
+    replacement = tmp_path / "new.jpg"
+    replacement.write_bytes(b"new artwork")
+    out = runtime.writer.install_art(engine.db, task, row, "pair-failed",
+                                     {"Show/poster.jpg":replacement, "Show/fanart.jpg":tmp_path/"missing"},
+                                     replace=True, together=True)
+    assert out["failed"] and out["written"] == 0
+    assert {p.name:p.read_bytes() for p in folder.glob("*.jpg")} == before
