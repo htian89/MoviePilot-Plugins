@@ -143,6 +143,36 @@ class WriterTests(unittest.TestCase):
             self.assertEqual(list(self.target.glob(".localseries/*")), [])
         self.assertEqual(self.publish([row])["written"], 1)
 
+    def test_cover_batch_recovers_after_process_exits_in_either_phase(self):
+        import os
+        from unittest.mock import patch
+        row = self.row("A", 1)
+        self.assertEqual(self.publish([row])["written"], 1)
+        old = self.source / "old.jpg"
+        old.write_bytes(b"original")
+        names = ["Topic/poster.jpg", "Topic/fanart.jpg", "Topic/season01-poster.jpg"]
+        initial = self.writer.install_art(self.db, self.task, row, "art", dict.fromkeys(names, old), together=True)
+        self.assertEqual(initial["written"], 3)
+        replacement = self.source / "new.jpg"
+        replacement.write_bytes(b"replacement")
+        for phase in ("backup", "install"):
+            child = os.fork()
+            if not child:
+                move = self.writer._move
+                def crash(src, name, dst, dest):
+                    move(src, name, dst, dest)
+                    if (name if phase == "backup" else dest) == "fanart.jpg":
+                        os._exit(73)
+                with self.writer._session(self.db, self.task) as store, patch.object(self.writer, "_move", crash):
+                    target = self.writer._image_target(store, row)
+                    self.writer.install_cover_batch(store, "interrupted", dict.fromkeys(names, (target, replacement)),
+                                                    lambda: False, None)
+                os._exit(2)
+            _, status = os.waitpid(child, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+            self.assertEqual(len(self.writer.previous(self.db, self.task)), 1)
+            self.assertTrue(all((self.target / name).read_bytes() == b"original" for name in names))
+
     def test_rollback_releases_private_copies(self):
         row = dict(self.row("A", 1, b"private video bytes"), action="copy")
         self.publish([row])

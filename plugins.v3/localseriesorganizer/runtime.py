@@ -249,6 +249,10 @@ def uri(image):
         return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
 
 
+def signature_key(signature):
+    return "/".join(str(signature[key]) for key in writer._SIG) if signature else None
+
+
 def art_signature(path):
     try:
         st = path.stat(follow_symlinks=False)
@@ -587,7 +591,7 @@ class Engine:
 
     def cover_context(self, task, args, mode, preview):
         if mode == "artwork":
-            rows = writer.previous(self.db, task, shows={args["show"]} if args.get("show") else None)
+            rows = writer.cover_scope(self.db, task, args)
             changes = {}
         else:
             rows = preview["rows"]
@@ -740,7 +744,7 @@ class Engine:
                             if 2 * len(requests) > task["ai_limit"]:
                                 raise ValueError(f"每剧需要横竖两张图，本次共 {2 * len(requests)} 张，超过任务上限 {task['ai_limit']}。请缩小范围或调高上限。")
                             args = dict(args, _draft=draft, _requests=requests, _prompt=prompt.strip())
-                        elif shows and not matches:
+                        elif not matches and (shows or mode == "artwork"):
                             raise ValueError("请先生成并确认本次执行范围的横图和竖图")
                         elif matches:
                             task = dict(task, _cover_draft=draft)
@@ -1124,56 +1128,82 @@ class Engine:
 
     def install_covers(self, db, task, marks, exclude_shows):
         draft = task["_cover_draft"]
-        seen = set()
-        posters = {}
+        requested = set(draft.shows).difference(exclude_shows)
         kept, written, errors = 0, 0, []
-        with tempfile.TemporaryDirectory(dir=self.directory) as scratch:
-            series = set(draft.shows).difference(exclude_shows)
-            library_task = {key: value for key, value in task.items() if key != "_source_dir"}
-            for row in writer.previous(db, library_task, shows=series):
+        if not requested or not Path(db).is_file():
+            return written, kept, errors
+        self.progress(0, 0, "正在核对已确认封面的发布范围")
+        with writer._session(db, task) as store, tempfile.TemporaryDirectory(dir=self.directory) as scratch:
+            series = writer.cover_seasons(store, requested, draft.season)
+            total = sum(len(seasons) + (2 if draft.season is None else 0) for seasons in series.values() if seasons)
+            for show, seasons in series.items():
                 if self.stop_flag.is_set():
                     break
-                show = row["show"]
-                if not row.get("target_identity") or draft.season is not None and int(draft.season) != row["season"]:
+                if not seasons:
                     continue
+                row, target = next(iter(seasons.values()))
                 locations = art.locations(row)
-                def protected(rel):
-                    return (rel in row.get("protected_art", ()) or rel in task.get("_manual_art", ())
-                            or marks.get(art_signature(Path(task["target"]) / rel)) == "manual")
-                if show not in posters:
-                    poster = draft.files[show, "poster"]
-                    if draft.season is not None:
-                        if self.series_poster_bytes(task, row) != poster.read_bytes():
+                parent = locations["poster"]
+                poster = draft.files[show, "poster"]
+
+                def protected(name):
+                    if name in task.get("_manual_art", ()):
+                        return True
+                    try:
+                        live = writer._signature_at(store.root, name)
+                    except (OSError, ValueError):
+                        return True
+                    return writer.protected_image(store, name, live) or marks.get(signature_key(live)) == "manual"
+
+                try:
+                    reuse = draft.season is not None or protected(parent)
+                    if reuse:
+                        current = self.series_poster_bytes(task, row)
+                        if draft.season is not None and current != poster.read_bytes():
                             raise ValueError("剧竖图自预览后已更换，请重新预览季海报")
-                    elif protected(locations["poster"]):
-                        # 父级保留手工或外部图片时，各季跟随实际入库的竖图。
-                        data = self.series_poster_bytes(task, row)
-                        with art._load(data):
-                            pass
-                        poster = Path(scratch) / (uuid.uuid4().hex + ".jpg")
-                        poster.write_bytes(data)
-                    posters[show] = poster
-                slots = [(locations["season"], posters[show])]
-                if draft.season is None:
-                    slots.extend((locations[kind], draft.files[show, kind]) for kind in ("poster", "fanart"))
-                files = {}
-                for rel, image in slots:
-                    if rel in seen:
-                        continue
-                    seen.add(rel)
-                    if protected(rel):
-                        kept += 1
-                    else:
-                        files[rel] = image
-                if files and not self.stop_flag.is_set():
-                    out = writer.install_art(db, task, row, self.job["id"], files, replace=True, together=True)
-                    written += out["written"]
-                    kept += out["skipped"]
-                    errors.extend(out["errors"])
-                    if not out["errors"] and not out["skipped"]:
-                        for rel in files:
-                            if signature := art_signature(Path(task["target"]) / rel):
-                                marks[signature] = "confirmed"
+                        if draft.season is None:
+                            with art._load(current):
+                                pass
+                            poster = Path(scratch) / (uuid.uuid4().hex + ".jpg")
+                            poster.write_bytes(current)
+
+                    def verify_scope():
+                        for witness, _ in seasons.values():
+                            writer._image_target(store, witness)
+                        if reuse and self.series_poster_bytes(task, row) != current:
+                            raise ValueError("剧竖图在发布期间已更换，请重新预览季海报")
+
+                    files = {}
+                    if draft.season is None:
+                        # 使用实际入库的剧竖图时，它也必须保持受保护。
+                        if reuse:
+                            kept += 1
+                        else:
+                            files[parent] = target, poster
+                        fanart = locations["fanart"]
+                        if protected(fanart):
+                            kept += 1
+                        else:
+                            files[fanart] = target, draft.files[show, "fanart"]
+                    for season_row, season_target in seasons.values():
+                        name = art.locations(season_row)["season"]
+                        if protected(name):
+                            kept += 1
+                        else:
+                            files[name] = season_target, poster
+                    self.progress(written + kept, total, f"正在更新《{show}》的 {len(files)} 张已确认封面")
+                    installed = writer.install_cover_batch(store, self.job["id"], files, self.stop_flag.is_set, verify_scope)
+                    for signature in installed.values():
+                        marks[signature_key(signature)] = "confirmed"
+                    written += len(installed)
+                    self.progress(written + kept, total, f"已更新《{show}》的封面")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    errors.append(f"{show} · {exc}")
+                    try:
+                        writer._recover(store)
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error) as recovery:
+                        errors.append(f"封面恢复未完成，已停止发布：{recovery}")
+                        break
         return written, kept, errors
 
     def images(self, task, rows, refresh, covers_only=False, *, db=None, staged_marks=None, exclude_shows=()):

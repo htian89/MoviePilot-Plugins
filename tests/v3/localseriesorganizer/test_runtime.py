@@ -1729,3 +1729,62 @@ def test_managed_cover_pair_is_published_in_one_transaction(tmp_path, monkeypatc
                                      replace=True, together=True)
     assert out["failed"] and out["written"] == 0
     assert {p.name:p.read_bytes() for p in folder.glob("*.jpg")} == before
+
+
+@pytest.mark.parametrize("failure", [None, "stage", "install", "backup"])
+def test_confirm_season_covers_uses_one_ledger_and_one_undo_unit(tmp_path, monkeypatch, failure):
+    from PIL import Image
+    engine, task = setup_job(tmp_path)
+    root = Path(task["source"]) / "Show"
+    (root / "EP03 Video.mp4").unlink()
+    for name in ("Spring", "Summer", "Autumn"):
+        season = root / name
+        season.mkdir()
+        for number in (1, 2):
+            (season / f"EP{number:02d}.mp4").write_bytes(f"{name}{number}".encode())
+    monkeypatch.setattr(runtime.art, "frame", lambda *args: None)
+    assert finish(engine, "preview")["status"] == "done"
+    assert finish(engine, "execute", token=engine.preview["token"])["status"] == "done"
+    engine.config["tasks"][0].update(art="ai", ai_theme="tree", ai_limit=2)
+    monkeypatch.setattr(runtime.art, "generate", lambda *args, **kw: Image.new("RGB", (18, 26), "green"))
+    folder = Path(task["target"]) / "Show"
+    before = {p.name: p.read_bytes() for p in folder.glob("*.jpg")}
+    scope = dict(show="Show", refresh=True)
+    prepared = finish(engine, "prepare_covers", cover_mode="artwork", send_titles=True, **scope)
+    cover = engine.cover_preview(dict(task_id="one", job_id=prepared["id"]))["cover_id"]
+    sessions = []
+    initialize = runtime.writer._Store.__init__
+    def record(self, *args, **kwargs):
+        sessions.append(1)
+        initialize(self, *args, **kwargs)
+    monkeypatch.setattr(runtime.writer._Store, "__init__", record)
+    if failure == "stage":
+        stage = runtime.writer._stage_image
+        def reject_last(tx, target, name, *args):
+            if name.endswith("season03-poster.jpg"):
+                raise OSError("模拟季海报写入失败")
+            return stage(tx, target, name, *args)
+        monkeypatch.setattr(runtime.writer, "_stage_image", reject_last)
+    elif failure:
+        move = runtime.writer._move
+        interrupted = False
+        def interrupt_move(src, name, dst, dest):
+            nonlocal interrupted
+            selected = dest if failure == "install" else name
+            if not interrupted and selected == "season03-poster.jpg":
+                interrupted = True
+                raise OSError("模拟目录发布中断")
+            return move(src, name, dst, dest)
+        monkeypatch.setattr(runtime.writer, "_move", interrupt_move)
+    job = finish(engine, "artwork", cover_id=cover, **scope)
+    assert len(sessions) == 1
+    if failure:
+        assert job["status"] == "error" and job["result"]["written"] == 0
+        assert {p.name: p.read_bytes() for p in folder.glob("*.jpg")} == before
+        return
+    assert job["status"] == "done" and job["result"]["written"] == 5
+    with closing(sqlite3.connect(engine.db)) as conn:
+        assert conn.execute("SELECT count(*) FROM series_changes WHERE run=?", (job["id"],)).fetchone() == (1,)
+    assert all(p.read_bytes() == (folder / "poster.jpg").read_bytes() for p in folder.glob("season*-poster.jpg"))
+    assert finish(engine, "rollback", run_id=job["id"])["status"] == "done"
+    assert {p.name: p.read_bytes() for p in folder.glob("*.jpg")} == before

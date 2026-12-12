@@ -358,7 +358,30 @@ class _Transaction:
         self.ops[name] = op
         self.change("file", name, after)
 
-    def commit(self, verify_install=None):
+    def _backup_destination(self, parent, dest, op):
+        if _sig_at(parent, dest.name) != op["old"]:
+            raise FileExistsError(f"目标在发布前已改变：{dest}")
+        if op["old"]:
+            _move(parent, dest.name, self.fd, op["backup"])
+            if _sig_at(self.fd, op["backup"]) != op["old"]:
+                raise RuntimeError(f"目标在发布期间已改变：{dest}")
+
+    def _install_siblings(self, folder):
+        """同一剧目录先持久化全部旧图，再发布新图。两阶段沿用同一恢复日志。"""
+        entries = [(_relative(op["path"]), op) for op in self.ops.values()]
+        if any(dest.parent != folder for dest, _ in entries):
+            raise ValueError("批量封面必须位于同一剧目录")
+        with _directory(folder, start=self.store.root) as parent:
+            for dest, op in entries:
+                self._backup_destination(parent, dest, op)
+            os.fsync(self.fd)
+            os.fsync(parent)
+            for dest, op in entries:
+                _move(self.fd, op["stage"], parent, dest.name)
+            os.fsync(parent)
+            os.fsync(self.fd)
+
+    def commit(self, verify_install=None, *, shared_parent=None):
         if not self.ops and not self.changes:
             return
         self._ensure_workspace()
@@ -377,20 +400,19 @@ class _Transaction:
                 (store.scope, self.run, self.work, _dump(journal)))
         needs_backup = self.keep_backups and any(op["old"] for op in journal["ops"])
         try:
-            for op in journal["ops"]:
-                dest = _relative(op["path"])
-                with _directory(dest.parent, create=True, start=store.root) as parent:
-                    if _sig_at(parent, dest.name) != op["old"]:
-                        raise FileExistsError(f"目标在发布前已改变：{dest}")
-                    if op["old"]:
-                        _move(parent, dest.name, self.fd, op["backup"])
-                        if _sig_at(self.fd, op["backup"]) != op["old"]:
-                            raise RuntimeError(f"目标在发布期间已改变：{dest}")
+            if shared_parent is not None:
+                self._install_siblings(shared_parent)
+            else:
+                for op in journal["ops"]:
+                    dest = _relative(op["path"])
+                    with _directory(dest.parent, create=True, start=store.root) as parent:
+                        self._backup_destination(parent, dest, op)
+                        if op["old"]:
+                            os.fsync(self.fd)
+                        if op["new"]:
+                            _move(self.fd, op["stage"], parent, dest.name)
+                        os.fsync(parent)
                         os.fsync(self.fd)
-                    if op["new"]:
-                        _move(self.fd, op["stage"], parent, dest.name)
-                    os.fsync(parent)
-                    os.fsync(self.fd)
             if verify_install:
                 verify_install()
             with store.conn:
@@ -414,6 +436,24 @@ class _Transaction:
             raise
         store.remember(journal["changes"])
         self.retained = needs_backup
+
+
+def cover_scope(db, task, args):
+    """封面预览绑定只需每部剧的一条分集记录，无需读取附件或探测目标文件。"""
+    if not Path(db).is_file():
+        return []
+    with closing(sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='series_objects'").fetchone():
+            return []
+        filters = ["scope=?", "kind='pin'"]
+        values = [_scope(task, _absolute(task["target"]))]
+        for key in ("show", "season", "episode"):
+            if args.get(key) is not None and not (key == "show" and args[key] == ""):
+                filters.append(f"json_extract(data,'$.{key}')=?")
+                values.append(args[key] if key == "show" else int(args[key]))
+        sql = ("SELECT data FROM series_objects WHERE " + " AND ".join(filters)
+               + " GROUP BY json_extract(data,'$.show')")
+        return [dict(json.loads(data), status="existing") for data, in conn.execute(sql, values)]
 
 
 def previous(db: Path, task: dict, *, shows=None) -> list[dict]:
@@ -865,54 +905,91 @@ def _art_names(dest, season):
             folder / f"season{int(season):02}-fanart.jpg", dest.with_name(dest.stem + "-thumb.jpg")}
 
 
-def _images(store, row, run, files, replace, together=False):
-    result = _summary()
+def _image_target(store, row):
     uid = store.pins.get(row["rel"])
     pin = store.objects.get(("pin", uid))
     if not pin or pin["dest"] != row["dest"]:
         raise ValueError("该集的发布映射已改变")
     media = store.objects.get(("file", pin["dest"]))
-    if not media or _signature_at(store.root, pin["dest"]) != media["sig"]:
+    if not media or media["owner"] != uid or _signature_at(store.root, pin["dest"]) != media["sig"]:
         raise ValueError("目标视频身份已改变")
     dest = _relative(pin["dest"])
-    allowed = _art_names(dest, pin["season"])
+    return uid, dest, _art_names(dest, pin["season"])
+
+
+def protected_image(store, name, live, owner=""):
+    prior = store.objects.get(("file", str(name)))
+    return live is not None and not (prior and prior["kind"] == "art" and prior["sig"] == live and prior["owner"] == owner)
+
+
+def _stage_image(tx, target, name, local, replace):
+    uid, dest, allowed = target
+    rel = _relative(name)
+    if rel not in allowed:
+        raise ValueError("图片路径与已发布节目不匹配")
+    owner = uid if rel.parent == dest.parent else ""
+    live = _signature_at(tx.store.root, rel)
+    if protected_image(tx.store, rel, live, owner):
+        return "skipped"
+    if live and not replace:
+        return "existing"
+    local = _absolute(local)
+    with _directory(local.parent) as parent, _open_file(parent, local.name) as src:
+        if not os.fstat(src.fileno()).st_size:
+            raise ValueError("图片为空")
+        stage = tx.temp()
+        _copy(src.fileno(), stage, None)
+    _managed_file(tx, rel, owner, stage, "art", live)
+    return "written"
+
+
+def _images(store, row, run, files, replace, together=False):
+    result = _summary()
+    target = _image_target(store, row)
     groups = [files] if together else ((name,) for name in files)
     for group in groups:
-        rel = dest
+        name = row["dest"]
         try:
             with closing(_Transaction(store, run)) as tx:
-                staged = 0
                 for name in group:
-                    local = files[name]
-                    rel = _relative(name)
-                    if rel not in allowed:
-                        raise ValueError("图片路径与已发布节目不匹配")
-                    prior = tx.current(rel)
-                    live = _signature_at(store.root, rel)
-                    owner = uid if rel.parent == dest.parent else ""
-                    if live:
-                        if not prior or prior["kind"] != "art" or prior["sig"] != live or prior["owner"] != owner:
-                            result["skipped"] += 1
-                            continue
-                        if not replace:
-                            result["existing"] += 1
-                            continue
-                    local = _absolute(local)
-                    # Only regular files can enter the library; generated files are copied into our private area.
-                    with _directory(local.parent) as pfd, _open_file(pfd, local.name) as src:
-                        if os.fstat(src.fileno()).st_size == 0:
-                            raise ValueError("图片为空")
-                        stage = tx.temp()
-                        _copy(src.fileno(), stage, None)
-                    _managed_file(tx, rel, owner, stage, "art", live)
-                    staged += 1
-                if staged:
-                    tx.commit()
-                    result["written"] += staged
+                    state = _stage_image(tx, target, name, files[name], replace)
+                    if state != "written":
+                        result[state] += 1
+                tx.commit()
+                result["written"] += len(tx.ops)
         except (OSError, RuntimeError, ValueError) as exc:
             result["failed"] += 1
-            result["errors"].append(f"{rel} · {exc}")
+            result["errors"].append(f"{name} · {exc}")
     return result
+
+
+def cover_seasons(store, shows, season):
+    """每季找到一个仍属本任务的视频即停止探测该季，缺失视频可以由同季其他集佐证。"""
+    series = defaultdict(dict)
+    for uid in store.pins.values():
+        row = store.objects["pin", uid]
+        show, number = row["show"], row["season"]
+        if show not in shows or (season is not None and number != int(season)) or number in series[show]:
+            continue
+        try:
+            target = _image_target(store, row)
+        except (OSError, ValueError):
+            continue
+        series[show][number] = row, target
+    return series
+
+
+def install_cover_batch(store, run, files, cancelled, verify):
+    """整剧的横竖图及季海报共用一次可撤销的提交。"""
+    with closing(_Transaction(store, run)) as tx:
+        for name, (target, local) in files.items():
+            _check_cancel(cancelled)
+            if _stage_image(tx, target, name, local, True) != "written":
+                raise ValueError(f"封面归属在确认后发生变化：{name}")
+        _check_cancel(cancelled)
+        parent = _relative(next(iter(tx.ops))).parent if len(tx.ops) > 1 else None
+        tx.commit(verify_install=verify, shared_parent=parent)
+        return {name: op["new"] for name, op in tx.ops.items()}
 
 
 def install_art(db: Path, task: dict, row: dict, run_id: str, files: dict, replace=False, *, together=False) -> dict:
