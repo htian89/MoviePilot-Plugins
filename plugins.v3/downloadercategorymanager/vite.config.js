@@ -8,7 +8,7 @@ export default defineConfig({
     federation({
       name: 'DownloaderCategoryManager',
       filename: 'remoteEntry.js',
-      exposes: { './Config': './src/Config.vue' },
+      exposes: { './Config': './src/Config.vue', './Page': './src/Page.vue' },
       shared: { vue: { requiredVersion: false, generate: false } },
     }),
   ],
