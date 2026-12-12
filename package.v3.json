@@ -1,9 +1,9 @@
 {
   "LocalSeriesOrganizer": {
-    "name": "通用视频剧集整理",
-    "description": "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。",
+    "name": "万物皆可剧",
+    "description": "课程、讲座、个人视频，统统安排进 Emby 剧集。",
     "labels": "媒体库,整理,Emby",
-    "version": "1.13.4",
+    "version": "1.13.5",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/localseriesorganizer.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/localseriesorganizer/README.md",
     "author": "htian89",
@@ -11,6 +11,7 @@
     "release": false,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.13.5": "「通用视频剧集整理」更名为「万物皆可剧」，更新插件简介。",
       "v1.13.4": "更换「通用视频剧集整理」专属图标，方便在插件列表中辨认。",
       "v1.13.3": "图片管理统一使用「重新生成海报」入口，按任务配置使用本地模板或 AI 生图，已锁定的任务显示解锁提示。",
       "v1.13.2": "AI 单张封面的等待上限延长至 5 分钟，等待过程中支持取消，并分别提示连接失败、等待超时和服务状态码。",
@@ -45,10 +46,10 @@
     }
   },
   "EmbyAccessSchedule": {
-    "name": "Emby 播放时段控制",
-    "description": "为每个 Emby 用户按分钟设置每周播放时段，支持网格拖选，按北京时间自动启用或禁用账号。",
+    "name": "Emby 到点下课",
+    "description": "说好看半小时，到点就得关电视。",
     "labels": "Emby,家长控制",
-    "version": "1.2.4",
+    "version": "1.2.5",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/embyaccessschedule.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embyaccessschedule/README.md",
     "author": "htian89",
@@ -56,6 +57,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.2.5": "「Emby 播放时段控制」更名为「Emby 到点下课」，更新插件简介。",
       "v1.2.4": "更换「Emby 播放时段控制」专属图标，方便在插件列表中辨认。",
       "v1.2.3": "恢复 htian89 的作者署名、主页和仓库链接。",
       "v1.2.2": "更新插件署名、说明文档和测试示例。",
@@ -66,10 +68,10 @@
     }
   },
   "EmbyWatchOnce": {
-    "name": "Emby 影视防重播",
-    "description": "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。",
+    "name": "Emby 禁止复读",
+    "description": "看过的电影和剧集，别再翻来覆去看了。",
     "labels": "Emby,媒体库",
-    "version": "1.5.6",
+    "version": "1.5.7",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/embywatchonce.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
     "author": "htian89",
@@ -77,6 +79,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.5.7": "「Emby 影视防重播」更名为「Emby 禁止复读」，更新插件简介。",
       "v1.5.6": "更换「Emby 影视防重播」专属图标，方便在插件列表中辨认。",
       "v1.5.5": "复制标签后，弹框以带边框的「打开家长控制页面」入口显示完整网址，点击整块区域即可打开。",
       "v1.5.4": "只读屏蔽标签支持一键复制，复制后弹框提示并提供对应账号的 Emby 家长控制链接。",
@@ -95,10 +98,10 @@
     }
   },
   "CustomRssSubscribe": {
-    "name": "多源 RSS 自动下载",
-    "description": "定时读取多个 RSS 源，按关键词筛选条目并提交到指定的 qBittorrent 或 Transmission 下载器。每条订阅可单独设置分类和标签，同一种子跨订阅只下载一次。",
+    "name": "RSS 收割机",
+    "description": "多源订阅自动巡逻，喜欢的资源一网打尽。",
     "labels": "RSS,订阅,下载",
-    "version": "1.15.2",
+    "version": "1.15.3",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -106,6 +109,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.15.3": "「多源 RSS 自动下载」更名为「RSS 收割机」，更新插件简介。",
       "v1.15.2": "更换「多源 RSS 自动下载」专属图标，方便在插件列表中辨认。",
       "v1.15.1": "已停用的订阅支持立即执行一次，沿用过滤、去重、单次新增上限和大小阈值，执行后仍保持停用。",
       "v1.15.0": "订阅列表支持逐条立即执行，在卡片上查看本次读取、新增下载、重复和失败等结果。",
@@ -137,10 +141,10 @@
     }
   },
   "DownloaderCategoryManager": {
-    "name": "下载器分类管理",
-    "description": "按 qBittorrent 实例配置电影、电视剧和音乐分类及保存路径。",
+    "name": "种子各回各家",
+    "description": "电影、电视剧、音乐，各自找到自己的下载目录。",
     "labels": "下载器,qBittorrent,分类",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/downloadercategorymanager.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/downloadercategorymanager/README.md",
     "author": "htian89",
@@ -148,6 +152,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.5": "「下载器分类管理」更名为「种子各回各家」，更新插件简介。",
       "v1.0.4": "更换「下载器分类管理」专属图标，方便在插件列表中辨认。",
       "v1.0.3": "预览默认勾选待更新项，支持全选和取消全选，应用前确认已有路径变更并提示不可用原因。",
       "v1.0.2": "修复打开插件详情时提示无法加载组件的问题，详情和配置入口均可管理分类。",

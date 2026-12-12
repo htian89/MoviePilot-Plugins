@@ -83,10 +83,10 @@ function save() {
 </script>
 
 <template>
-  <section class="config" aria-label="Emby 播放时段控制配置">
+  <section class="config" aria-label="Emby 到点下课配置">
     <header class="config-title">
       <div class="title-icon" aria-hidden="true"><VIcon icon="mdi-calendar-clock-outline" /></div>
-      <h2>Emby 播放时段控制</h2>
+      <h2>Emby 到点下课</h2>
     </header>
     <div class="form-body">
       <VAlert v-if="loadError" type="error" variant="tonal" role="alert">{{ loadError }}</VAlert>

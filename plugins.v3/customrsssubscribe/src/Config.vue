@@ -250,7 +250,7 @@ function backupOriginal() {
   <section ref="root" class="rss-config" :aria-labelledby="`${prefix}-title`">
     <header class="config-head">
       <span class="brand-icon"><VIcon icon="mdi-rss" size="25" /></span>
-      <h2 :id="`${prefix}-title`">多源 RSS 自动下载</h2>
+      <h2 :id="`${prefix}-title`">RSS 收割机</h2>
     </header>
 
     <div v-if="loadError" class="config-body">

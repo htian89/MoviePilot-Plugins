@@ -194,10 +194,10 @@ class _Emby:
 class EmbyWatchOnce(_PluginBase):
     """监听播放停止事件，确认用户看完后由 Emby 家长控制限制重播。"""
 
-    plugin_name = "Emby 影视防重播"
-    plugin_desc = "按 Emby 用户、播放进度或已看状态累计观看次数，达到设定次数后限制电影和单集重播。"
+    plugin_name = "Emby 禁止复读"
+    plugin_desc = "看过的电影和剧集，别再翻来覆去看了。"
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/embywatchonce.png"
-    plugin_version = "1.5.6"
+    plugin_version = "1.5.7"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "embywatchonce_"
@@ -428,7 +428,7 @@ class EmbyWatchOnce(_PluginBase):
     def _send_notification(self, action: str, record: dict):
         if self._notify:
             try:
-                self.post_message(mtype=MessageType.Plugin, title=f"Emby 影视防重播 · {action}",
+                self.post_message(mtype=MessageType.Plugin, title=f"{self.plugin_name} · {action}",
                                   text=f"{record['server']} / {record['account']} · {record['title']}")
             except Exception:  # noqa: BLE001 Emby 操作已完成，通知通道失败不能重复执行
                 logger.exception("影视防重播发送消息通知失败")

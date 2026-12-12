@@ -61,10 +61,10 @@ function save() {
 }
 </script>
 <template>
-  <section class="lso" aria-label="通用视频剧集整理配置">
+  <section class="lso" aria-label="万物皆可剧配置">
     <header class="lso-head">
       <span class="lso-icon"><VIcon icon="mdi-folder-play-outline" /></span>
-      <div><h2>通用视频剧集整理</h2><p>配置资料目录，在插件详情中预览和执行整理。</p></div>
+      <div><h2>万物皆可剧</h2><p>配置资料目录，在插件详情中预览和执行整理。</p></div>
     </header>
     <div v-if="loadError" class="lso-body"><p class="lso-alert error" role="alert">{{ loadError }}</p><footer class="lso-footer"><button type="button" class="lso-btn" @click="emit('close')">关闭</button></footer></div>
     <form v-if="draft" ref="form" class="lso-body" novalidate @submit.prevent="save">

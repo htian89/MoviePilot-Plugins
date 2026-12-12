@@ -214,7 +214,7 @@ function openPoster(scope, contextReadOnly = false) {
 <template>
   <section class="lso" aria-label="剧集整理工作台">
     <header class="lso-head"><span class="lso-icon"><VIcon icon="mdi-folder-play-outline"/></span>
-      <div><h2>通用视频剧集整理</h2><p>将本地课程、讲座和专题整理为 Emby 剧集。</p></div>
+      <div><h2>万物皆可剧</h2><p>将本地课程、讲座和专题整理为 Emby 剧集。</p></div>
       <button type="button" class="lso-btn lso-push" :disabled="loading || sending" @click="refreshPage"><VIcon icon="mdi-refresh" size="16"/>刷新</button>
     </header>
     <div class="lso-body">

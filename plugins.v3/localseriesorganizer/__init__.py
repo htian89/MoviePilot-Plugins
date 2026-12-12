@@ -12,12 +12,12 @@ Admin = Annotated[Any, Depends(get_current_active_superuser)]
 
 
 class LocalSeriesOrganizer(_PluginBase):
-    plugin_name = "通用视频剧集整理"
+    plugin_name = "万物皆可剧"
     plugin_desc = (
-        "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。"
+        "课程、讲座、个人视频，统统安排进 Emby 剧集。"
     )
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/localseriesorganizer.png"
-    plugin_version = "1.13.4"
+    plugin_version = "1.13.5"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "localseriesorganizer_"

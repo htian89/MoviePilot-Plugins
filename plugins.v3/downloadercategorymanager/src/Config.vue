@@ -187,7 +187,7 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="manager" aria-label="下载器分类管理">
+  <section class="manager" aria-label="种子各回各家">
     <VSelect :model-value="selected || null" :items="options" label="qBittorrent 下载器"
       variant="outlined" density="comfortable" :disabled="busy" @update:model-value="selectDownloader" />
     <VAlert v-if="error" type="error" variant="tonal" density="compact" role="alert">{{ error }}</VAlert>

@@ -15,10 +15,10 @@ Admin = Annotated[Any, Depends(get_current_active_superuser)]
 
 
 class DownloaderCategoryManager(_PluginBase):
-    plugin_name = '下载器分类管理'
-    plugin_desc = '按 qBittorrent 实例配置电影、电视剧和音乐分类及保存路径。'
+    plugin_name = '种子各回各家'
+    plugin_desc = '电影、电视剧、音乐，各自找到自己的下载目录。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/downloadercategorymanager.png'
-    plugin_version = '1.0.4'
+    plugin_version = '1.0.5'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'downloadercategorymanager_'
