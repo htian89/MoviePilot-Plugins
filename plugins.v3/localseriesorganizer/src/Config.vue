@@ -109,9 +109,8 @@ function save() {
             <label class="lso-field">生图方式<select name="art" v-model="current.art"><option value="local">本地生图（现有图片与本地模板）</option><option value="ai">AI 生图（执行前确认横竖封面）</option></select></label>
             <template v-if="current.art === 'ai'">
               <label class="lso-field">发给模型的主题词（必填）<input name="ai_theme" required v-model="current.ai_theme" placeholder="例如：暖色纸艺，简洁几何构图" /><small>请仅填写允许发送给图像服务的内容。</small></label>
-              <p class="lso-hint">每部剧用一张 AI 底图同时生成横竖封面，可修改共用提示词成对重做。季标题在本地替换。定时任务等待手动确认后整理。</p>
+              <p class="lso-hint">向图像服务发送剧名和共用提示词，每部剧分别生成 2:3 竖图与 16:9 横图。各季直接使用剧竖图，分集缩略图在本地生成。定时任务等待手动确认后整理。</p>
               <label class="lso-field">每次 AI 出图上限<input name="ai_limit" type="number" min="0" step="1" v-model.number="current.ai_limit" /></label>
-              <label class="lso-check"><input type="checkbox" v-model="current.ai_episodes" />允许为分集生成 AI 缩略图</label>
             </template>
             <label class="lso-check"><input type="checkbox" v-model="current.art_locked" />锁定已有图片</label>
           </div>

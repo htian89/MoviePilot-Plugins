@@ -159,7 +159,7 @@ function refreshArt(scope = {}) {
   poster.value = null
   const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : '') : task.value.name
   ask('artwork',{...scope,refresh:true},'重新生成图片？',scope.season != null
-    ? '使用「' + label + '」所属剧的底图，预览并确认本季竖版海报。'
+    ? '使用「' + label + '」所属剧的竖图，确认后原样复制为本季海报。'
     : '将为「' + label + '」成对生成横竖图。确认后同步该剧与各季的受管封面。','生成封面预览')
 }
 function refreshCovers(scope) {
@@ -285,6 +285,7 @@ function openPoster(scope, contextReadOnly = false) {
           </div>
         </div>
       </div>
+      <p v-if="reviewAI && (confirming.name === 'execute' || confirming.name === 'artwork' && confirming.body.season == null)" class="lso-hint">点击生成会把剧名和提示词发送给图像服务。每部剧生成两张，各季复用剧竖图。</p>
       <div class="lso-buttons">
         <button v-if="confirming.reviewing" type="button" class="lso-btn" data-review-back @click="confirming.reviewing=false">返回修改剧名</button>
         <button v-else autofocus type="button" class="lso-btn" @click="confirming=null">{{confirming.directories?.length ? '取消' : '返回'}}</button>

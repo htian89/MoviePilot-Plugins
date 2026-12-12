@@ -308,3 +308,49 @@ def test_110_reference_uses_old_palette_layout_and_unifont_before_wqy(
     dest.parent.mkdir(parents=True)
     im.save(dest, "JPEG", quality=88, optimize=True)
     assert artwork.is_generated_cover(task, ROW, "poster", dest)
+
+
+def test_series_covers_request_native_title_and_keep_all_four_edges(monkeypatch, tmp_path):
+    from app.plugins.localseriesorganizer.cover_draft import CoverDraft
+    requests = []
+    def provider(url, headers, payload):
+        requests.append(payload)
+        size = (144, 81) if len(requests) == 2 else (80, 120)
+        canvas = Image.new("RGB", size, "green")
+        from PIL import ImageDraw
+        ImageDraw.Draw(canvas).rectangle((0, 0, size[0]-1, size[1]-1), outline="red", width=5)
+        result = io.BytesIO()
+        canvas.save(result, "PNG")
+        return {"data":[{"b64_json":base64.b64encode(result.getvalue()).decode()}]}
+    monkeypatch.setattr(artwork, "request_image_json", provider)
+    draft = CoverDraft(("binding",), ["自然笔记"], "test")
+    draft.generate({"ai_url":"https://example.test/v1", "ai_model":"gpt-image-1"}, "gold watercolor",
+                   ["自然笔记"], lambda *args:None, lambda:False)
+    assert len(requests) == 2 and requests[0]["size"] != requests[1]["size"]
+    assert all("自然笔记" in r["prompt"] and "gold watercolor" in r["prompt"] and "No lettering" not in r["prompt"] for r in requests)
+    for kind in ("poster", "fanart"):
+        with Image.open(draft.files["自然笔记", kind]) as im:
+            assert im.size == artwork.SIZES[kind]
+            w, h = im.size
+            for point in ((1,h//2), (w-2,h//2), (w//2,1), (w//2,h-2)):
+                assert im.getpixel(point)[0] > 230
+
+
+def test_rejected_wide_size_falls_back_without_changing_the_title_or_cropping(monkeypatch):
+    from app.plugins.localseriesorganizer.cover_draft import fit_canvas
+    raw = io.BytesIO()
+    Image.new("RGB", (150, 100), "green").save(raw, "PNG")
+    payloads = []
+    def request(url, headers, payload):
+        payloads.append(payload)
+        if len(payloads) == 1:
+            raise artwork.UnsupportedImageSize("size")
+        return {"data": [{"b64_json": base64.b64encode(raw.getvalue()).decode()}]}
+    monkeypatch.setattr(artwork, "request_image_json", request)
+    with artwork.generate({"ai_url":"https://example.test/v1", "ai_model":"gpt-image-1"}, "水彩", "fanart", title="自然笔记") as im:
+        from PIL import ImageDraw
+        ImageDraw.Draw(im).rectangle((0, 0, 149, 99), width=5, outline="red")
+        canvas = fit_canvas(im, (160, 90))
+        assert canvas.size == (160, 90) and canvas.getpixel((80,0))[0] > 230 and canvas.getpixel((80,89))[0] > 230
+    assert [p["size"] for p in payloads] == ["1792x1024","1536x1024"]
+    assert payloads[0]["prompt"] == payloads[1]["prompt"]

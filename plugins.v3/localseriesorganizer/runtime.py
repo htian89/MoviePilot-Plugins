@@ -625,27 +625,29 @@ class Engine:
                 return dict(ok=False, error="该剧不在本次封面预览中")
             kinds = ("poster",) if draft.season is not None else ("poster", "fanart")
             title = draft.titles.get(show, show)
+            images, sizes = {}, {}
+            if show:
+                for kind in kinds:
+                    with art.Image.open(draft.files[show, kind]) as original:
+                        image = ImageOps.exif_transpose(original)
+                        sizes[kind], images[kind] = list(image.size), uri(image)
             return dict(ok=True, status="done", cover_id=draft.id, shows=draft.shows, show=show, title=title,
-                        images={k: uri(draft.render(show, k, title)) for k in kinds} if show else {},
-                        prompt=draft.prompts.get(show, ""))
+                        images=images, sizes=sizes, prompt=draft.prompts.get(show, ""))
+
+    def series_poster_bytes(self, task, row):
+        path = Path(art.locations(row)["poster"])
+        try:
+            data, _ = poster_preview._read_image(Path(task["target"]), path, None, False)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法读取《{row['show']}》的剧竖图，请先确认剧海报：{exc}") from exc
+        return data
 
     def season_cover(self, task, rows, draft):
         if not rows or len(draft.shows) != 1:
             raise ValueError("请选择已入库的剧和季")
         row = rows[0]
-        marks = self.state(task, "artwork")
-        for kind in ("poster", "fanart", "season"):
-            dest = art.locations(row)[kind]
-            if dest in row.get("protected_art", ()):
-                continue
-            key = marks.get(art_signature(Path(task["target"]) / dest), "")
-            if re.fullmatch(r"master:[0-9a-f]{64}", key):
-                path = self.directory / "covers" / "masters" / (key[7:] + ".jpg")
-                if path.is_file():
-                    draft.files[row["show"]] = path
-                    draft.titles[row["show"]] = art.title_of("season", row)
-                    return
-        raise ValueError("此剧还没有可复用的 AI 底图。请先选择整剧，生成并确认一次横竖封面。")
+        draft.use_poster(row["show"], self.series_poster_bytes(task, row))
+        draft.titles[row["show"]] = art.title_of("season", row)
 
     def start(self, kind, args):
         try:
@@ -733,14 +735,15 @@ class Engine:
                                 if season is not None:
                                     self.season_cover(task, selected, draft)
                                     requests = []
-                            if len(requests) > task["ai_limit"]:
-                                raise ValueError(f"这次需要生成 {len(requests)} 张底图，超过任务上限 {task['ai_limit']}。请缩小范围或调高上限。")
+                            if requests and args.get("send_titles") is not True:
+                                raise ValueError("请在封面预览中确认将剧名和提示词发送给图像服务")
+                            if 2 * len(requests) > task["ai_limit"]:
+                                raise ValueError(f"每剧需要横竖两张图，本次共 {2 * len(requests)} 张，超过任务上限 {task['ai_limit']}。请缩小范围或调高上限。")
                             args = dict(args, _draft=draft, _requests=requests, _prompt=prompt.strip())
                         elif shows and not matches:
                             raise ValueError("请先生成并确认本次执行范围的横图和竖图")
                         elif matches:
-                            task = dict(task, _cover_draft=draft, ai_episodes=mode == "execute" and task["ai_episodes"],
-                                        _episode_budget={"left": max(0, task["ai_limit"] - len(shows))})
+                            task = dict(task, _cover_draft=draft)
                     scheduled_review = kind == "scheduled" and task["art"] == "ai" and not task["art_locked"]
                     # 在工作线程开始写入前保留最近一致清单；仅供页面查询忙锁时读旧快照。
                     if kind in ("preview", "retry_preview", "execute", "scheduled", "rollback", "artwork"):
@@ -785,12 +788,12 @@ class Engine:
                 result = writer.rollback(self.db, task, args["run_id"])
             elif kind == "prepare_covers":
                 draft = args["_draft"]
-                draft.generate(self.config, args["_prompt"], args["_requests"], self.progress, self.stop_flag.is_set)
+                generated = draft.generate(self.config, args["_prompt"], args["_requests"], self.progress, self.stop_flag.is_set)
                 with self.lock:
                     if not self.stop_flag.is_set():
                         draft.job_id = self.job["id"]
                         self.cover_draft = draft
-                result = dict(generated=len(args["_requests"]))
+                result = dict(generated=generated)
             elif kind == "scheduled" and task["art"] == "ai" and not task["art_locked"]:
                 if preview is None:
                     result = self.organize("preview", task, args, None)
@@ -1021,7 +1024,7 @@ class Engine:
             for key, plan in plans.items():
                 name = changes[key]
                 def stage_images(db, staging):
-                    return self.images(staging, writer.previous(db, staging), False, db=db, staged_marks=marks)
+                    return self.images(staging, [], False, db=db, staged_marks=marks)
                 def manual_art(path):
                     return marks.get(art_signature(path)) == "manual"
                 try:
@@ -1107,17 +1110,7 @@ class Engine:
             and not self.stop_flag.is_set()
         ):
             try:
-                image_rows = select_rows(writer.previous(self.db, task), args)
-                image_rows = [r for r in image_rows if planner.in_scan_scope(r["rel"], task) and titles.folder(r["rel"]) not in changes]
-                if retry_only:
-                    selected_files = {r["rel"] for r in rows if r["status"] in ("ready", "existing")
-                                      and any(r.get("retry_assets", {}).get(kind) for kind in ("art", "ai_art"))}
-                    wanted = {path for r in rows if r["rel"] in selected_files
-                              for kind in ("art", "ai_art") for path in r["retry_assets"].get(kind, [])}
-                    image_rows = [r for r in image_rows if r["rel"] in selected_files]
-                    result["artwork"] = self.images(task, image_rows, False, only_paths=wanted, exclude_shows=set(changes.values()))
-                else:
-                    result["artwork"] = self.images(task, image_rows, False, exclude_shows=set(changes.values()))
+                result["artwork"] = self.images(task, [], False, exclude_shows=set(changes.values()))
                 if result["artwork"]["errors"]:
                     result.setdefault("art_errors", []).extend(
                         result["artwork"]["errors"]
@@ -1132,56 +1125,58 @@ class Engine:
     def install_covers(self, db, task, marks, exclude_shows):
         draft = task["_cover_draft"]
         seen = set()
-        masters = {}
+        posters = {}
         kept, written, errors = 0, 0, []
         with tempfile.TemporaryDirectory(dir=self.directory) as scratch:
-            # 只选一集也会改变整剧的底图，因此同步同剧所有已经发布的季。
             series = set(draft.shows).difference(exclude_shows)
             library_task = {key: value for key, value in task.items() if key != "_source_dir"}
-            assets = writer.previous(db, library_task, shows=series)
-            for row in assets:
+            for row in writer.previous(db, library_task, shows=series):
                 if self.stop_flag.is_set():
                     break
                 show = row["show"]
-                if not row.get("target_identity"):
+                if not row.get("target_identity") or draft.season is not None and int(draft.season) != row["season"]:
                     continue
                 locations = art.locations(row)
-                season_title = art.title_of("season", row)
-                season_fanart = art.season_fanart(row)
-                slots = [("poster", locations["season"], season_title)]
+                def protected(rel):
+                    return (rel in row.get("protected_art", ()) or rel in task.get("_manual_art", ())
+                            or marks.get(art_signature(Path(task["target"]) / rel)) == "manual")
+                if show not in posters:
+                    poster = draft.files[show, "poster"]
+                    if draft.season is not None:
+                        if self.series_poster_bytes(task, row) != poster.read_bytes():
+                            raise ValueError("剧竖图自预览后已更换，请重新预览季海报")
+                    elif protected(locations["poster"]):
+                        # 父级保留手工或外部图片时，各季跟随实际入库的竖图。
+                        data = self.series_poster_bytes(task, row)
+                        with art._load(data):
+                            pass
+                        poster = Path(scratch) / (uuid.uuid4().hex + ".jpg")
+                        poster.write_bytes(data)
+                    posters[show] = poster
+                slots = [(locations["season"], posters[show])]
                 if draft.season is None:
-                    slots += [("poster", locations["poster"], show), ("fanart", locations["fanart"], show),
-                              ("fanart", season_fanart, season_title)]
-                elif int(draft.season) != row["season"]:
-                    continue
+                    slots.extend((locations[kind], draft.files[show, kind]) for kind in ("poster", "fanart"))
                 files = {}
-                for kind, rel, title in slots:
+                for rel, image in slots:
                     if rel in seen:
                         continue
                     seen.add(rel)
-                    if self.stop_flag.is_set():
-                        break
-                    signature = art_signature(Path(task["target"]) / rel)
-                    if rel in row.get("protected_art", ()) or marks.get(signature) == "manual" or rel in task.get("_manual_art", ()):
+                    if protected(rel):
                         kept += 1
-                        continue
-                    files[rel] = art.save_jpeg(draft.render(show, kind, title), Path(scratch))
+                    else:
+                        files[rel] = image
                 if files and not self.stop_flag.is_set():
-                    if show not in masters:
-                        masters[show] = draft.store_master(show, self.directory / "covers" / "masters")
                     out = writer.install_art(db, task, row, self.job["id"], files, replace=True, together=True)
                     written += out["written"]
                     kept += out["skipped"]
                     errors.extend(out["errors"])
-                    for rel in files:
-                        signature = art_signature(Path(task["target"]) / rel)
-                        if signature and not out["errors"] and not out["skipped"]:
-                            marks[signature] = "master:" + masters[show]
-                for path in files.values():
-                    path.unlink(missing_ok=True)
+                    if not out["errors"] and not out["skipped"]:
+                        for rel in files:
+                            if signature := art_signature(Path(task["target"]) / rel):
+                                marks[signature] = "confirmed"
         return written, kept, errors
 
-    def images(self, task, rows, refresh, covers_only=False, only_paths=None, *, db=None, staged_marks=None, exclude_shows=()):
+    def images(self, task, rows, refresh, covers_only=False, *, db=None, staged_marks=None, exclude_shows=()):
         """
         生成或重做任务范围内的受管图片。
 
@@ -1189,7 +1184,6 @@ class Engine:
         :param rows: 已发布且目标身份可核实的分集。
         :param refresh: 是否更新已有受管图片。
         :param covers_only: 仅重做本地自动生成的剧、季封面，跳过源素材。
-        :param only_paths: 重试预览中冻结的缺失图片路径；其他调用不限制。
         :return: 图片生成、写入和失败统计。
         """
         if task["art_locked"]:
@@ -1198,25 +1192,20 @@ class Engine:
             raise ValueError("仅本地生图模式可重做自动生成的剧、季封面")
         db = self.db if db is None else db
         marks = self.state(task, "artwork") if staged_marks is None else staged_marks
-        cache = self.directory / "covers"
-        cache.mkdir(exist_ok=True)
-        seen, calls, written, errors = set(), 0, 0, []
-        kept = 0
-        if task.get("_cover_draft"):
-            written, kept, errors = self.install_covers(db, task, marks, exclude_shows)
-            if staged_marks is None:
-                self.state(task, "artwork", marks)
-        pending_marks = False
+        seen, written, errors = set(), 0, []
+        if task["art"] == "ai":
+            kept = 0
+            if task.get("_cover_draft"):
+                written, kept, errors = self.install_covers(db, task, marks, exclude_shows)
+                if staged_marks is None:
+                    self.state(task, "artwork", marks)
+            return dict(generated=0, written=written, kept=kept, failed=len(errors), errors=errors)
         for row in rows:
             if self.stop_flag.is_set():
                 break
             if not row.get("target_identity"):
                 continue
             for kind, rel in art.locations(row).items():
-                if task["art"] == "ai" and (kind != "episode" or not task["ai_episodes"]):
-                    continue
-                if only_paths is not None and rel not in only_paths:
-                    continue
                 if covers_only and kind not in ("poster", "season"):
                     continue
                 if rel in seen or rel in row.get("protected_art", ()):
@@ -1227,82 +1216,28 @@ class Engine:
                 current = marks.get(signature)
                 if current == "manual":
                     continue
-                if task["art"] == "local":
-                    source = Path(task["source"]) / row["rel"]
-                    if covers_only:
-                        if art.source_art(task, row, source, kind) is not None:
-                            continue
-                        if not art.is_generated_cover(task, row, kind, dest):
-                            continue
-                    im = art.local_image(
-                        task, row, source, Path(task["target"]) / row["dest"], kind
-                    )
-                    with tempfile.TemporaryDirectory(dir=self.directory) as temp:
-                        file = art.save_jpeg(im, Path(temp))
-                        out = writer.install_art(
-                            db,
-                            task,
-                            row,
-                            self.job["id"],
-                            {rel: file},
-                            replace=refresh,
-                        )
-                    written += out["written"]
-                    errors.extend(out["errors"])
-                    continue
-                key = art.art_cache_key(self.config, task, row, kind)
-                if not refresh and current == key:
-                    continue
-                if (
-                    art.source_art(task, row, Path(task["source"]) / row["rel"], kind)
-                    is not None
-                ):
-                    continue
-                # 只登记预览确认的待补图片或已能完整复现的本地模板。旧版未记录来源
-                # 的原图即使当前源素材消失，也不能仅凭无标记将它判定为待重试占位图。
-                if signature and current is None and (
-                    (only_paths is not None and rel in only_paths)
-                    or (kind in ("poster", "season") and art.is_generated_cover(task, row, kind, dest))
-                ):
-                    marks[signature] = "pending"
-                    pending_marks = True
-                image_file = cache / (key + ".jpg")
-                if refresh or not image_file.exists():
-                    budget = task.get("_episode_budget")
-                    if calls >= task["ai_limit"] or (budget is not None and budget["left"] <= 0):
+                source = Path(task["source"]) / row["rel"]
+                if covers_only:
+                    if art.source_art(task, row, source, kind) is not None:
                         continue
-                    self.progress(calls, task["ai_limit"], "正在生成图片")
-                    calls += 1
-                    if budget is not None:
-                        budget["left"] -= 1
-                    try:
-                        backdrop = art.generate(self.config, task["ai_theme"], kind)
-                        cover = art.cover(
-                            kind, art.title_of(kind, row), row["show"], backdrop
-                        )
-                        art.save_jpeg(cover, cache).replace(image_file)
-                    except (ValueError, OSError) as exc:
-                        errors.append(str(exc))
-                        if pending_marks and staged_marks is None:
-                            self.state(task, "artwork", marks)
-                        return dict(
-                            generated=calls, written=written, failed=1, errors=errors
-                        )
-                if self.stop_flag.is_set():
-                    break
-                outcome = writer.install_art(
-                    db, task, row, self.job["id"], {rel: image_file}, replace=True
+                    if not art.is_generated_cover(task, row, kind, dest):
+                        continue
+                im = art.local_image(
+                    task, row, source, Path(task["target"]) / row["dest"], kind
                 )
-                errors.extend(outcome["errors"])
-                if outcome["written"]:
-                    marks[art_signature(dest)] = key
-                    if staged_marks is None:
-                        self.state(task, "artwork", marks)
-                    pending_marks = False
-                    written += 1
-        if pending_marks and staged_marks is None:
-            self.state(task, "artwork", marks)
-        return dict(generated=calls, written=written, kept=kept, failed=len(errors), errors=errors)
+                with tempfile.TemporaryDirectory(dir=self.directory) as temp:
+                    file = art.save_jpeg(im, Path(temp))
+                    out = writer.install_art(
+                        db,
+                        task,
+                        row,
+                        self.job["id"],
+                        {rel: file},
+                        replace=refresh,
+                    )
+                written += out["written"]
+                errors.extend(out["errors"])
+        return dict(generated=0, written=written, kept=0, failed=len(errors), errors=errors)
 
     def poster_row(self, args):
         task = self.task(args)
@@ -1344,12 +1279,14 @@ class Engine:
                     try:
                         content, info = poster_preview.read_poster(self.db, task, query, self.mapping_cache, busy=busy,
                                                                   snapshot=shared, indexed=indexed)
-                        pictures[kind] = dict(ok=True, image=uri(art._load(content)), **info)
+                        with art._load(content) as image:
+                            pictures[kind] = dict(ok=True, image=uri(image), size=list(image.size), **info)
                     except (ValueError, OSError) as exc:
                         pictures[kind] = dict(ok=False, error=str(exc))
                 return dict(ok=True, **pictures)
             content, snapshot = poster_preview.read_poster(self.db, task, args, self.mapping_cache, busy=busy)
-            return {"ok": True, "image": uri(art._load(content)), **snapshot}
+            with art._load(content) as image:
+                return dict(ok=True, image=uri(image), size=list(image.size), **snapshot)
         except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
 

@@ -152,8 +152,10 @@
 .lso-cover-pair {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:1rem;margin:1rem 0}
 .lso-cover-pair section {display:grid;align-content:start;gap:.6rem;min-width:0}
 .lso-cover-pair h4 {margin:0}
-.lso-cover-pair img {display:block;width:100%;height:clamp(9rem,29vh,18rem);object-fit:contain;background:rgba(127,127,127,.09);border-radius:.5rem}
+.lso-cover-pair img {display:block;width:auto;height:auto;max-width:100%;max-height:48vh;justify-self:center;object-fit:contain;border-radius:.5rem}
+.lso-cover-pair .lso-image-area:has(img) {justify-self:center;min-height:0;width:fit-content}
+.lso-cover-pair h4 small,.lso-poster h4 small {font-weight:400;color:var(--lso-muted)}
 .lso-cover-review textarea {width:100%;resize:vertical}
-@media(max-width:600px){.lso-cover-pair {grid-template-columns:1fr}.lso-cover-pair img {height:10rem}}
+@media(max-width:600px){.lso-cover-pair {grid-template-columns:1fr}.lso-cover-pair img {max-height:36vh}}
 .lso-cover-single {grid-template-columns:1fr}
 .lso-dialog.lso-series-poster {width:min(54rem,94vw)}

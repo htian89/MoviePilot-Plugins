@@ -49,10 +49,10 @@ async function generate(redo=false) {
   if (busy.value) return
   busy.value=true
   error.value=''
-  message.value=seasonOnly ? '正在读取已确认的整剧底图…' : '正在请求图像服务…'
+  message.value=seasonOnly ? '正在读取剧竖图…' : '正在请求图像服务…'
   jobId=''
   try {
-    const payload = {...props.choice.body,cover_mode:props.choice.name,prompt:prompt.value}
+    const payload = {...props.choice.body,cover_mode:props.choice.name,prompt:prompt.value,send_titles:!seasonOnly}
     if (redo) Object.assign(payload,{cover_id:view.value.cover_id,cover_show:show.value})
     const result=await call('prepare_covers',payload)
     if (disposed) { cancelJob(result.job_id); return }
@@ -77,15 +77,15 @@ onMounted(() => {panel.value.showModal(); generate()})
 <template>
   <dialog ref="panel" class="lso-dialog lso-cover-review" aria-labelledby="lso-cover-heading" @close="emit('close')">
     <h3 id="lso-cover-heading">确认 AI 封面</h3>
-    <p v-if="seasonOnly">使用整剧已确认的底图排版本季标题，确认后更新这张季海报。</p>
-    <p v-else>横竖封面使用同一张 AI 原画。剧名和季标题会在本地排版。确认后，同剧所有已入库的季都会使用对应的横竖底图。手动更换和受保护的图片会保留。</p>
+    <p v-if="seasonOnly">确认后，将这张剧竖图原样用作本季海报。</p>
+    <p v-else>请核对两张图中的剧名和构图。确认后，各季复用入库的剧竖图，手动更换和受保护的图片会保留。</p>
     <label v-if="view?.shows.length>1" class="lso-field">选择剧查看
       <select :value="show" :disabled="busy" @change="selectShow($event.target.value)"><option v-for="name in view.shows" :key="name">{{name}}</option></select>
     </label>
     <strong v-else-if="view?.show">{{seasonOnly ? view.show + ' · ' + view.title : view.show}}</strong>
     <div v-if="view?.show" class="lso-cover-pair" :class="{'lso-cover-single':seasonOnly}">
       <section v-for="kind in kinds" :key="kind.key">
-        <h4>{{kind.label}}</h4>
+        <h4>{{kind.label}} <small v-if="view.sizes?.[kind.key]">{{view.sizes[kind.key].join(' × ')}} px</small></h4>
         <img :src="view.images[kind.key]" :alt="view.show+'的'+kind.label" />
       </section>
     </div>

@@ -10,6 +10,7 @@ const picker = ref(null)
 const picture = ref('')
 const landscape = ref('')
 const landscapeError = ref('')
+const sizes = ref({})
 const candidate = ref('')
 const waiting = ref(false)
 const readFailed = ref(true)
@@ -40,6 +41,7 @@ async function readPicture(keepNotice = false) {
   clearSelection()
   picture.value = ''
   landscape.value = landscapeError.value = ''
+  sizes.value = {}
   snapshot.value = null
   readFailed.value = true
   error.value = ''
@@ -50,6 +52,7 @@ async function readPicture(keepNotice = false) {
     if (response?.ok !== true) throw Error('无法确认海报读取结果。')
     if (series.value) {
       const wide = response.fanart
+      sizes.value.fanart=wide?.size
       if (wide?.ok && /^data:image\/(?:jpeg|png|webp);base64,/i.test(wide.image || '')) landscape.value=wide.image
       else landscapeError.value=wide?.error || '暂无横图'
     }
@@ -57,6 +60,7 @@ async function readPicture(keepNotice = false) {
     if (!data?.ok) throw Error(data?.error || '暂无竖图')
     snapshot.value = {stale:data.stale,snapshot_at:data.snapshot_at,pending:data.pending,read_only:data.read_only}
     if (!/^data:image\/(?:jpeg|png|webp);base64,/i.test(data.image || '')) throw Error('尚无可预览的图片。')
+    sizes.value.poster=data.size
     picture.value = data.image
     readFailed.value = false
   } catch (e) { if (alive) error.value = e.message || '图片读取失败。' }
@@ -121,11 +125,11 @@ function regenerate() {
   <dialog ref="panel" class="lso-dialog lso-poster" :class="{'lso-series-poster':series}" aria-label="查看海报" @close="emit('close')">
     <div class="lso-section-title"><div><h3>{{imageLabel}}</h3><p>{{target.show}}<template v-if="target.season != null"> · 第 {{target.season}} 季</template></p></div><button type="button" class="lso-btn" @click="panel.close()">关闭</button></div>
     <div :class="{'lso-cover-pair':series}">
-      <section><h4 v-if="series">竖图</h4><div class="lso-image-area">
+      <section><h4 v-if="series || sizes.poster">{{series ? '竖图' : imageLabel}} <small v-if="sizes.poster && !candidate">{{sizes.poster.join(' × ')}} px</small></h4><div class="lso-image-area">
         <img v-if="candidate || picture" :src="candidate || picture" :alt="candidate ? '待替换海报' : '当前海报'" @error="imageFailed"/>
         <span v-else>{{waiting ? '正在读取海报…' : '暂无海报'}}</span>
       </div></section>
-      <section v-if="series"><h4>横图</h4><div class="lso-image-area"><img v-if="landscape" :src="landscape" alt="当前横版海报" @error="landscape='';landscapeError='横图无法显示'"/><span v-else>{{waiting ? '正在读取横图…' : landscapeError}}</span></div></section>
+      <section v-if="series"><h4>横图 <small v-if="sizes.fanart">{{sizes.fanart.join(' × ')}} px</small></h4><div class="lso-image-area"><img v-if="landscape" :src="landscape" alt="当前横版海报" @error="landscape='';landscapeError='横图无法显示'"/><span v-else>{{waiting ? '正在读取横图…' : landscapeError}}</span></div></section>
     </div>
     <div class="lso-buttons"><button type="button" class="lso-btn" :disabled="waiting" @click="readPicture()"><VIcon icon="mdi-refresh" size="16"/>刷新海报</button></div>
     <SnapshotNotice :snapshot="snapshot"/>

@@ -272,8 +272,7 @@ def test_unfinished_ai_slots_ignore_successful_marks_manual_source_art_and_fanar
     second = target / artwork.locations(rows[1])["episode"]
     sig = writer._signature(second.stat())
     task["_retry_art_marks"]["/".join(str(sig[k]) for k in writer._SIG)] = "pending"
-    selection, = scan(library)[1]["rows"]
-    assert selection["episode"] == 2 and selection["retry_assets"]["ai_art"] == [artwork.locations(rows[1])["episode"]]
+    assert not scan(library)[1]["rows"]  # 旧配置开启过分集 AI，也只在本地生成分集缩略图。
     task["art_locked"] = True
     assert scan(library)[1]["rows"] == []
 

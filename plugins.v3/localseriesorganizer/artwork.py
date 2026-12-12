@@ -108,6 +108,10 @@ def _bounded(response, maximum):
     return bytes(data)
 
 
+class UnsupportedImageSize(ValueError):
+    pass
+
+
 def request_image_json(url, headers, payload):
     try:
         with requests.post(
@@ -118,12 +122,20 @@ def request_image_json(url, headers, payload):
             timeout=(8, 100),
             allow_redirects=False,
         ) as response:
+            if response.status_code in (400, 422):
+                body = next(response.iter_content(8192), b"")
+                try:
+                    error = json.loads(body).get("error", {})
+                except (ValueError, AttributeError):
+                    error = {}
+                if isinstance(error, dict) and error.get("param") == "size":
+                    raise UnsupportedImageSize("图像服务不支持请求的尺寸")
             return json.loads(_bounded(response, LIMIT * 4 // 3 + 65536))
     except requests.RequestException:
         raise ValueError("连接图像服务失败或超时") from None
 
 
-def generate(config, theme, kind):
+def generate(config, theme, kind, *, title=None):
     url = image_endpoint(config.get("ai_url"))
     model = str(config.get("ai_model") or "").strip()
     theme = str(theme or "").strip()
@@ -135,20 +147,33 @@ def generate(config, theme, kind):
         else "widescreen editorial illustration"
     )
     size = "1024x1024"
-    if kind == "series":
-        shape = ("One continuous illustration for matching landscape and portrait covers. "
-                 "Keep the focal subject in the middle third; extend the same scene to both sides")
-        if model.lower() != "dall-e-2":
-            size = "1792x1024" if model.lower() == "dall-e-3" else "1536x1024"
-    payload = {
-        "model": model,
-        "n": 1,
-        "size": size,
-        "prompt": f"{shape}. Topic: {theme}. No lettering. Leave the lower quarter clear for a title.",
-    }
+    prompt = f"{shape}. Topic: {theme}. No lettering. Leave the lower quarter clear for a title."
+    if title is not None:
+        portrait = kind == "poster"
+        size = "1024x1536" if portrait else "1792x1024"
+        if model.lower() == "dall-e-2":
+            size = "1024x1024"
+        elif model.lower() == "dall-e-3" and portrait:
+            size = "1024x1792"
+        orientation = "2:3 vertical series poster" if portrait else "16:9 widescreen series key art"
+        prompt = (
+            f"Design a finished {orientation}, composed for that exact frame. "
+            f"Series art direction for both editions: {theme}. "
+            f"The only text is the exact series title {json.dumps(title, ensure_ascii=False)}. "
+            "Typeset every character once, fully readable and inside the safe area. "
+            "Integrate the lettering into the illustration using its palette, materials and natural negative space. "
+            "Keep the complete focal subject and title inside the frame. Full bleed, no mockup, "
+            "no generic white caption at the bottom, no subtitles, logos or border."
+        )
+    payload = {"model": model, "n": 1, "size": size, "prompt": prompt}
     key = config.get("ai_key")
     hdr = {"Authorization": "Bearer " + key} if key else {}
-    data = request_image_json(url, hdr, payload)
+    try:
+        data = request_image_json(url, hdr, payload)
+    except UnsupportedImageSize:
+        if title is None or size != "1792x1024":
+            raise
+        data = request_image_json(url, hdr, dict(payload, size="1536x1024"))
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         raise ValueError("图像服务没有返回图片")
@@ -255,7 +280,7 @@ def _title_layout(title, size, margin):
     return font, positions, first + (bounds[0][1] if bounds else 0)
 
 
-def cover(kind, title, group, background=None, *, centering=(0.5, 0.5), fixed_backdrop=False):
+def cover(kind, title, group, background=None, *, centering=(0.5, 0.5)):
     """
     为同一剧名生成配色一致的封面。已有背景仅在文字附近渐暗以确保可读性。
     """
@@ -288,20 +313,17 @@ def cover(kind, title, group, background=None, *, centering=(0.5, 0.5), fixed_ba
         # 衬底在第一行之前渐入，外部图片上部保持原色；白底即使在首行也有足够对比度。
         start = max(round(h * 0.04), top - round(h * 0.27))
         end = max(start + 1, top)
-        if fixed_backdrop:
-            start, end = round(h * 0.28), round(h * 0.72)
         shade = Image.new("L", (1, h))
         strength = 205 if background is not None else 148
         ramp = [min(1, max(0, (y - start) / (end - start))) for y in range(h)]
         shade.putdata([round(strength * t * t * (3 - 2 * t)) for t in ramp])
         im.paste((11, 17, 24), (0, 0, w, h), shade.resize((w, h)))
         draw = ImageDraw.Draw(im)
-        if not fixed_backdrop:
-            y = top - max(12, round(font.size * 0.30))
-            draw.rectangle(
-                (margin, y, margin + round(w * 0.115), y + max(3, round(w * 0.007))),
-                fill=accent,
-            )
+        y = top - max(12, round(font.size * 0.30))
+        draw.rectangle(
+            (margin, y, margin + round(w * 0.115), y + max(3, round(w * 0.007))),
+            fill=accent,
+        )
         for line, xy in lines:
             draw.text(xy, line, font=font, fill=TITLE_INK, anchor="ls")
     return im
@@ -360,10 +382,6 @@ def locations(row):
         "fanart": str(show / "fanart.jpg"),
         "episode": str(dest.with_name(dest.stem + "-thumb.jpg")),
     }
-
-
-def season_fanart(row):
-    return locations(row)["season"].removesuffix("-poster.jpg") + "-fanart.jpg"
 
 
 def title_of(kind, row):
@@ -548,19 +566,3 @@ def local_art(task, row, source, media, temp, *, only_paths=None):
             continue
         result[rel] = save_jpeg(local_image(task, row, source, media, kind), temp)
     return result
-
-
-def art_cache_key(config, task, row, kind):
-    # A cached generation can be reused after failed publication or output deletion.
-    fields = [
-        config.get("ai_url"),
-        config.get("ai_model"),
-        task.get("ai_theme"),
-        kind,
-        row["show"],
-        row["season"] if kind in ("season", "episode") else 0,
-        row["episode"] if kind == "episode" else 0,
-        title_of(kind, row),
-        "v1",
-    ]
-    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
