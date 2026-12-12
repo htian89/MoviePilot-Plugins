@@ -6,7 +6,7 @@ import SnapshotNotice from './SnapshotNotice.vue'
 
 const props = defineProps({api:{type:Object,required:true},pluginId:{type:String,required:true},
   task:{type:Object,required:true},busy:Boolean,active:Boolean})
-const emit = defineEmits(['poster','refreshCovers','refreshArt','testImage'])
+const emit = defineEmits(['poster','refreshArt','testImage'])
 const artShow = ref('')
 const artSeason = ref('')
 const confirmed = shallowRef(null)
@@ -54,11 +54,8 @@ function changeShow() {
 function openPoster() {
   if (scope.value?.show) emit('poster',scope.value,listReadOnly.value)
 }
-function redoCovers() {
-  if (!artworkBusy.value && !props.task.art_locked && props.task.art === 'local' && scope.value) emit('refreshCovers',scope.value)
-}
 function regenerateArt() {
-  if (!artworkBusy.value && !props.task.art_locked && props.task.art === 'ai' && scope.value) emit('refreshArt',scope.value)
+  if (!artworkBusy.value && !props.task.art_locked && scope.value) emit('refreshArt',scope.value)
 }
 function testImage() {
   if (!artworkBusy.value && props.task.art === 'ai') emit('testImage')
@@ -99,13 +96,10 @@ defineExpose({refresh})
       <div class="lso-buttons"><button type="submit" class="lso-btn" :disabled="!scope?.show">查看海报</button></div>
     </form>
     <div class="lso-line"></div>
-    <template v-if="task.art === 'local'">
-      <div class="lso-buttons"><button type="button" class="lso-btn" :disabled="artworkBusy || task.art_locked || !scope" @click="redoCovers">重做剧季封面</button></div>
-      <p class="lso-hint">选择剧名和季号可缩小范围；不选剧名时重做整个任务的自动生成封面，不选季号时重做整剧。</p>
-    </template>
-    <div v-else-if="task.art === 'ai'" class="lso-buttons">
-      <button type="button" class="lso-btn" :disabled="artworkBusy || task.art_locked || !scope" @click="regenerateArt">{{scope?.season != null ? '重新生成季海报' : scope?.show ? '重新生成剧海报' : '重新生成任务海报'}}</button>
-      <button type="button" class="lso-btn" :disabled="artworkBusy" @click="testImage">测试图像服务</button>
+    <div class="lso-buttons">
+      <button type="button" class="lso-btn" :disabled="artworkBusy || task.art_locked || !scope" @click="regenerateArt">重新生成海报</button>
+      <button v-if="task.art === 'ai'" type="button" class="lso-btn" :disabled="artworkBusy" @click="testImage">测试图像服务</button>
     </div>
+    <p v-if="task.art_locked" class="lso-hint">要重新生成海报，请在此任务的配置中关闭「锁定已有图片」。</p>
   </section>
 </template>

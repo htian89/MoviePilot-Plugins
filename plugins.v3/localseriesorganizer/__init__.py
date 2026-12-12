@@ -17,7 +17,7 @@ class LocalSeriesOrganizer(_PluginBase):
         "将课程、讲座和个人视频按目录和编号整理为剧集，生成本地 NFO、海报和分集缩略图。"
     )
     plugin_icon = "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/emby.png"
-    plugin_version = "1.13.2"
+    plugin_version = "1.13.3"
     plugin_author = "htian89"
     author_url = "https://github.com/htian89"
     plugin_config_prefix = "localseriesorganizer_"

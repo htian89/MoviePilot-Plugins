@@ -155,17 +155,18 @@ function undoName(run) {
 function rollback(run) {
   ask('rollback',{run_id:run.result?.run_id || run.id},undoName(run) + '？','将核对本次运行的文件记录，移除新增产物或恢复已替换的文件。已被其他程序修改的产物会跳过。','确认撤销')
 }
-function refreshArt(scope = {}) {
+function refreshArt(scope) {
+  if (!scope || !task.value || task.value.art_locked || busy.value) return
   poster.value = null
-  const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : '') : task.value.name
-  ask('artwork',{...scope,refresh:true},'重新生成图片？',scope.season != null
-    ? '使用「' + label + '」所属剧的竖图，确认后原样复制为本季海报。'
-    : '将为「' + label + '」成对生成横竖图。确认后同步该剧与各季的受管封面。','生成封面预览')
-}
-function refreshCovers(scope) {
-  if (!scope || task.value?.art !== 'local' || task.value.art_locked || busy.value) return
   const label = scope.show ? scope.show + (scope.season != null ? ' · 第 ' + scope.season + ' 季' : ' · 整剧') : task.value.name + ' · 整个任务'
-  ask('artwork',{...scope,refresh:true,covers_only:true},'重做剧季封面？','仅重做「' + label + '」范围内自动生成的剧、季封面，保留源素材、分集缩略图和手工图片。','确认重做')
+  if (task.value.art === 'local') {
+    ask('artwork',{...scope,refresh:true,covers_only:true},'重新生成海报？','将用本地模板更新「' + label + '」范围内自动生成的剧、季海报，保留源素材、分集缩略图和手工图片。','确认重新生成')
+    return
+  }
+  if (task.value.art !== 'ai') return
+  ask('artwork',{...scope,refresh:true},'重新生成海报？',scope.season != null
+    ? '使用「' + label + '」所属剧的竖图，确认后原样复制为本季海报。'
+    : '将为「' + label + '」范围内的每部剧生成横竖两张海报。确认后，各季复用剧竖图。','生成封面预览')
 }
 function testImage() {
   ask('test_image',{},'测试图像服务？','将使用本任务已保存的主题词向图像服务请求一次出图，服务方可能计费。','开始测试')
@@ -265,7 +266,7 @@ function openPoster(scope, contextReadOnly = false) {
           <div v-if="historyPages > 1" class="lso-pagination"><button type="button" class="lso-btn" :disabled="historyPage===1" @click="historyPage--">上一页</button><span>第 {{historyPage}} / {{historyPages}} 页</span><button type="button" class="lso-btn" :disabled="historyPage===historyPages" @click="historyPage++">下一页</button></div>
         </section>
         <ArtworkPanel v-show="tab==='art'" ref="artworkPanel" :key="pluginId + ':' + selected" :api="api" :plugin-id="pluginId" :task="task" :busy="busy" :active="tab==='art'"
-          @poster="openPoster" @refresh-covers="refreshCovers" @refresh-art="refreshArt" @test-image="testImage"/>
+          @poster="openPoster" @refresh-art="refreshArt" @test-image="testImage"/>
       </template>
     </div>
     <footer class="lso-footer"><button type="button" class="lso-btn" @click="emit('close')">关闭</button></footer>
