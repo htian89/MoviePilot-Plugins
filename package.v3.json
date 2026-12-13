@@ -71,7 +71,7 @@
     "name": "Emby 禁止复读",
     "description": "看过的电影和剧集，别再翻来覆去看了。",
     "labels": "Emby,媒体库",
-    "version": "1.5.7",
+    "version": "1.6.0",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/embywatchonce.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/embywatchonce/README.md",
     "author": "htian89",
@@ -79,6 +79,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.6.0": "各 Emby 账号可独立设置播放完成条件、允许播放次数、延迟和适用媒体库。打标记录支持按账号筛选、搜索和多选恢复播放。",
       "v1.5.7": "「Emby 影视防重播」更名为「Emby 禁止复读」，更新插件简介。",
       "v1.5.6": "更换「Emby 影视防重播」专属图标，方便在插件列表中辨认。",
       "v1.5.5": "复制标签后，弹框以带边框的「打开家长控制页面」入口显示完整网址，点击整块区域即可打开。",

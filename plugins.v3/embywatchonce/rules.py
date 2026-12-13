@@ -2,8 +2,15 @@
 
 import re
 from dataclasses import dataclass
+from math import isfinite
 
 from .completion import PlaybackEvidence
+
+
+def emby_identifier(value) -> str:
+    """只接受可作为 Emby 单个路径段的 ID。"""
+    value = str(value) if type(value) in (str, int) else ""
+    return value if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", value) else ""
 
 
 @dataclass(frozen=True)
@@ -11,9 +18,21 @@ class CompletionRule:
     mode: str
     percent: float
     required: int
+    delay: float
+    libraries: tuple[str, ...]
 
     @classmethod
-    def from_config(cls, config: dict):
+    def from_config(cls, config: dict, target: str | None = None):
+        rules = config.get("account_rules", {}) if target is not None else {}
+        if not isinstance(rules, dict):
+            raise TypeError("账号规则必须是字典")
+        overrides = rules.get(target, {})
+        if not isinstance(overrides, dict):
+            raise TypeError("单个账号的播放规则必须是字典")
+        libraries = overrides.get("libraries", [])
+        if not isinstance(libraries, list) or not all(emby_identifier(value) for value in libraries):
+            raise ValueError
+        config = {**config, **overrides}
         mode = config.get("completion_mode", "watched")
         number = re.fullmatch(r"([0-9]+)(?:\.0+)?", str(config.get("required_plays", 1)).strip())
         required = int(number[1]) if number else 0
@@ -22,11 +41,15 @@ class CompletionRule:
         percent = float(str(config.get("progress_percent", 90))) if mode == "progress" else 100.0
         if not 1 <= percent <= 100:
             raise ValueError
-        return cls(mode, percent, required)
+        delay = float(config.get("delay_minutes") or 0) * 60
+        if not isfinite(delay) or delay < 0:
+            raise ValueError
+        return cls(mode, percent, required, delay, tuple(sorted({str(value) for value in libraries})))
 
     @property
     def signature(self) -> list:
-        return [self.mode, self.percent]
+        # 不限媒体库沿用旧版签名；调整次数或延迟仍可使用相同条件下的完成证据。
+        return [self.mode, self.percent, *self.libraries]
 
     def qualifies(self, evidence: PlaybackEvidence) -> bool:
         if self.mode == "watched":

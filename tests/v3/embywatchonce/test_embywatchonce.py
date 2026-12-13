@@ -186,51 +186,70 @@ def test_form_filters_servers_and_displays_only_account_names(setup_plugin):
     servers = plugin_module.MediaServerHelper().get_configs()
     servers["Plex"] = SimpleNamespace(type="plex", config={"host": "plex", "apikey": "private"})
     servers["Jellyfin"] = SimpleNamespace(type="jellyfin", config={"host": "jellyfin", "apikey": "private"})
-    http.get_res.return_value = response(
-        [
+    http.get_res.side_effect = [
+        response([
             {"Id": "abc", "Name": "小明", "Policy": {}},
             {"Id": "adm", "Name": "admin", "Policy": {"IsAdministrator": True}},
             {"Id": "off", "Name": "inactive", "Policy": {"IsDisabled": True}},
-        ]
-    )
+        ]),
+        response({"Items": [{"ItemId": "25", "Name": "动画电影", "CollectionType": "movies"}]}),
+    ]
     form, defaults = p.get_form()
     assert "ga-5" in form[0]["props"]["class"].split()
     switch_row, scope, rules, emby = form[0]["content"]
     assert [group["props"]["aria-label"] for group in (scope, rules, emby)] == ["适用账号", "播放规则", "Emby 端设置"]
     assert [n["props"].get("model") for n in form_nodes([scope]) if n["component"] == "VSelect"] == [None, "target"]
-    assert [n["props"]["model"] for n in form_nodes([rules]) if n["component"] in ("VSelect", "VTextField")] == [
-        "completion_mode", "progress_percent", "required_plays", "delay_minutes",
-    ]
+    cards = [n for n in form_nodes([rules]) if n["component"] == "fieldset"]
+    assert [n["content"][0]["text"] for n in cards] == ["客厅 / 小明", "客厅 / admin"]
+    for card, user_id in zip(cards, ("abc", "adm"), strict=True):
+        account = "客厅|" + user_id
+        account_key = json.dumps(account, ensure_ascii=False)
+        assert card["binding"] == {"show": "account", "account": account}
+        assert account_key in card["props"]["v-show"]
+        fields = [n for n in form_nodes([card]) if n["component"] in ("VSelect", "VTextField")]
+        assert {n["binding"]["field"] for n in fields} == {
+            "libraries", "completion_mode", "progress_percent", "required_plays", "delay_minutes",
+        }
+        for node in fields:
+            props = node["props"]
+            assert node["binding"]["account"] == account
+            assert account_key in props["model-value"] and account_key in props["onUpdate:modelValue"]
+            assert props["mobile-layout"] is False
+    by_label = {n["props"]["label"]: n["props"] for n in form_nodes([cards[0]]) if "label" in n.get("props", {})}
+    rules_field = by_label["播放完成条件"]
+    assert {i["value"] for i in rules_field["items"]} == {"watched", "progress"}
+    progress = by_label["最低播放进度（%）"]
+    assert progress["min"] == 1 and progress["max"] == 100 and "completion_mode" in progress["v-show"]
+    count = by_label["允许播放次数"]
+    assert count["min"] == count["step"] == 1 and "完成条件" in count["hint"]
+    assert by_label["屏蔽延迟（分钟）"]["min"] == 0
+    libraries = by_label["适用媒体库"]
+    assert libraries["items"] == [{"title": "动画电影", "value": "25"}]
+    assert libraries["multiple"] and libraries["closable-chips"] and "全部媒体库" in libraries["hint"]
     fields = list(form_nodes(form))
-    servers_field, users_field, rules_field = [f["props"] for f in fields if f["component"] == "VSelect"]
+    servers_field, users_field = [f["props"] for f in form_nodes([scope]) if f["component"] == "VSelect"]
     assert servers_field["items"] == ["客厅"]
     assert servers_field["multiple"] and users_field["multiple"]
     assert all(f["mobile-layout"] is False for f in (servers_field, users_field, rules_field))
     assert users_field["model"] == "target"
-    assert rules_field["model"] == "completion_mode"
-    assert {i["value"] for i in rules_field["items"]} == {"watched", "progress"}
     options, _ = json.JSONDecoder().raw_decode(users_field["items"][2:].lstrip())
     assert {item["value"]: item["title"] for item in options} == {
         "客厅|abc": "客厅 / 小明",
         "客厅|adm": "客厅 / admin",
     }
     assert "private" not in str(form) and "test-key" not in str(form)
-    assert http.get_res.call_count == 1
+    assert [call.args[0].split("/emby/")[1] for call in http.get_res.call_args_list] == ["Users", "Library/VirtualFolders/Query"]
+    assert defaults.pop("watchonce_form") == form
     assert defaults == {
         "enabled": False, "servers": [], "target": [], "delay_minutes": 0, "notify": False,
-        "completion_mode": "watched", "progress_percent": 90, "required_plays": 1,
+        "completion_mode": "watched", "progress_percent": 90, "required_plays": 1, "account_rules": {},
     }
     switches = switch_row["content"]
     assert [f["props"]["model"] for f in switches] == ["enabled", "notify"]
     assert all(f["component"] == "VSwitch" for f in switches)
     by_model = {f["props"]["model"]: f["props"] for f in fields if "model" in f.get("props", {})}
-    assert by_model["progress_percent"]["min"] == 1 and by_model["progress_percent"]["max"] == 100
-    assert by_model["required_plays"]["min"] == by_model["required_plays"]["step"] == 1
-    assert by_model["required_plays"]["label"] == "允许播放次数"
-    assert "完成条件" in by_model["required_plays"]["hint"]
     assert by_model["enabled"]["label"] == "启用插件"
     assert by_model["notify"]["label"] == "发送消息通知" and "恢复播放" in by_model["notify"]["hint"]
-    assert "分钟" in by_model["delay_minutes"]["label"]
     assert "item.markplayed" in str(form) and "播放停止" in str(form)
 
 
@@ -247,8 +266,12 @@ def test_form_guides_selected_accounts_to_the_correct_emby_rule(setup_plugin):
     http.get_res.side_effect = [
         response([{"Id": "abc", "ServerId": "server-A", "Name": "小明"}, {"Id": "off", "Policy": {"IsDisabled": True}}]),
         response([{"Id": "abc", "ServerId": "server-B", "Name": "小华"}]),
+        response({"Items": [{"ItemId": "25", "Name": "客厅电影", "CollectionType": "movies"}]}),
+        response({"Items": [{"ItemId": "61", "Name": "书房剧集", "CollectionType": "tvshows"}]}),
     ]
-    emby = p.get_form()[0][0]["content"][-1]
+    rules, emby = p.get_form()[0][0]["content"][-2:]
+    libraries = [n["props"]["items"] for n in form_nodes([rules]) if n.get("props", {}).get("label") == "适用媒体库"]
+    assert libraries == [[{"title": "客厅电影", "value": "25"}], [{"title": "书房剧集", "value": "61"}]]
     guides = [n for n in form_nodes([emby]) if n["component"] == "details"]
     assert len(guides) == 2
     assert "家长控制" in str(guides[0]) and "屏蔽带有这些标签的项目" in str(guides[0])
@@ -286,7 +309,7 @@ def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plug
     import json
 
     p, http, _ = setup_plugin
-    p.update_config({"target": ["客厅|abc"], "enabled": False})
+    p.update_config({"target": ["客厅|abc"], "enabled": False, "account_rules": {"客厅|abc": {"libraries": ["25"]}}})
     http.get_res.return_value = response(status=503)
     form, defaults = p.get_form()
     fields = list(form_nodes(form))
@@ -301,6 +324,9 @@ def test_form_keeps_saved_accounts_tag_available_when_emby_is_offline(setup_plug
     assert link["props"]["href"] == "http://nas:8096/web/index.html#!/users/user?userId=abc&tab=parentalcontrol"
     scope = form[0]["content"][1]
     assert any(n.get("props", {}).get("type") == "warning" for n in form_nodes([scope]))
+    libraries, = [n["props"] for n in fields if n.get("props", {}).get("label") == "适用媒体库"]
+    assert not libraries.get("disabled") and libraries["closable-chips"] and libraries["items"] == []
+    assert "无法读取" in libraries["hint"] and "移除" in libraries["hint"]
 
 
 def test_form_keeps_tag_without_link_when_saved_server_is_removed(setup_plugin):
@@ -593,13 +619,7 @@ def test_removing_user_preserves_other_users_deadline(delayed):
 
 
 def history_rows(plugin):
-    def nodes(items):
-        for node in items:
-            yield node
-            yield from nodes(node.get("content", []))
-
-    tables = [n for n in nodes(plugin.get_page()) if n["component"] == "tbody"]
-    return [[cell["text"] for cell in row["content"] if "text" in cell] for table in tables for row in table["content"]]
+    return [list(row.values()) for row in plugin.history_records()["data"]]
 
 
 def test_history_lists_confirmed_tag_once_and_survives_reload(setup_plugin):
@@ -647,7 +667,7 @@ def test_skips_and_failed_writes_do_not_create_history(setup_plugin):
     http.post_res.return_value = response(status=403)
     p.on_playback_stop(event())
     assert not history_rows(p)
-    assert "暂无打标记录" in str(p.get_page())
+    assert p.history_records()["data"] == []
 
 
 def test_history_newest_first_and_bounded(setup_plugin, monkeypatch):
@@ -778,19 +798,12 @@ def test_replay_migrates_existing_rows_and_delete_button_targets_one_record(repl
     assert len(set(ids)) == 2
     p.init_plugin(config)
     assert ids == [row["record_id"] for row in p.get_data("history")]
-    def walk(nodes):
-        for node in nodes:
-            yield node
-            yield from walk(node.get("content", []))
-    rows = next(n for n in walk(p.get_page()) if n["component"] == "tbody")["content"]
-    for row, record in zip(rows, records, strict=True):
-        actions = list(walk([row["content"][-1]]))
-        button, = [a for a in actions if a.get("events")]
-        assert button["events"]["click"] == {
-            "method": "post", "api": f"plugin/EmbyWatchOnce/history/{record['record_id']}/replay",
-        }
-        assert any("删除" in str(a.get("text", "")) and "events" not in a for a in actions)
-        assert any(record["account"] in str(a.get("text", "")) and "归来" in a["text"] for a in actions)
+    rows = p.history_records()["data"]
+    assert [r["record_id"] for r in rows] == ids
+    assert [(r["server"], r["account"], r["tag"]) for r in rows] == [
+        ("客厅", "小明", "MP-WatchOnce-abc"), ("客厅", "小李", "MP-WatchOnce-def")
+    ]
+    assert all(r["time_display"] and "play_keys" not in r for r in rows)
     assert p.replay(ids[0])["success"]
     assert p.get_data("history") == [records[1]]
     assert state["played"] is False
@@ -853,15 +866,16 @@ def test_replay_route_requires_active_admin_and_post(replay_case):
     from fastapi.testclient import TestClient
 
     p, state, writes, _ = replay_case
-    route, = p.get_api()
-    assert route["auth"] == "bear"
+    routes = p.get_api()
+    assert all(route["auth"] == "bear" for route in routes)
     app = FastAPI()
     def current_user(role: str = Header(default="")):
         if not role:
             raise HTTPException(401)
         return SimpleNamespace(is_active=role != "inactive", is_superuser=role == "admin")
     app.dependency_overrides[get_current_user] = current_user
-    app.add_api_route(route["path"], route["endpoint"], methods=route["methods"], dependencies=route["dependencies"])
+    for route in routes:
+        app.add_api_route(route["path"], route["endpoint"], methods=route["methods"], dependencies=route["dependencies"])
     rid = p.get_data("history")[0]["record_id"]
     path = f"/history/{rid}/replay"
     with TestClient(app) as client:
@@ -869,9 +883,33 @@ def test_replay_route_requires_active_admin_and_post(replay_case):
         assert client.post(path).status_code == 401
         assert client.post(path, headers={"role": "normal"}).status_code == 403
         assert client.post(path, headers={"role": "inactive"}).status_code == 401
+        assert client.get("/history/records", headers={"role": "normal"}).status_code == 403
+        assert client.get("/history/records", headers={"role": "admin"}).json()["data"][0]["record_id"] == rid
+        batch = "/history/replay-batch"
+        assert client.post(batch, json={"record_ids": [rid]}).status_code == 401
+        assert client.post(batch, json={"record_ids": [rid]}, headers={"role": "normal"}).status_code == 403
+        for invalid in ([], [rid] * 101, [rid, None]):
+            assert client.post(batch, json={"record_ids": invalid}, headers={"role": "admin"}).status_code == 422
         assert not writes
         assert client.post(path, headers={"role": "admin"}).json()["success"]
         assert state["played"] is False
+
+
+def test_batch_replay_reports_each_result_and_keeps_failed_rows(replay_case):
+    plugin, state, writes, _ = replay_case
+    first, other = plugin.get_data("history")
+    other["server"] = "已离线"
+    plugin.save_data("history", [first, other])
+    good_id, offline_id = first["record_id"], other["record_id"]
+    outcome = plugin.replay_batch([offline_id, good_id, good_id])["data"]
+    assert outcome["succeeded"] == [good_id]
+    assert [failure["record_id"] for failure in outcome["failed"]] == [offline_id]
+    assert "Emby" in outcome["failed"][0]["message"]
+    assert plugin.get_data("history") == [other]
+    assert state["played"] is False and set(state["tags"]) == {"家庭", "MP-WatchOnce-def"}
+    old_writes = writes.copy()
+    assert plugin.replay_batch([good_id])["data"] == {"succeeded": [good_id], "failed": []}
+    assert writes == old_writes
 
 
 def test_replay_handles_already_unlocked_record_without_resetting_progress(replay_case):

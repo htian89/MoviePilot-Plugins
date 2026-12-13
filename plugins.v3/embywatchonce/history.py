@@ -57,108 +57,12 @@ def read_legacy_history(logfile: Path, limit: int) -> list[dict]:
     return records
 
 
-def _replay_action(record: dict, plugin_id: str) -> dict:
-    menu = {
-        "component": "VMenu",
-        "props": {"activator": "parent", "location": "bottom end", "close-on-content-click": True},
-        "content": [
-            {
-                "component": "VCard",
-                "props": {"title": "删除并允许重播？", "max-width": 360},
-                "content": [
-                    {
-                        "component": "VCardText",
-                        "text": f"将「{record['server']}」上「{record['account']}」的《{record['title']}》设为未看，"
-                        "移除该账号的屏蔽标签并删除这条记录。",
-                    },
-                    {
-                        "component": "VCardActions",
-                        "content": [
-                            {"component": "VBtn", "text": "取消"},
-                            {
-                                "component": "VBtn",
-                                "props": {"color": "error", "variant": "tonal"},
-                                "text": "删除并允许重播",
-                                "events": {
-                                    "click": {
-                                        "method": "post",
-                                        "api": f"plugin/{plugin_id}/history/{record['record_id']}/replay",
-                                    }
-                                },
-                            },
-                        ],
-                    },
-                ],
-            }
-        ],
-    }
-    return {
-        "component": "td",
-        "content": [
-            {
-                "component": "VBtn",
-                "text": "删除",
-                "props": {"size": "small", "variant": "text", "color": "error"},
-                "content": [menu],
-            }
-        ],
-    }
-
-
-def history_page(history: list[dict], timezone_name: str, plugin_id: str) -> list[dict]:
-    if not history:
-        return [
-            {
-                "component": "VAlert",
-                "props": {"type": "info", "variant": "tonal", "title": "打标记录"},
-                "text": "暂无打标记录。Emby 确认添加标签后，记录会显示在这里。",
-            }
-        ]
-
+def history_rows(history: list[dict], timezone_name: str) -> list[dict]:
+    """按原记录顺序输出展示字段，在服务端按 MoviePilot 时区格式化时间。"""
+    fields = ("record_id", "time", "server", "account", "tag", "item_id", "title", "type", "mode")
     zone = ZoneInfo(timezone_name)
-    headings = ("打标时间", "影视名称", "类型", "Emby 账号", "服务器", "标记方式", "屏蔽标签", "操作")
-    rows = []
-    for record in history:
-        values = (
-            datetime.fromtimestamp(record["time"], zone).strftime("%Y-%m-%d %H:%M:%S"),
-            record["title"],
-            record["type"],
-            record["account"],
-            record["server"],
-            record["mode"],
-            record["tag"],
-        )
-        cells = [{"component": "td", "text": value} for value in values]
-        cells.append(_replay_action(record, plugin_id))
-        rows.append({"component": "tr", "content": cells})
     return [
-        {
-            "component": "VCard",
-            "props": {
-                "title": "打标记录",
-                "subtitle": f"最近 {len(rows)} 条 · {timezone_name}",
-                "variant": "flat",
-            },
-            "content": [
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "hover": True},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "props": {"scope": "col"}, "text": h}
-                                        for h in headings
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": rows},
-                    ],
-                }
-            ],
-        }
+        {**{key: record.get(key) for key in fields},
+         "time_display": datetime.fromtimestamp(record["time"], zone).strftime("%Y-%m-%d %H:%M:%S")}
+        for record in history
     ]

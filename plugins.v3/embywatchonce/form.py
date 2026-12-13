@@ -91,7 +91,7 @@ def _tag_row(account: dict, web_app: str, tag_for_user: Callable[[str], str]) ->
                 "label": f"屏蔽标签 · {title}", "model-value": tag,
                 "readonly": True, "hide-details": True, "mobile-layout": False, "style": {"minWidth": "0"},
             }},
-            {"component": "VBtn", "text": "复制", "props": {
+            {"component": "VBtn", "text": "复制", "binding": {"action": "copyTag"}, "props": {
                 "type": "button", "variant": "tonal", "color": "primary", "class": "flex-shrink-0",
                 "aria-label": f"复制 {title} 的屏蔽标签", "aria-haspopup": "dialog", "onClick": _COPY_TAG,
             }},
@@ -109,14 +109,14 @@ def _tag_row(account: dict, web_app: str, tag_for_user: Callable[[str], str]) ->
             {"component": "code", "props": {"class": "d-block my-3", "style": {"userSelect": "all"}}, "text": tag},
             destination,
             {"component": "div", "props": {"class": "d-flex justify-end mt-4"}, "content": [
-                {"component": "VBtn", "text": "关闭", "props": {
+                {"component": "VBtn", "text": "关闭", "binding": {"action": "closeDialog"}, "props": {
                     "type": "button", "variant": "text", "onClick": "event => event.currentTarget.closest('dialog').close()",
                 }},
             ]},
         ],
     }
     return {
-        "component": "div", "props": {
+        "component": "div", "binding": {"show": "account", "account": value}, "props": {
             "data-tag-row": "",
             "v-show": f"Array.isArray(target) && target.includes({json.dumps(value, ensure_ascii=False)})",
         },
@@ -170,9 +170,83 @@ def _setup_guide(title: str, *steps: str) -> dict:
     }
 
 
+_MULTIPLE = {"multiple": True, "chips": True, "closable-chips": True, "clearable": True, "mobile-layout": False}
+
+
+def _account_rule_card(account: dict, libraries: list[dict] | None) -> dict:
+    key = json.dumps(account["value"], ensure_ascii=False)
+    rule = f"model.account_rules?.[{key}]"
+
+    def value_of(field: str) -> str:
+        fallback = "[]" if field == "libraries" else f"model.{field}"
+        return f"({rule}?.{field} ?? {fallback})"
+
+    def field(component: str, name: str, props: dict) -> dict:
+        # 两种渲染器共享字段定义。FormRender 通过事件写入嵌套键，Vue 使用 binding 定位字段。
+        new_value = "Array.isArray(value) ? value : []" if name == "libraries" else "value"
+        binding = {"account": account["value"], "field": name}
+        if name == "progress_percent":
+            binding["show"] = "progress"
+            props["v-show"] = f"{value_of('completion_mode')} === 'progress'"
+        return {
+            "component": component, "binding": binding,
+            "props": {
+                "mobile-layout": False, **props,
+                "model-value": "{{ " + value_of(name) + " }}",
+                "onUpdate:modelValue": (
+                    f"value => {{ model.account_rules ??= {{}}; "
+                    f"model.account_rules[{key}] = {{ ...{rule}, {name}: {new_value} }}; }}"
+                ),
+            },
+        }
+
+    library_hint = "留空表示此账号所在服务器的全部媒体库。"
+    if libraries is None:
+        library_hint = "暂时无法读取媒体库列表。已选媒体库可按 ID 移除。" + library_hint
+    library_select = field("VSelect", "libraries", {
+        "label": "适用媒体库", "items": libraries or [], **_MULTIPLE,
+        "hint": library_hint, "persistent-hint": True, "no-data-text": "没有可选媒体库",
+    })
+    completion_fields = _field_row(
+        field("VSelect", "completion_mode", {
+            "label": "播放完成条件",
+            "items": [
+                {"title": "Emby 标记为已看", "value": "watched"},
+                {"title": "达到指定播放进度", "value": "progress"},
+            ],
+        }),
+        field("VTextField", "progress_percent", {
+            "label": "最低播放进度（%）", "type": "number", "min": 1, "max": 100, "step": "any",
+            "hint": "停止播放时检查进度。Emby 已标记为已看的条目按 100% 计算。", "persistent-hint": True,
+        }),
+    )
+    limit_fields = _field_row(
+        field("VTextField", "required_plays", {
+            "label": "允许播放次数", "type": "number", "min": 1, "step": 1,
+            "hint": "同一部电影或同一集达到播放完成条件，计 1 次。", "persistent-hint": True,
+        }),
+        field("VTextField", "delay_minutes", {
+            "label": "屏蔽延迟（分钟）", "type": "number", "min": 0, "step": "any",
+            "hint": "用完允许次数后开始计时。填 0 立即屏蔽，延迟期间仍可播放。", "persistent-hint": True,
+        }),
+    )
+    return {
+        "component": "fieldset", "binding": {"show": "account", "account": account["value"]},
+        "props": {
+            "class": "border rounded-lg px-3 pb-4",
+            "v-show": f"Array.isArray(target) && target.includes({key})",
+        },
+        "content": [
+            {"component": "legend", "props": {"class": "px-1 text-subtitle-2 text-break"}, "text": account["title"]},
+            {"component": "div", "props": {"class": "d-flex flex-column ga-5 pt-3"},
+             "content": [library_select, completion_fields, limit_fields]},
+        ],
+    }
+
+
 def configuration_form(
     server_pages: dict[str, str], accounts: dict, unavailable: list[str], legacy_servers: list[str],
-    tag_for_user: Callable[[str], str],
+    tag_for_user: Callable[[str], str], *, libraries: dict[str, list[dict] | None] | None = None,
 ) -> tuple[list[dict], dict]:
     # FormRender 在当前表单模型上求值；服务器名和用户名一律作为 JSON 数据嵌入。
     options = json.dumps(list(accounts.values()), ensure_ascii=False)
@@ -186,7 +260,6 @@ def configuration_form(
             typeof value === 'string' && model.servers.includes(value.slice(0, value.lastIndexOf('|')))
         );
     }"""
-    multiple = {"multiple": True, "chips": True, "closable-chips": True, "clearable": True, "mobile-layout": False}
     tag_fields = [
         _tag_row(account, server_pages.get(account["server"], ""), tag_for_user)
         for account in accounts.values()
@@ -216,24 +289,24 @@ def configuration_form(
     }
     account_fields = _field_row(
         {
-            "component": "VSelect",
+            "component": "VSelect", "binding": {"field": "servers"},
             "props": {
                 "model-value": "{{ servers }}",
                 "onUpdate:modelValue": server_change,
                 "label": "Emby 服务器（可多选）",
                 "items": list(server_pages),
-                **multiple,
+                **_MULTIPLE,
             },
         },
         {
-            "component": "VSelect",
+            "component": "VSelect", "binding": {"field": "target", "options": list(accounts.values())},
             "props": {
                 "model": "target",
                 "label": "限制重播的账号（可多选）",
                 "items": user_items,
                 "disabled": "{{ !Array.isArray(servers) || !servers.length }}",
                 "no-data-text": "所选服务器没有可用账号",
-                **multiple,
+                **_MULTIPLE,
             },
         },
     )
@@ -246,56 +319,13 @@ def configuration_form(
             "text": "无法读取以下服务器的账号列表：" + "、".join(unavailable),
         })
 
-    completion_fields = _field_row(
-        {
-            "component": "VSelect",
-            "props": {
-                "model": "completion_mode",
-                "label": "播放完成条件",
-                "mobile-layout": False,
-                "items": [
-                    {"title": "Emby 标记为已看", "value": "watched"},
-                    {"title": "达到指定播放进度", "value": "progress"},
-                ],
-            },
-        },
-        {
-            "component": "VTextField",
-            "props": {
-                "model": "progress_percent", "label": "最低播放进度（%）", "type": "number", "mobile-layout": False,
-                "min": 1, "max": 100, "step": "any", "v-show": "completion_mode === 'progress'",
-                "hint": "停止播放时检查进度。Emby 已标记为已看的条目按 100% 计算。", "persistent-hint": True,
-            },
-        },
-    )
-    limit_fields = _field_row(
-        {
-            "component": "VTextField",
-            "props": {
-                "model": "required_plays", "label": "允许播放次数", "type": "number", "mobile-layout": False,
-                "min": 1, "step": 1, "hint": "每个账号单独计数。同一部电影或同一集达到播放完成条件，计 1 次。",
-                "persistent-hint": True,
-            },
-        },
-        {
-            "component": "VTextField",
-            "props": {
-                "model": "delay_minutes",
-                "label": "屏蔽延迟（分钟）",
-                "type": "number", "mobile-layout": False,
-                "min": 0,
-                "step": "any",
-                "hint": "用完允许次数后开始计时。填 0 立即屏蔽，延迟期间仍可播放。",
-                "persistent-hint": True,
-            },
-        },
-    )
     tag_guide = _setup_guide(
         "设置账号屏蔽标签",
         "点击对应账号屏蔽标签右侧的「复制」，再点击弹框中的「打开家长控制页面」，使用 Emby 管理员账号登录。",
         "在「标签限制模式」选择「屏蔽带有这些标签的项目」，粘贴该账号的屏蔽标签并保存。",
         "如果列表中找不到标签，可先在该账号已看完的电影或单集的「编辑元数据 → 标签」中添加。",
     )
+    tag_guide["binding"] = {"show": "targets"}
     tag_guide["props"]["v-show"] = "Array.isArray(target) && target.length > 0"
     webhook_guide = _setup_guide(
         "配置 Emby 播放通知（Webhook）",
@@ -308,13 +338,20 @@ def configuration_form(
         "component": "code", "props": {"class": "d-block mb-3 pa-2 bg-surface-variant rounded text-body-2"},
         "text": "/api/v1/webhook/?token=API_TOKEN&source=媒体服务器名",
     })
+    empty_rules = {
+        "component": "p", "binding": {"show": "noTargets"},
+        "props": {"class": "text-body-2", "v-show": "!Array.isArray(target) || !target.length"},
+        "text": "选择账号后，可分别设置播放规则和适用媒体库。",
+    }
+    library_options = libraries or {}
+    rule_cards = [_account_rule_card(a, library_options.get(a["server"])) for a in accounts.values()]
     fields = [
         switches,
         scope,
-        _section("播放规则", completion_fields, limit_fields),
+        _section("播放规则", empty_rules, *rule_cards),
         _section("Emby 端设置", tag_guide, webhook_guide, *tag_fields),
     ]
     return [{"component": "VForm", "props": {"class": "d-flex flex-column ga-5"}, "content": fields}], {
         "enabled": False, "servers": legacy_servers, "target": [], "delay_minutes": 0, "notify": False,
-        "completion_mode": "watched", "progress_percent": 90, "required_plays": 1,
+        "completion_mode": "watched", "progress_percent": 90, "required_plays": 1, "account_rules": {},
     }
