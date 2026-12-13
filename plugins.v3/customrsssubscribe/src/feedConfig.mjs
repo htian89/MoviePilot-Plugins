@@ -23,6 +23,19 @@ function notificationFlag(value, fallback) {
   return value
 }
 
+function notificationConfig(config) {
+  return {
+    notify: notificationFlag(config.notify, false),
+    daily_notify: notificationFlag(config.daily_notify, false),
+    daily_time: config.daily_time === undefined ? '10:00' : config.daily_time,
+  }
+}
+
+export function dailyTimeError(value) {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)
+    ? '' : '请输入 00:00 至 23:59 之间的时间（HH:mm）。'
+}
+
 const pauseThresholdError = '请输入 0 至 8388607 之间的数字（GiB），可填小数。'
 
 function pauseThreshold(value = 100) {
@@ -53,6 +66,7 @@ function readFeed(raw, index, legacyId) {
   if (typeof retry_count !== 'number' || typeof retry_interval_minutes !== 'number') throw new Error('重试设置格式有误。')
   return {
     id: id.trim(), name: text(name, '订阅名称'), url: text(url, 'RSS 地址'), enabled, proxy, notify: notificationFlag(raw.notify, true),
+    notify_failure: notificationFlag(raw.notify_failure, false),
     interval_minutes, max_new_per_refresh, pause_over_gib, auto_remove_hours, remove_missing_content, retry_count, retry_interval_minutes,
     whitelist: words(whitelist, '白名单', '\n'), blacklist: words(blacklist, '黑名单', '\n'),
     downloader: text(downloader, '下载器'), save_path: text(save_path, '保存目录'),
@@ -78,7 +92,7 @@ export function readConfig(model) {
       throw new Error(`第 ${index + 1} 条订阅：${error.message}`)
     }
   })
-  return { enabled: model.enabled === true, notify: notificationFlag(model.notify, false), feeds, ...historyConfig(model) }
+  return { enabled: model.enabled === true, ...notificationConfig(model), feeds, ...historyConfig(model) }
 }
 
 export function createFeed(downloader = '') {
@@ -187,11 +201,14 @@ export function feedErrors(feed) {
 }
 
 export function saveConfig(draft) {
+  const notifications = notificationConfig(draft)
+  const timeError = dailyTimeError(notifications.daily_time)
+  if (timeError) throw new Error(timeError)
   const feeds = draft.feeds.map((feed, index) => {
     const [error] = Object.values(feedErrors(feed))
     if (error) throw new Error(`第 ${index + 1} 条订阅：${error}`)
     return readFeed({ ...feed, interval_minutes: refreshPeriod(feed.interval_minutes),
       auto_remove_hours: Number(feed.auto_remove_hours), max_new_per_refresh: Number(feed.max_new_per_refresh), retry_count: Number(feed.retry_count), retry_interval_minutes: Number(feed.retry_interval_minutes) }, index)
   })
-  return { enabled: draft.enabled, notify: notificationFlag(draft.notify, false), feeds, ...historyConfig(draft) }
+  return { enabled: draft.enabled, ...notifications, feeds, ...historyConfig(draft) }
 }

@@ -38,6 +38,7 @@ class PluginTests(unittest.TestCase):
         modules={
             'app':module('app',__path__=[]),'app.plugins':module('app.plugins',_PluginBase=Base),
             'app.sdk':module('app.sdk',__path__=[]),
+            'app.sdk.config':module('app.sdk.config',settings=types.SimpleNamespace(TZ='Asia/Shanghai')),
             'app.sdk.network':module('app.sdk.network',RssHelper=lambda:None),
             'app.sdk.services':module('app.sdk.services',DownloaderHelper=lambda:types.SimpleNamespace(get_configs=lambda:{})),
             'app.sdk.logging':module('app.sdk.logging',logger=types.SimpleNamespace(info=lambda *a:None,error=lambda *a:None)),
@@ -509,8 +510,8 @@ class PluginTests(unittest.TestCase):
 
     def test_notification_switches_gate_new_and_failed_tasks_independently(self):
         first = dict(self.feeds[0], blacklist=['blocked'])
-        second = dict(self.feeds[1], notify=False)
-        third = dict(self.feeds[1], id='third', notify=True)
+        second = dict(self.feeds[1], notify=False, notify_failure=True)
+        third = dict(self.feeds[1], id='third', notify=True, notify_failure=True)
         self.plugin.post_message = Mock()
         def run(feed_id):
             self.plugin._fetch = lambda feed: [{'title':'Episode', 'link': 'https://site.test/' + feed_id},
@@ -551,8 +552,62 @@ class PluginTests(unittest.TestCase):
         self.assertIn('待确认', self.plugin.post_message.call_args.kwargs['title'])
         self.assertNotIn('arbitrary private', str(self.plugin.post_message.call_args))
 
+    def test_default_failure_switch_mutes_only_that_subscription(self):
+        self.plugin.post_message = Mock()
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [
+            dict(self.feeds[0], retry_count=0), dict(self.feeds[1], retry_count=0, notify_failure=True)]})
+        self.assertFalse(self.plugin._feeds[0]['notify_failure'])
+        self.plugin._fetch = lambda _: False
+        for feed in self.plugin._feeds:
+            for _ in range(3):
+                self.plugin.refresh_feed(feed['id'])
+        self.plugin.post_message.assert_called_once()
+        self.assertIn('订阅：B', self.plugin.post_message.call_args.kwargs['text'])
+        self.plugin._fetch = lambda _: [{'title': 'Rejected', 'link': 'https://example.test/rejected'}]
+        self.plugin._submit = Mock(side_effect=self.plugin_module.SubmissionRejected.known('拒绝'))
+        self.assertEqual(self.plugin.run('first')['results']['first']['failed'], 1)
+        self.plugin.post_message.assert_called_once()
+
+    def test_report_only_mode_keeps_downloads_off_and_uses_host_timezone(self):
+        from zoneinfo import ZoneInfo
+        config = {'daily_notify': True, 'feeds': self.feeds}
+        self.plugin.init_plugin(config)
+        self.assertTrue(self.plugin.get_state())
+        self.assertFalse(self.plugin.run('first')['success'])
+        self.plugin._fetch = Mock()
+        self.assertTrue(self.plugin.refresh_feed('first')['skipped'])
+        self.plugin.retry_pending()
+        self.plugin._fetch.assert_not_called()
+        report, = self.plugin.get_service()
+        self.assertEqual((report['trigger'], report['kwargs']['hour'], report['kwargs']['minute']), ('cron', 10, 0))
+        self.plugin.post_message = Mock()
+        with patch.object(self.plugin_module, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 15, 10, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+            report['func'](**report['func_kwargs'])
+            report['func'](**report['func_kwargs'])
+            clock.now.assert_called_with(ZoneInfo('Asia/Shanghai'))
+        self.plugin.post_message.assert_called_once()
+        message = self.plugin.post_message.call_args.kwargs
+        self.assertIn('日报', message['title'])
+        self.assertEqual(message['mtype'], 'Plugin')
+        self.plugin.init_plugin(dict(config, daily_time='17:45'))
+        job, = self.plugin.get_service()
+        self.assertEqual((job['kwargs']['hour'], job['kwargs']['minute']), (17, 45))
+        self.plugin.init_plugin(dict(config, enabled=True, daily_notify=False))
+        report['func'](**report['func_kwargs'])
+        self.plugin.post_message.assert_called_once()
+        self.assertNotIn(report['id'], [j['id'] for j in self.plugin.get_service()])
+
+    def test_daily_schedule_is_opt_in_and_ignores_invalid_time(self):
+        self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': self.feeds})
+        form = self.plugin.get_form()[1]
+        self.assertEqual((form['daily_notify'], form['daily_time']), (False, '10:00'))
+        jobs = self.plugin.get_service()
+        self.plugin.init_plugin({'enabled': True, 'daily_notify': True, 'daily_time': '24:90', 'feeds': self.feeds})
+        self.assertEqual([j['id'] for j in self.plugin.get_service()], [j['id'] for j in jobs])
+
     def test_notification_errors_do_not_change_attempts_or_retry_new_download(self):
-        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[self.feeds[0]]})
+        self.plugin.init_plugin({'enabled':True, 'notify':True, 'feeds':[dict(self.feeds[0], notify_failure=True)]})
         self.plugin.post_message = Mock(side_effect=OSError('channel failed'))
         self.plugin._fetch = lambda _: [{'title':'Example','link':'https://site.test/item'}]
         self.plugin._submit = Mock(side_effect=[self.plugin_module.SubmissionRejected.known('下载器明确拒绝'),
@@ -677,7 +732,7 @@ class PluginTests(unittest.TestCase):
         self.plugin.post_message.assert_not_called()
 
     def test_read_and_transfer_errors_notify_once_per_new_failure(self):
-        first = dict(self.feeds[0], retry_count=0)
+        first = dict(self.feeds[0], retry_count=0, notify_failure=True)
         self.plugin.init_plugin({'enabled': True, 'notify': True, 'feeds': [first]})
         self.plugin.post_message = Mock()
         self.plugin._fetch = lambda _: False

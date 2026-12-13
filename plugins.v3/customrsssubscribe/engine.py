@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 SKIPPED_READ = object()
 DEFAULT_RETRY_COUNT = 1
+DAILY_RETENTION_MINUTES = 35 * 24 * 60
 
 
 class SubmissionRejected(Exception):
@@ -184,6 +185,9 @@ def parse_feeds(value):
         notify = raw.get('notify', True)
         if type(notify) is not bool:
             raise ValueError('订阅通知开关必须为布尔值')
+        notify_failure = raw.get('notify_failure', False)
+        if type(notify_failure) is not bool:
+            raise ValueError('失败通知开关必须为布尔值')
         save_path = _string(raw.get('save_path', ''), '下载路径')
         if save_path and not PurePosixPath(save_path).is_absolute():
             raise ValueError('下载路径必须是绝对路径')
@@ -193,6 +197,7 @@ def parse_feeds(value):
             'url': url,
             'enabled': enabled,
             'notify': notify,
+            'notify_failure': notify_failure,
             'interval_minutes': interval,
             'retry_count': retry_count,
             'auto_remove_hours': retention,
@@ -213,6 +218,17 @@ def parse_feeds(value):
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def record_daily_counts(db, now, feed_id, feed_name, *, refresh_ok=0, refresh_failed=0, downloaded=0, removed=0):
+    """Record confirmed outcomes in the caller's transaction, independent of download history."""
+    minute = int(datetime.fromisoformat(now).timestamp() // 60)
+    db.execute("""INSERT INTO rss_daily_counts(minute,feed_id,feed_name,refresh_ok,refresh_failed,downloaded,removed)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(minute,feed_id) DO UPDATE SET feed_name=excluded.feed_name,
+        refresh_ok=refresh_ok+excluded.refresh_ok,refresh_failed=refresh_failed+excluded.refresh_failed,
+        downloaded=downloaded+excluded.downloaded,removed=removed+excluded.removed""",
+               (minute, feed_id, feed_name, refresh_ok, refresh_failed, downloaded, removed))
+    db.execute('DELETE FROM rss_daily_counts WHERE minute < ?', (minute - DAILY_RETENTION_MINUTES,))
 
 
 def _digest(value):
@@ -499,6 +515,13 @@ class HistoryStore:
                 detail_key TEXT PRIMARY KEY, download_id INTEGER NOT NULL
             )''')
             connection.execute('CREATE INDEX IF NOT EXISTS ix_rss_detail_owner ON rss_detail_ids(download_id)')
+
+            connection.execute("""CREATE TABLE IF NOT EXISTS rss_daily_counts (
+                minute INTEGER NOT NULL, feed_id TEXT NOT NULL, feed_name TEXT NOT NULL,
+                refresh_ok INTEGER NOT NULL DEFAULT 0, refresh_failed INTEGER NOT NULL DEFAULT 0,
+                downloaded INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(minute,feed_id)
+            )""")
 
             connection.execute("""CREATE TABLE IF NOT EXISTS rss_reads (
                 feed_id TEXT NOT NULL, source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -982,6 +1005,8 @@ class HistoryStore:
             from_disabled_feed=excluded.from_disabled_feed""",
                    (identifier, now, started_at, added_at, client_type, receipt.service_key if receipt else None,
                     reason, pending, from_disabled_feed))
+        feed_id, feed_name = db.execute('SELECT feed_id,feed_name FROM downloads WHERE id=?', (identifier,)).fetchone()
+        record_daily_counts(db, now, feed_id, feed_name, downloaded=1)
         return reason
 
     def finish(self, identifier, downloader, torrent_hash, *, added_at=None, client_type=None, submitted=True,
@@ -1151,7 +1176,7 @@ class HistoryStore:
     @staticmethod
     def _removal_record(db, record_id, generation, *, require_task=True):
         record = db.execute("""SELECT d.id,d.kind,d.url_hash,d.torrent_hash,d.downloader,d.task_name,
-            d.task_generation,d.task_removed_at,d.replay_guard,s.submitted_at,
+            d.task_generation,d.task_removed_at,d.replay_guard,d.feed_id,d.feed_name,s.submitted_at,
             (s.client_type IS NOT NULL AND s.added_at IS NULL) AS unconfirmed,
             coalesce(s.added_at,d.expiry_added_at,m.added_at) AS added_at,
             coalesce(s.client_type,d.expiry_client_type,m.client_type) AS client_type,s.service_key,
@@ -1244,6 +1269,8 @@ class HistoryStore:
                 _, related = self._related_history(db, record)
                 if any(row['kind'] == 'download' and row['id'] not in held for row in related):
                     raise HistoryBusy('关联记录已发生变化，请刷新后核对下载器和历史。')
+                if status == 'removed':
+                    record_daily_counts(db, _now(), record['feed_id'], record['feed_name'], removed=1)
                 return self._forget(db, digest, related, held, selected=record if selected_only else None), status
 
     def add_favorite(self, record_id, feeds=()):

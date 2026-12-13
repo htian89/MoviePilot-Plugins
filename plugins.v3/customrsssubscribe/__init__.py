@@ -1,16 +1,20 @@
 """Independent RSS download schedules with persistent, queryable deduplication."""
 import re
 import sqlite3
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, HTTPException
 from app.api.dependencies.auth import get_current_active_superuser
 from app.plugins import _PluginBase
 from app.schemas.types import MessageType
+from app.sdk.config import settings
 from app.sdk.logging import logger
 from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
 
+from .daily_report import DailyReport, parse_report_time
 from .downloader import DownloaderAdapter
 from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, parse_feeds
 from .favorite_cache import FavoriteCache
@@ -25,7 +29,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = 'RSS 收割机'
     plugin_desc = '多源订阅自动巡逻，喜欢的资源一网打尽。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png'
-    plugin_version = '1.15.3'
+    plugin_version = '1.16.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -37,6 +41,8 @@ class CustomRssSubscribe(_PluginBase):
         config = config if isinstance(config, dict) else {}
         self._enabled = config.get('enabled') is True
         self._notify_enabled = config.get('notify') is True
+        self._daily_time = None
+        self._daily_report = None
         self._feeds = []
         self._store = None
         self._engine = None
@@ -63,6 +69,14 @@ class CustomRssSubscribe(_PluginBase):
         except (ValueError, TypeError):
             self._error = '订阅配置无效，请检查订阅设置。自动下载已暂停。'
             self._enabled = False
+        if config.get('daily_notify') is True and not self._error:
+            try:
+                self._daily_time = parse_report_time(config.get('daily_time', '10:00'))
+                self._daily_report = DailyReport(self._store)
+            except ValueError:
+                logger.error(f'{self.plugin_name}：日报时间无效，请按 HH:mm 设置并保存')
+            except (OSError, sqlite3.Error):
+                logger.error(f'{self.plugin_name}：无法初始化日报，请检查插件数据目录')
         generation = self._generation
 
         notifications = SwarmNotifications() if self._notify_enabled else None
@@ -70,6 +84,8 @@ class CustomRssSubscribe(_PluginBase):
 
         def on_event(feed, action, title, detail, downloader, *, record_id=None):
             if not (notifications and self._current(generation) and feed['notify']):
+                return
+            if action in ('RSS 读取失败', '下载提交失败', '提交结果待确认', '下载任务出错') and not feed['notify_failure']:
                 return
 
             def send(stats):
@@ -174,15 +190,26 @@ class CustomRssSubscribe(_PluginBase):
         except (ValueError, TypeError):
             return default
 
+    def _downloads_enabled(self):
+        return bool(getattr(self, '_enabled', False) and not getattr(self, '_stopped', True) and self._feeds)
+
     def get_state(self):
-        return bool(getattr(self, '_enabled', False) and not getattr(self, '_stopped', True)
-                    and self._feeds)
+        return self._downloads_enabled() or (not getattr(self, '_stopped', True)
+                                             and getattr(self, '_daily_report', None) is not None)
 
     def get_service(self):
         if not self.get_state():
             return []
         generation = self._generation
         jobs = []
+        if self._daily_report is not None:
+            jobs.append({'id': 'CustomRssSubscribeDailyReport', 'name': f'{self.plugin_name}：订阅日报',
+                         'trigger': 'cron', 'func': self.send_daily_report, 'func_kwargs': {'generation': generation},
+                         'kwargs': {'hour': self._daily_time.hour, 'minute': self._daily_time.minute,
+                                    'max_instances': 1, 'coalesce': True,
+                                    'misfire_grace_time': 3600}})
+        if not self._downloads_enabled():
+            return jobs
         for feed in self._feeds:
             if not feed['enabled']:
                 continue
@@ -199,16 +226,38 @@ class CustomRssSubscribe(_PluginBase):
                          'trigger': trigger, 'func': self.refresh_feed,
                          'func_kwargs': {'feed_id': feed['id'], 'generation': generation},
                          'kwargs': {**timing, 'max_instances': 1, 'coalesce': True}})
-        if not jobs and not any(f['pause_over_gib'] for f in self._feeds):
-            return []
-        maintenance = '重试与下载任务检查' if jobs else '手动下载任务大小检查'
+        scheduled_reads = any(f['enabled'] for f in self._feeds)
+        if not scheduled_reads and not any(f['pause_over_gib'] for f in self._feeds):
+            return jobs
+        maintenance = '重试与下载任务检查' if scheduled_reads else '手动下载任务大小检查'
         jobs.append({'id': 'CustomRssSubscribeRetryPending', 'name': f'{self.plugin_name}：{maintenance}',
                      'trigger': 'interval', 'func': self.retry_pending, 'func_kwargs': {'generation': generation},
                      'kwargs': {'minutes': 1, 'max_instances': 1, 'coalesce': True}})
         return jobs
 
+    def send_daily_report(self, generation=None):
+        generation = self._generation if generation is None else generation
+        report = self._daily_report
+
+        def current():
+            return not self._stopped and generation == self._generation and report is self._daily_report
+
+        if report is None or not current():
+            return
+
+        def post(title, text):
+            if not current():
+                raise RuntimeError('日报设置已变更')
+            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+
+        try:
+            report.send(self._feeds, datetime.now(ZoneInfo(settings.TZ)), self._daily_time.strftime('%H:%M'), post)
+        except Exception:
+            if current():
+                logger.error(f'{self.plugin_name}：日报发送未完成，请检查插件数据目录和 MoviePilot 插件消息渠道')
+
     def _current(self, generation):
-        return generation == self._generation and self.get_state()
+        return generation == self._generation and self._downloads_enabled()
 
     @staticmethod
     def _fetch(feed):
@@ -263,7 +312,7 @@ class CustomRssSubscribe(_PluginBase):
 
     def _submit(self, feed, item, url, generation=None):
         def ensure_current():
-            if (not self.get_state() or feed not in self._feeds
+            if (not self._downloads_enabled() or feed not in self._feeds
                     or (generation is not None and generation != self._generation)):
                 raise SubmissionRejected.known('任务已停止或RSS配置已变更，未提交下载请求')
 
@@ -620,7 +669,8 @@ class CustomRssSubscribe(_PluginBase):
             options = []
         # MoviePilot 将已保存的配置合并到 model。下载器只提供名称和类型。
         return [], {
-            'enabled': False, 'notify': False, 'feeds': [], 'downloader_options': options,
+            'enabled': False, 'notify': False, 'daily_notify': False, 'daily_time': '10:00',
+            'feeds': [], 'downloader_options': options,
             'legacy_feed_ids': [feed['id'] for feed in self._feeds],
             'form_error': self._error,
         }

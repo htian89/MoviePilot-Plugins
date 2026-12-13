@@ -1,6 +1,6 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
-import { createFeed, feedErrors, feedHostname, feedTags, readConfig, refreshLabel, runFeedback, saveConfig } from './feedConfig.mjs'
+import { createFeed, dailyTimeError, feedErrors, feedHostname, feedTags, readConfig, refreshLabel, runFeedback, saveConfig } from './feedConfig.mjs'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps({
@@ -47,6 +47,7 @@ const activeCount = computed(() => draft.value?.feeds.filter(feed => feed.enable
 const canRebuild = computed(() => props.initialConfig && Object.hasOwn(props.initialConfig, 'feeds'))
 const errors = computed(() => attemptedSave.value && draft.value
   ? new Map(draft.value.feeds.map(feed => [feed.id, feedErrors(feed)])) : new Map())
+const timeError = computed(() => attemptedSave.value && draft.value ? dailyTimeError(draft.value.daily_time) : '')
 const field = { variant: 'outlined', density: 'comfortable', hideDetails: 'auto', mobileLayout: false }
 
 const savedConfig = computed(() => original.value ? JSON.parse(original.value) : null)
@@ -189,6 +190,10 @@ function addFeed() {
 function save() {
   if (!draft.value) return
   attemptedSave.value = true
+  if (timeError.value) {
+    focusField('daily_time')
+    return
+  }
   for (const feed of draft.value.feeds) {
     const [invalid] = Object.keys(feedErrors(feed))
     if (invalid) {
@@ -227,7 +232,8 @@ function confirmAction() {
     nextTick(() => root.value?.querySelector('.add-feed')?.focus())
   }
   if (choice.action === 'rebuild') {
-    draft.value = readConfig({ ...props.initialConfig, enabled: false, notify: props.initialConfig.notify === true, feeds: [] })
+    draft.value = readConfig({ ...props.initialConfig, enabled: false, notify: props.initialConfig.notify === true,
+      daily_notify: props.initialConfig.daily_notify === true, feeds: [] })
     original.value = ''
     loadError.value = ''
     formWarning.value = ''
@@ -268,10 +274,19 @@ function backupOriginal() {
       </div>
       <div class="master-switch">
         <div>
-          <h3><label :for="`${prefix}-notify`">订阅通知</label></h3>
-          <p :id="`${prefix}-notify-hint`">开启后，MoviePilot 会为勾选「此订阅发送通知」的订阅推送新下载和失败消息。</p>
+          <h3><label :for="`${prefix}-notify`">即时通知</label></h3>
+          <p :id="`${prefix}-notify-hint`">为开启即时通知的订阅推送新增下载和整批暂缓提醒。</p>
         </div>
         <VSwitch v-model="draft.notify" :id="`${prefix}-notify`" :aria-describedby="`${prefix}-notify-hint`" color="primary" density="compact" hide-details inset />
+      </div>
+      <div class="master-switch daily-settings">
+        <div>
+          <h3><label :for="`${prefix}-daily`">每日订阅报告</label></h3>
+          <p :id="`${prefix}-daily-hint`">每日汇总各订阅的刷新、下载和任务删除次数。关闭即时通知也可收到日报。</p>
+        </div>
+        <VSwitch v-model="draft.daily_notify" :id="`${prefix}-daily`" :aria-describedby="`${prefix}-daily-hint`" color="primary" density="compact" hide-details inset />
+        <VTextField v-model="draft.daily_time" v-bind="field" label="每日发送时间（MoviePilot 时区）" type="time" step="60"
+          required data-field="daily_time" :aria-invalid="Boolean(timeError)" :error-messages="timeError" />
       </div>
 
       <section class="subscriptions" :aria-labelledby="`${prefix}-feeds`">
@@ -343,7 +358,14 @@ function backupOriginal() {
               <div class="feed-switches">
                 <VSwitch v-model="feed.enabled" label="启用此订阅" color="primary" density="compact" :mobile-layout="false" hide-details inset />
                 <VSwitch v-model="feed.proxy" label="使用系统代理" color="primary" density="compact" :mobile-layout="false" hide-details inset />
-                <VSwitch v-model="feed.notify" label="此订阅发送通知" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>订阅通知</legend>
+              <p :id="`${prefix}-failure-hint`" class="section-hint">全局和此订阅的即时通知均开启时，可额外推送 RSS 读取失败、下载提交失败或待确认、下载器任务报错。</p>
+              <div class="feed-switches">
+                <VSwitch v-model="feed.notify" label="此订阅发送即时通知" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+                <VSwitch v-model="feed.notify_failure" label="包含失败通知" :aria-describedby="`${prefix}-failure-hint`" color="primary" density="compact" :mobile-layout="false" hide-details inset />
               </div>
             </fieldset>
             <fieldset>
@@ -372,7 +394,7 @@ function backupOriginal() {
               </div>
               <div class="fields">
                 <VTextField v-model="feed.max_new_per_refresh" v-bind="field" label="单次新增上限" type="number" min="0" max="10000" step="1"
-                  suffix="条" hint="超过上限时整批暂缓，开启订阅通知可收到提醒。填 0 表示不限。" persistent-hint
+                  suffix="条" hint="超过上限时整批暂缓，开启即时通知可收到提醒。填 0 表示不限。" persistent-hint
                   data-field="max_new_per_refresh" :error-messages="errors.get(feed.id)?.max_new_per_refresh" />
                 <VTextField v-model="feed.auto_remove_hours" v-bind="field" label="下载完成后自动删种" type="number" min="0" max="87600" step="1"
                   suffix="小时" hint="填 0 关闭。仅处理开启后由本订阅新建的任务，到期保留文件和下载历史。" persistent-hint
@@ -441,6 +463,8 @@ function backupOriginal() {
 .master-switch h3, .list-heading h3 { font-size: 1rem; }
 .master-switch p, .empty-list p, .section-hint, .confirm-card p { color: var(--muted); font-size: .86rem; line-height: 1.65; }
 .master-switch p { margin-top: .2rem; }
+.master-switch.daily-settings { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.daily-settings [data-field="daily_time"] { grid-column: 1 / -1; width: min(100%, 19rem); min-width: 0; }
 .subscriptions { display: grid; gap: .6rem; min-width: 0; }
 .list-heading { justify-content: space-between; gap: .6rem; margin-bottom: .2rem; }
 .list-heading-text { flex-wrap: wrap; gap: .5rem; }

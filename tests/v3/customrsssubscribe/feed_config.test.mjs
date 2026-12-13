@@ -32,8 +32,9 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     const draft = readConfig(model)
     const saved = saveConfig(draft)
     assert.deepEqual(saved, {
-      enabled: true, notify: false, history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
-      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, interval_minutes: 5,
+      enabled: true, notify: false, daily_notify: false, daily_time: '10:00',
+      history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
+      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, notify_failure: false, interval_minutes: 5,
         retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, pause_over_gib: 100, auto_remove_hours: 0, remove_missing_content: false, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
@@ -50,7 +51,9 @@ test('master notification switch preserves independent preferences of existing a
   draft.feeds.push(added)
   assert.equal(draft.notify, false)
   assert.deepEqual(draft.feeds.map(feed => feed.notify), [true, true])
+  assert.deepEqual(draft.feeds.map(feed => feed.notify_failure), [false, false])
   draft.feeds[0].notify = false
+  draft.feeds[0].notify_failure = true
   for (const master of [false, true, false]) {
     draft.notify = master
     const saved = saveConfig(draft)
@@ -59,15 +62,39 @@ test('master notification switch preserves independent preferences of existing a
     draft = readConfig(saved)
     assert.equal(draft.notify, master)
     assert.deepEqual(draft.feeds.map(feed => feed.notify), [false, true])
+    assert.deepEqual(draft.feeds.map(feed => feed.notify_failure), [true, false])
+  }
+})
+
+test('daily schedule round-trips independently of instant notification preferences', () => {
+  let draft = readConfig({ feeds: [{ ...legacyFeed, id: 'existing', notify: false }] })
+  for (const [notify, daily_notify, daily_time] of [[false, true, '00:00'], [true, true, '12:05'], [true, false, '23:59']]) {
+    Object.assign(draft, { notify, daily_notify, daily_time })
+    draft = readConfig(saveConfig(draft))
+    assert.deepEqual([draft.notify, draft.daily_notify, draft.daily_time], [notify, daily_notify, daily_time])
+    assert.equal(draft.feeds[0].notify, false)
+  }
+})
+
+test('invalid daily times can be corrected without rebuilding any subscriptions', () => {
+  for (const value of ['', '9:00', '10:5', '24:00', '10:60', '10:00:00', ' 10:00', null, 1000]) {
+    const draft = readConfig({ daily_time: value, feeds: [{ ...legacyFeed, id: 'existing' }] })
+    assert.throws(() => saveConfig(draft), /HH:mm/)
+    draft.daily_time = '09:00'
+    assert.equal(saveConfig(draft).feeds[0].id, 'existing')
   }
 })
 
 test('malformed notification flags are rejected at each level on read and save', () => {
   for (const value of ['false', 0, null]) {
     for (const convert of [readConfig, saveConfig]) {
-      assert.throws(() => convert({ notify: value, feeds: [] }), /通知/)
-      const feed = { ...readConfig({ feeds: [{ ...legacyFeed, id: 'a' }] }).feeds[0], notify: value }
-      assert.throws(() => convert({ feeds: [feed] }), /通知/)
+      for (const key of ['notify', 'daily_notify']) {
+        assert.throws(() => convert({ [key]: value, feeds: [] }), /通知/)
+      }
+      for (const key of ['notify', 'notify_failure']) {
+        const feed = { ...readConfig({ feeds: [{ ...legacyFeed, id: 'a' }] }).feeds[0], [key]: value }
+        assert.throws(() => convert({ feeds: [feed] }), /通知/)
+      }
     }
   }
 })

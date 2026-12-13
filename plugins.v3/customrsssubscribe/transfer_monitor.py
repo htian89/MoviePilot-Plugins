@@ -5,7 +5,7 @@ from threading import Lock
 import re
 import time
 
-from .engine import HistoryBusy, _digest, _now, _retry_time, _rss_number
+from .engine import HistoryBusy, _digest, _now, _retry_time, _rss_number, record_daily_counts
 
 
 class TransferMonitor:
@@ -236,9 +236,11 @@ class TransferMonitor:
                 if removed:
                     with self.store._connection() as db, db:
                         db.execute('BEGIN IMMEDIATE')
+                        removed_at = _now()
                         db.execute('DELETE FROM missing_downloads WHERE download_id=?', (identifier,))
                         db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,
-                            updated_at=:now,task_removed_at=:now WHERE id=:id""", {'now': _now(), 'id': identifier})
+                            updated_at=:now,task_removed_at=:now WHERE id=:id""", {'now': removed_at, 'id': identifier})
+                        record_daily_counts(db, removed_at, feed['id'], feed['name'], removed=1)
                         db.execute('INSERT OR IGNORE INTO completed_transfers(download_id) VALUES(?)', (identifier,))
                         self._clear_issue(db, row)
                     self.log(feed, '下载内容已删除，已移除下载任务', record_id=identifier)
@@ -338,11 +340,13 @@ class TransferMonitor:
                 message = '原下载任务已移除或身份已变更，已结束自动删种跟踪'
             with self.store._connection() as db, db:
                 db.execute('BEGIN IMMEDIATE')
+                now = _now()
                 db.execute('DELETE FROM missing_downloads WHERE download_id=?', (row['id'],))
                 db.execute("""UPDATE downloads SET expiry_added_at=NULL,expiry_client_type=NULL,
                     updated_at=:now,task_removed_at=CASE WHEN :removed THEN :now ELSE task_removed_at END
-                    WHERE id=:id""", {'now': _now(), 'removed': state == 'due', 'id': row['id']})
-
+                    WHERE id=:id""", {'now': now, 'removed': state == 'due', 'id': row['id']})
+                if state == 'due':
+                    record_daily_counts(db, now, feed['id'], feed['name'], removed=1)
                 self._clear_issue(db, row)
                 db.execute('INSERT OR IGNORE INTO completed_transfers(download_id) VALUES(?)', (row['id'],))
             self.log(feed, message, record_id=row['id'])

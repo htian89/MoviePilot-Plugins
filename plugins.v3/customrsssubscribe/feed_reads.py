@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from .engine import SKIPPED_READ, _digest, _now, _retry_time
+from .engine import SKIPPED_READ, _digest, _now, _retry_time, record_daily_counts
 
 
 class FeedReads:
@@ -96,6 +96,8 @@ class FeedReads:
             db.execute("""UPDATE rss_reads SET attempts=?,failed_at=?,next_retry_at=?,failure_streak=?,
                 token=NULL,lease_until=NULL WHERE feed_id=? AND source=?""",
                        (attempt if message else 0, now if message else None, due, streak, *key))
+            record_daily_counts(db, now, feed['id'], feed['name'], refresh_ok=int(not message),
+                                refresh_failed=int(bool(message)))
         if message:
             schedule = f'下次重试 {due}' if due else ('等待订阅的下次定时刷新' if state['enabled'] else '订阅已停用，可手动再次执行')
             self.log(feed, f'RSS 读取连续失败 {streak} 次。{message}。{schedule}', error=True)
