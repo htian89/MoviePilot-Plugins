@@ -360,9 +360,8 @@ function backupOriginal() {
               <div class="feed-switches">
                 <VSwitch v-model="feed.enabled" label="启用此订阅" color="primary" density="compact" :mobile-layout="false" hide-details inset />
                 <VSwitch v-model="feed.proxy" label="使用系统代理" color="primary" density="compact" :mobile-layout="false" hide-details inset />
-                <VSwitch v-model="feed.use_site_ua" label="使用站点 UA" :aria-describedby="`${prefix}-ua-hint`" color="primary" density="compact" :mobile-layout="false" hide-details inset />
+                <VSwitch v-model="feed.use_site_ua" label="使用站点 UA" color="primary" density="compact" :mobile-layout="false" hide-details inset />
               </div>
-              <p :id="`${prefix}-ua-hint`" class="section-hint">开启后，RSS 读取超时延长至 60 秒，并使用站点管理中同源站点的浏览器标识。未匹配到时使用默认标识。</p>
             </fieldset>
             <fieldset>
               <legend>订阅通知</legend>

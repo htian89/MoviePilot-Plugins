@@ -29,7 +29,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = 'RSS 收割机'
     plugin_desc = '多源订阅自动巡逻，喜欢的资源一网打尽。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png'
-    plugin_version = '1.17.0'
+    plugin_version = '1.17.1'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
