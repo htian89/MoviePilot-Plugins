@@ -34,7 +34,7 @@ for (const feeds of [[legacyFeed], JSON.stringify([legacyFeed])]) {
     assert.deepEqual(saved, {
       enabled: true, notify: false, daily_notify: false, daily_time: '10:00',
       history_search: '', history_status: '', history_feed_id: '', history_page: 4, history_page_size: 50,
-      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, notify: true, notify_failure: false, interval_minutes: 5,
+      feeds: [{ ...legacyFeed, id: 'old-id', name: 'RSS 1', enabled: true, proxy: false, use_site_ua: false, notify: true, notify_failure: false, interval_minutes: 5,
         retry_count: 1, retry_interval_minutes: 10, max_new_per_refresh: 0, pause_over_gib: 100, auto_remove_hours: 0, remove_missing_content: false, whitelist: ['A', '含\n换行'], blacklist: ['CAM', 'TS'], tags: 'rss,电影', category: '' }],
     })
     draft.feeds[0].url = 'https://updated.example.org/rss'
@@ -283,5 +283,17 @@ test('missing-content cleanup is opt-in per subscription', () => {
   assert.deepEqual(saveConfig(draft).feeds.map(f => f.remove_missing_content), [false, true])
   assert.equal(createFeed().remove_missing_content, false)
   draft.feeds[0].remove_missing_content = 'false'
+  assert.throws(() => saveConfig(draft))
+})
+
+test('site UA is opt-in per feed and persists independently of the proxy', () => {
+  const draft = readConfig({ feeds: [{ ...legacyFeed, id: 'old' }] })
+  assert.equal(draft.feeds[0].use_site_ua, false)
+  assert.equal(createFeed().use_site_ua, false)
+  draft.feeds[0].use_site_ua = true
+  const saved = readConfig(saveConfig(draft)).feeds[0]
+  assert.equal(saved.use_site_ua, true)
+  assert.equal(saved.proxy, false)
+  draft.feeds[0].use_site_ua = 'false'
   assert.throws(() => saveConfig(draft))
 })

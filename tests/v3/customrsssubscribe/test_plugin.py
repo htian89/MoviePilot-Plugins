@@ -41,7 +41,7 @@ class PluginTests(unittest.TestCase):
             'app.sdk.config':module('app.sdk.config',settings=types.SimpleNamespace(TZ='Asia/Shanghai')),
             'app.sdk.network':module('app.sdk.network',RssHelper=lambda:None),
             'app.sdk.services':module('app.sdk.services',DownloaderHelper=lambda:types.SimpleNamespace(get_configs=lambda:{})),
-            'app.sdk.logging':module('app.sdk.logging',logger=types.SimpleNamespace(info=lambda *a:None,error=lambda *a:None)),
+            'app.sdk.logging':module('app.sdk.logging',logger=types.SimpleNamespace(info=lambda *a:None,error=lambda *a:None,warning=lambda *a:None)),
             'app.schemas':module('app.schemas',__path__=[]),
             'app.schemas.types':module('app.schemas.types',MessageType=types.SimpleNamespace(Plugin='Plugin')),
             'app.api':module('app.api',__path__=[]),'app.api.dependencies':module('app.api.dependencies',__path__=[]),
@@ -891,6 +891,39 @@ class PluginTests(unittest.TestCase):
             self.assertIn(event, output)
         for secret in ('private', 'site.test', 'example.test', 'Authorization', 'Cookie:'):
             self.assertNotIn(secret, output)
+
+    def test_site_ua_is_optional_and_applies_to_saved_and_preview_reads(self):
+        feed = dict(self.feeds[0], use_site_ua=True, proxy=True)
+        sites = Mock()
+        sites.list.return_value = [
+            types.SimpleNamespace(url='https://sub.example.test/', ua='other'),
+            types.SimpleNamespace(url='https://example.test:8080/', ua='other'),
+            types.SimpleNamespace(url='https://EXAMPLE.test:443/', ua='Browser/1', cookie='private'),
+        ]
+        self.enterContext(patch.dict(sys.modules, {
+            'app.db.oper.site': types.SimpleNamespace(SiteOper=lambda: sites),
+            'app.domain.site': types.SimpleNamespace(is_valid_http_header_value=lambda ua: ua.isprintable()),
+        }))
+        parse = self.enterContext(patch.object(self.plugin_module, 'RssHelper')).return_value.parse
+        parse.return_value = []
+        self.plugin.init_plugin({'enabled': True, 'feeds': [feed, self.feeds[1]]})
+        self.plugin.refresh_feed('second')
+        parse.assert_called_once_with(self.feeds[1]['url'], proxy=False)
+        sites.list.assert_not_called()
+        self.plugin.run('first')
+        parse.assert_called_with(feed['url'], proxy=True, timeout=60, ua='Browser/1')
+        self.plugin.preview(feed)
+        parse.assert_called_with(feed['url'], proxy=True, timeout=60, ua='Browser/1')
+        sites.list.return_value[-1].ua = 'invalid\nheader'
+        self.plugin.refresh_feed('first')
+        parse.assert_called_with(feed['url'], proxy=True, timeout=60)
+        sites.list.side_effect = OSError()
+        self.plugin.preview(feed)
+        parse.assert_called_with(feed['url'], proxy=True, timeout=60)
+        with self.assertRaises(self.http_error):
+            self.plugin.preview(dict(feed, use_site_ua='false'))
+        with self.assertRaises(ValueError):
+            self.plugin_module.parse_feeds([dict(feed, use_site_ua=1)])
 
     def test_host_rss_error_is_reported_as_fetch_failure(self):
         self.plugin.init_plugin({'enabled': True, 'feeds': self.feeds})

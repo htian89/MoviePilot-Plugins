@@ -12,8 +12,11 @@ def preview_source(payload):
     proxy = payload.get('proxy', False)
     if not isinstance(proxy, bool):
         raise ValueError('代理设置无效')
+    use_site_ua = payload.get('use_site_ua', False)
+    if not isinstance(use_site_ua, bool):
+        raise ValueError('使用站点 UA 开关无效')
     return {
-        'url': url, 'proxy': proxy,
+        'url': url, 'proxy': proxy, 'use_site_ua': use_site_ua,
         'whitelist': _words(payload.get('whitelist', []), '包含词'),
         'blacklist': _words(payload.get('blacklist', []), '排除词'),
     }

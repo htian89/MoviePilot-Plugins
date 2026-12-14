@@ -182,6 +182,9 @@ def parse_feeds(value):
         enabled, proxy = raw.get('enabled', True), raw.get('proxy', False)
         if type(enabled) is not bool or type(proxy) is not bool:
             raise ValueError('enabled 和 proxy 必须为布尔值')
+        use_site_ua = raw.get('use_site_ua', False)
+        if type(use_site_ua) is not bool:
+            raise ValueError('使用站点 UA 开关必须为布尔值')
         notify = raw.get('notify', True)
         if type(notify) is not bool:
             raise ValueError('订阅通知开关必须为布尔值')
@@ -212,6 +215,7 @@ def parse_feeds(value):
             'tags': ','.join(_words(raw['tags'], '标签', ',')) if raw.get('tags') is not None else None,
             'category': _string(raw.get('category', ''), '分类'),
             'proxy': proxy,
+            'use_site_ua': use_site_ua,
         })
     return result
 

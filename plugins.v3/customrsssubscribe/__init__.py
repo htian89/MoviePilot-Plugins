@@ -16,7 +16,7 @@ from app.sdk.services import DownloaderHelper
 
 from .daily_report import DailyReport, parse_report_time
 from .downloader import DownloaderAdapter
-from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, parse_feeds
+from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, _web_origin, parse_feeds
 from .favorite_cache import FavoriteCache
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
@@ -29,7 +29,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = 'RSS 收割机'
     plugin_desc = '多源订阅自动巡逻，喜欢的资源一网打尽。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png'
-    plugin_version = '1.16.1'
+    plugin_version = '1.17.0'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -260,8 +260,31 @@ class CustomRssSubscribe(_PluginBase):
         return generation == self._generation and self._downloads_enabled()
 
     @staticmethod
-    def _fetch(feed):
-        return RssHelper().parse(feed['url'], proxy=feed.get('proxy', False))
+    def _site_user_agent(url):
+        origin = _web_origin(url)
+        if not origin:
+            return None
+        try:
+            from app.db.oper.site import SiteOper
+            from app.domain.site import is_valid_http_header_value
+
+            # The stored domain may be the parent domain of the configured site URL.
+            for site in SiteOper().list():
+                if _web_origin(site.url) == origin and site.ua and is_valid_http_header_value(site.ua):
+                    return site.ua
+        except Exception:
+            logger.warning('读取站点 UA 失败，本次使用默认浏览器标识')
+        return None
+
+    @classmethod
+    def _fetch(cls, feed):
+        options = {'proxy': feed.get('proxy', False)}
+        if feed.get('use_site_ua'):
+            options['timeout'] = 60
+            ua = cls._site_user_agent(feed['url'])
+            if ua:
+                options['ua'] = ua
+        return RssHelper().parse(feed['url'], **options)
 
     def _read(self, feed, generation, **read_options):
         reads = self._reads
