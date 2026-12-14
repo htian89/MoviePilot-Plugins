@@ -33,9 +33,10 @@ def _feed_label(name, position):
     return ' '.join(name.split())[:100]
 
 
-def _metrics(ok, failed, downloaded, removed):
-    return (f'刷新次数 {ok + failed}，刷新成功 {ok}，刷新失败 {failed}，'
-            f'新增下载 {downloaded}，移除任务 {removed}')
+def _status_icon(ok, failed):
+    if not failed:
+        return '🟢' if ok else '⚪'
+    return '🟡' if ok else '🔴'
 
 
 def _render(feeds, rows, start, end, zone, first, truncated):
@@ -46,19 +47,28 @@ def _render(feeds, rows, start, end, zone, first, truncated):
         names.setdefault(row['feed_id'], (row['feed_name'], '（已删除订阅）'))
         counts[row['feed_id']] = (row['ok'], row['failed'], row['downloaded'], row['removed'])
 
-    def local(minute):
-        return datetime.fromtimestamp(minute * 60, zone).strftime('%Y-%m-%d %H:%M %z')
-
-    lines = [f'统计时段　{local(start)} 至 {local(end)}（不含结束时刻）']
+    begin = datetime.fromtimestamp(start * 60, zone)
+    cutoff = datetime.fromtimestamp(end * 60, zone)
+    stamp = '%m/%d %H:%M' if begin.utcoffset() == cutoff.utcoffset() else '%m/%d %H:%M %z'
+    lines = [f'📅 {begin.strftime(stamp)} — {cutoff.strftime(stamp)}']
     if first:
         lines.append('首次日报仅包含安装此版本后记录的活动。')
     if truncated:
         lines.append(f'部分时段已超过 {DAILY_RETENTION_MINUTES // 1440} 天保留期，以上为实际统计时段。')
-    totals = (sum(column) for column in zip(*counts.values())) if counts else (0, 0, 0, 0)
-    lines.append('合计　' + _metrics(*totals))
+    ok, failed, downloaded, removed = map(sum, zip(*counts.values())) if counts else (0, 0, 0, 0)
+    total = ok + failed
+    rate = f'{ok / total:.1%}' if total else '—'
+    lines.extend([
+        '', '📈 今日汇总',
+        f'订阅 {len(names)} 个 ｜ 成功率 {rate}',
+        f'刷新 {total} 次 ｜ 失败 {failed} 次',
+        f'新增下载 {downloaded} 个 ｜ 删除任务 {removed} 个',
+        '', '📋 订阅明细', '刷新 / 成功 / 新增 / 删除',
+    ])
     for position, (feed_id, (name, status)) in enumerate(names.items(), 1):
-        detail = _metrics(*counts.get(feed_id, (0, 0, 0, 0)))
-        lines.append(f'{_feed_label(name, position)}{status}　{detail}')
+        ok, failed, downloaded, removed = counts.get(feed_id, (0, 0, 0, 0))
+        label = _feed_label(name, position)
+        lines.append(f'{_status_icon(ok, failed)} {label}{status}：{ok + failed} / {ok} / {downloaded} / {removed}')
     return '\n'.join(lines)
 
 
@@ -122,7 +132,7 @@ class DailyReport:
                         FROM rss_daily_counts WHERE minute>=? AND minute<?
                         GROUP BY feed_id ORDER BY feed_id""", (retained_start, end)).fetchall()
                 text = _render(feeds, rows, retained_start, end, zone, first, start < retained_start)
-                post('RSS 收割机 · 订阅日报', text)
+                post('📊 RSS 收割机 · 订阅日报', text)
             except Exception:
                 with self._store._connection() as db:
                     db.execute("UPDATE rss_daily_report SET status='failed' WHERE id=1")

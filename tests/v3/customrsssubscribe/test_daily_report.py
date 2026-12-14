@@ -52,18 +52,28 @@ class DailyReportTests(unittest.TestCase):
         self.post.assert_called_once()
         title, body = self.post.call_args.args
         self.assertIn('日报', title)
-        self.assertIn('2026-03-07 08:10 +0800 至 2026-03-08 08:10 +0800', body)
+        self.assertIn('03/07 08:10 — 03/08 08:10', body)
         self.assertIn('首次日报', body)
-        self.assertIn('合计　刷新次数 3，刷新成功 1，刷新失败 2，新增下载 5，移除任务 2', body)
-        self.assertIn('新闻　刷新次数 1，刷新成功 1，刷新失败 0，新增下载 2，移除任务 0', body)
-        self.assertIn('电影（已停用）　刷新次数 0，刷新成功 0，刷新失败 0，新增下载 0，移除任务 0', body)
-        self.assertIn('订阅 #3　刷新次数 0', body)
-        self.assertIn('剧集（已删除订阅）　刷新次数 2，刷新成功 0，刷新失败 2，新增下载 0，移除任务 2', body)
-        self.assertIn('订阅 #5（已删除订阅）', body)
+        self.assertIn('成功率 33.3%', body)
+        self.assertIn('刷新 3 次 ｜ 失败 2 次', body)
+        self.assertIn('新增下载 5 个 ｜ 删除任务 2 个', body)
+        self.assertNotIn('异常订阅', body)
+        self.assertEqual(body.split('刷新 / 成功 / 新增 / 删除\n')[1].splitlines(), [
+            '🟢 新闻：1 / 1 / 2 / 0',
+            '⚪ 电影（已停用）：0 / 0 / 0 / 0',
+            '⚪ 订阅 #3：0 / 0 / 0 / 0',
+            '🔴 剧集（已删除订阅）：2 / 0 / 0 / 2',
+            '⚪ 订阅 #5（已删除订阅）：0 / 0 / 3 / 0',
+        ])
         for secret in ('://', 'LEAK', 'password', 'private', 'API_KEY', '窗口外', '下个窗口', '旧名称', '已改名'):
             self.assertNotIn(secret, body)
-        self.assertEqual([line.split('　')[0] for line in body.splitlines()[-5:]],
-                         ['新闻', '电影（已停用）', '订阅 #3', '剧集（已删除订阅）', '订阅 #5（已删除订阅）'])
+
+    def test_partial_failure_appears_only_once_in_details(self):
+        self.count(self.now - timedelta(minutes=1), 'feed', '剧集', refresh_ok=8, refresh_failed=2)
+        self.report.send([{'id': 'feed', 'name': '剧集'}], self.now, '08:10', self.post)
+        body = self.post.call_args.args[1]
+        self.assertTrue(body.endswith('🟡 剧集：10 / 8 / 0 / 0'))
+        self.assertEqual(body.count('剧集'), 1)
 
     def test_restarts_and_schedule_changes_do_not_replay_or_leave_a_gap(self):
         self.assertTrue(self.report.send([], self.now, '08:10', self.post))
@@ -75,9 +85,9 @@ class DailyReportTests(unittest.TestCase):
         self.assertFalse(restarted.send([], tomorrow, '09:10', self.post))
         self.assertTrue(restarted.send([], tomorrow + timedelta(hours=1), '09:10', self.post))
         _, body = self.post.call_args.args
-        self.assertIn('2026-03-08 08:10 +0800 至 2026-03-09 09:10 +0800', body)
+        self.assertIn('03/08 08:10 — 03/09 09:10', body)
         self.assertIn('边界（已删除订阅）', body)
-        self.assertIn('移除任务 1', body)
+        self.assertIn('删除任务 1', body)
         self.assertNotIn('首次日报', body)
         self.assertEqual(self.post.call_count, 2)
 
@@ -86,7 +96,7 @@ class DailyReportTests(unittest.TestCase):
         feeds = [{'id': str(i), 'name': name} for i, name in enumerate(names)]
         self.report.send(feeds, self.now, '08:10', self.post)
         for name in names:
-            self.assertIn(name + '　刷新次数 0', self.post.call_args.args[1])
+            self.assertIn(name + '：0 / 0 / 0 / 0', self.post.call_args.args[1])
 
     def test_failed_send_allows_same_day_retry_and_failed_first_day_carries_forward(self):
         failed = Mock(side_effect=RuntimeError('消息通道暂时不可用'))
@@ -98,7 +108,7 @@ class DailyReportTests(unittest.TestCase):
         self.count(self.now - timedelta(hours=20), 'r', '已删', downloaded=1)
         self.assertTrue(self.restart().send([], self.now + timedelta(days=1), '08:10', self.post))
         _, body = self.post.call_args.args
-        self.assertIn('2026-03-07 08:10 +0800 至 2026-03-09 08:10 +0800', body)
+        self.assertIn('03/07 08:10 — 03/09 08:10', body)
         self.assertIn('新增下载 1', body)
         self.assertIn('首次日报', body)
 
@@ -132,8 +142,8 @@ class DailyReportTests(unittest.TestCase):
         self.assertFalse(restarted.send([], tomorrow, '08:10', self.post))
         self.assertTrue(restarted.send([], tomorrow + timedelta(days=1), '08:10', self.post))
         _, body = self.post.call_args.args
-        self.assertIn('2026-03-08 08:10 +0800 至 2026-03-10 08:10 +0800', body)
-        self.assertIn('刷新成功 1', body)
+        self.assertIn('03/08 08:10 — 03/10 08:10', body)
+        self.assertIn('刷新 1 次 ｜ 失败 0 次', body)
 
     def test_retention_after_downtime_uses_actual_available_range(self):
         self.report.send([], self.now, '08:10', self.post)
@@ -141,7 +151,7 @@ class DailyReportTests(unittest.TestCase):
         self.count(late, 'current', '下期', removed=1)
         self.assertTrue(self.report.send([], late, '08:10', self.post))
         _, body = self.post.call_args.args
-        self.assertIn('2026-03-18 11:10 +0800 至 2026-04-22 08:10 +0800', body)
+        self.assertIn('03/18 11:10 — 04/22 08:10', body)
         self.assertIn('35 天保留期', body)
         self.assertNotIn('下期', body)
 
@@ -152,7 +162,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertTrue(self.report.send([], first, '01:30', self.post))
         self.assertFalse(self.restart().send([], second, '01:30', self.post))
         self.assertTrue(self.report.send([], first + timedelta(days=1), '01:30', self.post))
-        self.assertIn('2026-11-01 01:30 -0400 至 2026-11-02 01:30 -0500', self.post.call_args.args[1])
+        self.assertIn('11/01 01:30 -0400 — 11/02 01:30 -0500', self.post.call_args.args[1])
 
     def test_time_requires_two_digit_local_hour_and_minute(self):
         for value in ('24:00', '7:30', '12:60', '00:00:00', '', None):
