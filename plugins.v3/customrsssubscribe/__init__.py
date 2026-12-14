@@ -15,8 +15,8 @@ from app.sdk.network import RssHelper
 from app.sdk.services import DownloaderHelper
 
 from .daily_report import DailyReport, parse_report_time
-from .downloader import DownloaderAdapter
-from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, _web_origin, parse_feeds
+from .downloader import DownloaderAdapter, site_by_origin
+from .engine import HistoryBusy, HistoryStore, RssEngine, SKIPPED_READ, SubmissionRejected, _digest, parse_feeds
 from .favorite_cache import FavoriteCache
 from .feed_reads import FeedReads
 from .preview import preview_entries, preview_source
@@ -29,7 +29,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = 'RSS 收割机'
     plugin_desc = '多源订阅自动巡逻，喜欢的资源一网打尽。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png'
-    plugin_version = '1.17.1'
+    plugin_version = '1.17.2'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -57,18 +57,18 @@ class CustomRssSubscribe(_PluginBase):
             'page_size': self._integer(config.get('history_page_size'), 50, 1, 200),
         }
         try:
+            self._feeds = parse_feeds(config.get('feeds') or '[]')
+        except (ValueError, TypeError):
+            self._error = '订阅配置无效，请检查订阅设置。自动下载已暂停。'
+            self._enabled = False
+        try:
             self._store = HistoryStore(self.get_data_path() / 'history.sqlite3', log=self._log_event)
-            self._favorite_cache = FavoriteCache(self._store)
+            self._favorite_cache = FavoriteCache(self._store, self._feeds)
         except Exception:
             self._error = '无法打开历史数据库，请检查插件数据目录和数据库；未启用下载任务。'
             self._enabled = False
             logger.error(f'{self.plugin_name}：无法打开历史数据库，未启用下载任务')
             return
-        try:
-            self._feeds = parse_feeds(config.get('feeds') or '[]')
-        except (ValueError, TypeError):
-            self._error = '订阅配置无效，请检查订阅设置。自动下载已暂停。'
-            self._enabled = False
         if config.get('daily_notify') is True and not self._error:
             try:
                 self._daily_time = parse_report_time(config.get('daily_time', '10:00'))
@@ -259,29 +259,12 @@ class CustomRssSubscribe(_PluginBase):
     def _current(self, generation):
         return generation == self._generation and self._downloads_enabled()
 
-    @staticmethod
-    def _site_user_agent(url):
-        origin = _web_origin(url)
-        if not origin:
-            return None
-        try:
-            from app.db.oper.site import SiteOper
-            from app.domain.site import is_valid_http_header_value
-
-            # The stored domain may be the parent domain of the configured site URL.
-            for site in SiteOper().list():
-                if _web_origin(site.url) == origin and site.ua and is_valid_http_header_value(site.ua):
-                    return site.ua
-        except Exception:
-            logger.warning('读取站点 UA 失败，本次使用默认浏览器标识')
-        return None
-
     @classmethod
     def _fetch(cls, feed):
         options = {'proxy': feed.get('proxy', False)}
         if feed.get('use_site_ua'):
             options['timeout'] = 60
-            ua = cls._site_user_agent(feed['url'])
+            _, ua = site_by_origin(feed['url'])
             if ua:
                 options['ua'] = ua
         return RssHelper().parse(feed['url'], **options)
@@ -612,9 +595,10 @@ class CustomRssSubscribe(_PluginBase):
 
             snapshot = {key: item[key] for key in ('downloader', 'tags', 'category', 'save_path', 'proxy')}
             snapshot['url'] = item['feed_url']
-            feed = next((f for f in self._feeds if f['id'] == item['feed_id'] and f['enabled']
+            feed = next((f for f in self._feeds if f['id'] == item['feed_id']
                          and _digest(f['url']) == item['feed_url_hash']), None)
-            if feed:
+            snapshot['use_site_ua'] = bool(feed and feed.get('use_site_ua'))
+            if feed and feed['enabled']:
                 snapshot.update(auto_remove_hours=feed['auto_remove_hours'], remove_missing_content=feed['remove_missing_content'])
             return adapter.submit(snapshot, {'title': item['title']}, item['url'],
                     claim_hash=verify, expected_hash=item['torrent_hash'], metainfo=item.get('metainfo'), capture_receipt=True)

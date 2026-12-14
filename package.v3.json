@@ -102,7 +102,7 @@
     "name": "RSS 收割机",
     "description": "多源订阅自动巡逻，喜欢的资源一网打尽。",
     "labels": "RSS,订阅,下载",
-    "version": "1.17.1",
+    "version": "1.17.2",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -110,6 +110,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.17.2": "修复开启使用站点 UA 后，种子下载因站点登记域名不同而无法匹配的问题。同源 HTTPS 种子请求复用站点 UA 和 Cookie，超时延长至 60 秒。",
       "v1.17.1": "精简订阅基本设置，移除使用站点 UA 开关下方的提示文字。",
       "v1.17.0": "每条订阅可单独开启使用站点 UA，预览和刷新时复用同源站点的浏览器标识，并将读取超时延长至 60 秒。默认关闭。",
       "v1.16.1": "日报按订阅逐行显示刷新、成功、新增和删除数量，用状态图标标记失败情况。",

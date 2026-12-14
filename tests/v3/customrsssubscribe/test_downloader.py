@@ -134,7 +134,8 @@ class FavoriteStreamTests(unittest.TestCase):
 
         self.enterContext(patch.dict(sys.modules, {
             'app.db.oper.site': types.SimpleNamespace(SiteOper=lambda: types.SimpleNamespace(
-                get_by_domain=lambda domain: self.site)),
+                get_by_domain=lambda domain: self.site, list=lambda: [self.site])),
+            'app.domain.site': types.SimpleNamespace(is_valid_http_header_value=str.isprintable),
             'app.sdk.config': types.SimpleNamespace(settings=types.SimpleNamespace(
                 PROXY={'http': 'http://proxy.example', 'https': 'http://proxy.example'})),
             'app.sdk.network': types.SimpleNamespace(AsyncRequestUtils=Network),
@@ -156,6 +157,15 @@ class FavoriteStreamTests(unittest.TestCase):
 
     def fetch(self):
         return self.module.DownloaderAdapter(None, hash_content=lambda content: HASH).favorite_metainfo(self.favorite)
+
+    def test_site_ua_favorite_only_sends_credentials_before_cross_origin_redirect(self):
+        self.favorite['use_site_ua'] = True
+        self.response(status=302, headers={'Location': 'https://cdn.example/file'})
+        self.response([b'torrent'])
+        self.assertEqual(self.fetch(), b'torrent')
+        self.assertEqual([r[1]['timeout'] for r in self.requests], [60, 60])
+        self.assertEqual([r[2].get('cookies') for r in self.requests], ['sid=fixture', None])
+        self.assertEqual([r[2].get('ua') for r in self.requests], ['fixture browser', None])
 
     def test_redirects_keep_credentials_only_on_initial_same_origin_chain(self):
         self.response(status=302, headers={'Location': '/b'})
@@ -711,6 +721,10 @@ class AdapterTests(unittest.TestCase):
         expected_cookie, expected_ua = 'session=fixture', 'fixture browser'
         site = types.SimpleNamespace(url=site_url, cookie=expected_cookie, ua=expected_ua)
         class Sites:
+            def list(self):
+                lookups.append('list')
+                return [types.SimpleNamespace(url='https://other.example', ua='other', cookie='other'), site]
+
             def get_by_domain(self, domain):
                 lookups.append(domain)
                 return site
@@ -725,6 +739,7 @@ class AdapterTests(unittest.TestCase):
                 return types.SimpleNamespace(status_code=status, headers={}, content=body)
         dependencies = {
             'app.db.oper.site': types.SimpleNamespace(SiteOper=Sites),
+            'app.domain.site': types.SimpleNamespace(is_valid_http_header_value=str.isprintable),
             'app.sdk.config': types.SimpleNamespace(settings=types.SimpleNamespace(PROXY=None)),
             'app.sdk.network': types.SimpleNamespace(RequestUtils=HttpClient),
         }
@@ -733,6 +748,25 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(self.adapter(hash_content=lambda _:HASH).submit(self.feed, {}, enclosure),
                              ('qb-main', HASH))
         return requests, lookups
+
+    def test_site_ua_matches_url_without_domain_lookup_and_strips_credentials_on_redirect(self):
+        self.feed['use_site_ua'] = True
+        requests, lookups = self._submit_enclosure('https://rss.example/a', feed_url='https://rss.example/feed',
+            site_url='https://RSS.example:443/site', redirects=('/b', 'https://rss.example:444/c'))
+        self.assertEqual(lookups, ['list'])
+        self.assertEqual([o.get('cookies') for _, o, _ in requests], ['session=fixture', 'session=fixture', None])
+        self.assertEqual([o.get('ua') for _, o, _ in requests], ['fixture browser', 'fixture browser', None])
+        self.assertTrue(all(o['timeout'] == 60 for _, o, _ in requests))
+        self.assertTrue(requests[0][1]['verify'])
+
+    def test_site_ua_does_not_send_credentials_for_unmatched_or_insecure_origin(self):
+        self.feed['use_site_ua'] = True
+        for url, site in [('https://rss.example/a', 'https://example/'),
+                          ('http://rss.example/a', 'https://rss.example/'),
+                          ('https://other.example/a', 'https://rss.example/')]:
+            requests, _ = self._submit_enclosure(url, feed_url='https://rss.example/feed', site_url=site)
+            self.assertFalse(requests[0][1].get('cookies'))
+            self.assertFalse(requests[0][1].get('ua'))
 
     def test_enclosure_rejection_preserves_http_status_or_empty_body_reason(self):
         for status, body, expected in ((403, b'private message', 'HTTP 403'),

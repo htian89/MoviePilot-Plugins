@@ -12,7 +12,7 @@ from uuid import uuid4
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from .engine import (
-    CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, _rss_number, downloader_service_key, safe_task_name,
+    CreatedTask, ExistingTask, SubmissionRejected, _magnet_hash, _rss_number, _web_origin, downloader_service_key, safe_task_name,
 )
 
 
@@ -57,8 +57,36 @@ def _enclosure_request_failure(status):
     return SubmissionRejected.known('获取种子失败，未提交下载请求')
 
 
-def _enclosure_site_options(url, trusted):
+def site_by_origin(url):
+    """Match the configured URL even when the indexed domain is its parent."""
+    origin = _web_origin(url)
+    if not origin:
+        return None, None
+    try:
+        from app.db.oper.site import SiteOper
+        from app.domain.site import is_valid_http_header_value
+
+        fallback = None
+        for site in SiteOper().list():
+            if _web_origin(site.url) != origin:
+                continue
+            if site.ua and is_valid_http_header_value(site.ua):
+                return site, site.ua
+            if fallback is None:
+                fallback = site
+        return fallback, None
+    except Exception:
+        logging.getLogger(__name__).warning('读取站点配置失败，本次使用默认浏览器标识')
+        return None, None
+
+
+def _enclosure_site_options(url, trusted, use_site_ua=False):
     if trusted and _https_origin(url) == trusted:
+        if use_site_ua:
+            site, ua = site_by_origin(url)
+            if site and _https_origin(site.url) == trusted and (site.cookie or ua):
+                return {'cookies': site.cookie, 'ua': ua, 'verify': True}
+            return {}
         from app.db.oper.site import SiteOper
         site = SiteOper().get_by_domain(trusted[0])
         if site and _https_origin(site.url) == trusted and (site.cookie or site.ua):
@@ -66,13 +94,13 @@ def _enclosure_site_options(url, trusted):
     return {}
 
 
-def _fetch_content(url, proxy, feed_url=None):
+def _fetch_content(url, proxy, feed_url=None, *, use_site_ua=False):
     from app.sdk.config import settings
     from app.sdk.network import RequestUtils
 
-    options = {'timeout': 30, 'proxies': settings.PROXY if proxy else None}
+    options = {'timeout': 60 if use_site_ua else 30, 'proxies': settings.PROXY if proxy else None}
     trusted = _https_origin(feed_url)
-    site_options = _enclosure_site_options(url, trusted)
+    site_options = _enclosure_site_options(url, trusted, use_site_ua)
 
     # Requests cookies constructed from a string have no domain restriction.
     # Inspect each authenticated redirect before sending another GET.
@@ -96,17 +124,18 @@ def _fetch_content(url, proxy, feed_url=None):
     return response.content
 
 
-def _fetch_favorite_content(url, proxy, feed_url):
+def _fetch_favorite_content(url, proxy, feed_url, *, use_site_ua=False):
     """Fetch an enclosure on the synchronous favorite cache worker."""
     from app.sdk.config import settings
 
     trusted = _https_origin(feed_url)
-    site_options = _enclosure_site_options(url, trusted)
-    stream = _stream_favorite_content(url, settings.PROXY if proxy else None, trusted, site_options)
+    site_options = _enclosure_site_options(url, trusted, use_site_ua)
+    stream = _stream_favorite_content(url, settings.PROXY if proxy else None, trusted, site_options,
+                                      timeout=60 if use_site_ua else 30)
     return asyncio.run(asyncio.wait_for(stream, timeout=_FAVORITE_FETCH_TIMEOUT))
 
 
-async def _stream_favorite_content(url, proxies, trusted, site_options):
+async def _stream_favorite_content(url, proxies, trusted, site_options, *, timeout=30):
     from app.sdk.network import AsyncRequestUtils
 
     for _ in range(31):
@@ -116,7 +145,7 @@ async def _stream_favorite_content(url, proxies, trusted, site_options):
         proxy = proxies.get(scheme) if isinstance(proxies, dict) else proxies
         # A per-hop client closes its transport on this worker's loop and drops
         # every response cookie before we contact a redirect target.
-        async with AsyncRequestUtils.create_sdk_client(proxy=proxy, timeout=30) as client:
+        async with AsyncRequestUtils.create_sdk_client(proxy=proxy, timeout=timeout) as client:
             request = AsyncRequestUtils(client=client, **site_options)
             request.update_headers({'Accept-Encoding': 'identity'})
             async with request.get_stream(url, follow_redirects=False, raise_exception=True) as response:
@@ -300,7 +329,8 @@ class DownloaderAdapter:
             elif urlsplit(url).scheme.lower() == 'magnet':
                 content = 'magnet:' + url.split(':', 1)[1]
             elif self.fetch_content is None:
-                content = _fetch_content(url, feed.get('proxy', False), feed.get('url'))
+                content = _fetch_content(url, feed.get('proxy', False), feed.get('url'),
+                                         use_site_ua=feed.get('use_site_ua', False))
             else:
                 content = self.fetch_content(url, feed.get('proxy', False))
         except SubmissionRejected:
@@ -370,7 +400,8 @@ class DownloaderAdapter:
             return None
         try:
             content = (self.fetch_content(url, favorite['proxy']) if self.fetch_content
-                       else _fetch_favorite_content(url, favorite['proxy'], favorite['feed_url']))
+                       else _fetch_favorite_content(url, favorite['proxy'], favorite['feed_url'],
+                                                    use_site_ua=favorite.get('use_site_ua', False)))
             if isinstance(content, bytes) and 0 < len(content) <= _MAX_METAINFO_BYTES and self.hash_content(content) == digest:
                 return content
         except Exception:

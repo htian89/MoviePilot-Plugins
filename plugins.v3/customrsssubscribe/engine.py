@@ -1321,7 +1321,7 @@ class HistoryStore:
 
     def next_favorite_to_cache(self):
         with self._connection() as db:
-            row = db.execute('''SELECT id,url,feed_url,proxy,torrent_hash FROM rss_favorites
+            row = db.execute('''SELECT id,url,feed_id,feed_url_hash,feed_url,proxy,torrent_hash FROM rss_favorites
                 WHERE cache_pending=1 AND metainfo IS NULL ORDER BY id LIMIT 1''').fetchone()
             return dict(row) if row else None
 

@@ -4,13 +4,14 @@ import sqlite3
 from threading import Event, Thread
 
 from .downloader import DownloaderAdapter
-from .engine import HistoryBusy
+from .engine import HistoryBusy, _digest
 
 
 class FavoriteCache:
     RESCAN_SECONDS = 60
 
-    def __init__(self, store):
+    def __init__(self, store, feeds=()):
+        self._site_ua_feeds = {(f['id'], _digest(f['url'])) for f in feeds if f.get('use_site_ua')}
         self._store = store
         self._wake = Event()
         self._closed = Event()
@@ -53,6 +54,7 @@ class FavoriteCache:
             if item is None:
                 return
             try:
+                item['use_site_ua'] = (item['feed_id'], item['feed_url_hash']) in self._site_ua_feeds
                 content = adapter.favorite_metainfo(item)
             except Exception:
                 content = None
