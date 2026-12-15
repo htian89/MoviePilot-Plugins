@@ -998,7 +998,7 @@ class PluginTests(unittest.TestCase):
         with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
             helper.return_value.get_configs.return_value = configs
             self.plugin.init_plugin({'enabled': True, 'feeds': feeds})
-        self.assertEqual([feed['tags'] for feed in self.plugin._feeds], ['MoviePilot,RSS', None, '', 'tv', None])
+        self.assertEqual([feed['tags'] for feed in self.plugin._feeds], ['MOVIEPILOT,RSS', None, '', 'tv', None])
         with patch.object(self.plugin_module, 'DownloaderHelper') as helper:
             helper.return_value.get_configs.side_effect = OSError('offline')
             self.plugin.init_plugin({'enabled': True, 'feeds': feeds})

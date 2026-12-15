@@ -106,7 +106,7 @@ export function createFeed(downloader = '') {
 }
 
 export function feedTags(feed, downloaderType) {
-  return feed.tags ?? (downloaderType === 'qbittorrent' ? 'MoviePilot,RSS' : '')
+  return feed.tags ?? (downloaderType === 'qbittorrent' ? 'MOVIEPILOT,RSS' : '')
 }
 
 export function feedHostname(value) {

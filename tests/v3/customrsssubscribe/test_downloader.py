@@ -582,7 +582,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(params['category'], category)
 
     def test_qb_default_tags_respect_explicit_empty_selection(self):
-        for config, wanted in (({}, 'MoviePilot,RSS'), ({'tags': None}, 'MoviePilot,RSS'), ({'tags': ''}, '')):
+        for config, wanted in (({}, 'MOVIEPILOT,RSS'), ({'tags': None}, 'MOVIEPILOT,RSS'), ({'tags': ''}, '')):
             with self.subTest(config=config):
                 feed = {key: value for key, value in self.feed.items() if key != 'tags'}
                 self.qb.rows.clear()

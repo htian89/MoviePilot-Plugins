@@ -29,7 +29,7 @@ class CustomRssSubscribe(_PluginBase):
     plugin_name = 'RSS 收割机'
     plugin_desc = '多源订阅自动巡逻，喜欢的资源一网打尽。'
     plugin_icon = 'https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png'
-    plugin_version = '1.17.2'
+    plugin_version = '1.17.3'
     plugin_author = 'htian89'
     author_url = 'https://github.com/htian89'
     plugin_config_prefix = 'customrsssubscribe_'
@@ -117,7 +117,7 @@ class CustomRssSubscribe(_PluginBase):
             for feed in self._feeds:
                 instance = configs.get(feed['downloader'])
                 if feed['tags'] is None and getattr(instance, 'type', None) == 'qbittorrent':
-                    feed['tags'] = 'MoviePilot,RSS'
+                    feed['tags'] = 'MOVIEPILOT,RSS'
             available = self._feeds if self._enabled else []
             active = [feed for feed in available if feed['enabled']]
             self._store.cancel_inactive(feed['id'] for feed in available)

@@ -436,7 +436,7 @@ class DownloaderAdapter:
 
     def _qb_add(self, client, feed, content, torrent_hash, mapped, marker, verify_birth, paused):
         tags = feed.get('tags')
-        data = {'tags': 'MoviePilot,RSS' if tags is None else tags, 'category': feed.get('category') or '',
+        data = {'tags': 'MOVIEPILOT,RSS' if tags is None else tags, 'category': feed.get('category') or '',
                 'paused': str(paused).lower(), 'stopped': str(paused).lower()}
         configured_tags = set(_labels(data['tags']))
         data['tags'] = ','.join([*_labels(data['tags']), marker])

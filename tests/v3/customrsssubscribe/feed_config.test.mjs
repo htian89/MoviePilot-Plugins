@@ -205,14 +205,14 @@ test('untouched subscription tags follow the selected downloader across saves', 
   const feed = createFeed('qB')
   Object.assign(feed, { name: '电影', url: legacyFeed.url })
   assert.equal(Object.hasOwn(feed, 'tags'), false)
-  assert.equal(feedTags(feed, 'qbittorrent'), 'MoviePilot,RSS')
+  assert.equal(feedTags(feed, 'qbittorrent'), 'MOVIEPILOT,RSS')
   assert.equal(feedTags(feed, 'transmission'), '')
   const saved = saveConfig({ feeds: [feed] })
   assert.equal(Object.hasOwn(saved.feeds[0], 'tags'), false)
   const unset = readConfig({ feeds: [{ ...feed, tags: null }] }).feeds[0]
-  assert.equal(feedTags(unset, 'qbittorrent'), 'MoviePilot,RSS')
+  assert.equal(feedTags(unset, 'qbittorrent'), 'MOVIEPILOT,RSS')
   const reopened = readConfig(saved).feeds[0]
-  assert.equal(feedTags(reopened, 'qbittorrent'), 'MoviePilot,RSS')
+  assert.equal(feedTags(reopened, 'qbittorrent'), 'MOVIEPILOT,RSS')
   assert.equal(feedTags(reopened, 'transmission'), '')
 })
 
