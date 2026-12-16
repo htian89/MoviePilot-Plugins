@@ -102,7 +102,7 @@
     "name": "RSS 收割机",
     "description": "多源订阅自动巡逻，喜欢的资源一网打尽。",
     "labels": "RSS,订阅,下载",
-    "version": "1.17.3",
+    "version": "1.17.4",
     "icon": "https://raw.githubusercontent.com/htian89/MoviePilot-Plugins/main/icons/customrsssubscribe.png",
     "plugin_readme": "https://github.com/htian89/MoviePilot-Plugins/blob/main/plugins.v3/customrsssubscribe/README.md",
     "author": "htian89",
@@ -110,6 +110,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.17.4": "超过单次新增上限或收藏 RSS 返回条数超限时，整批暂缓只记插件日志，不再发送即时通知。",
       "v1.17.3": "qBittorrent 默认标签改为 MOVIEPILOT,RSS，保留已自定义或清空的标签。",
       "v1.17.2": "修复开启使用站点 UA 后，种子下载因站点登记域名不同而无法匹配的问题。同源 HTTPS 种子请求复用站点 UA 和 Cookie，超时延长至 60 秒。",
       "v1.17.1": "精简订阅基本设置，移除使用站点 UA 开关下方的提示文字。",

@@ -745,11 +745,11 @@ class HistoryStore:
                 return set(), 0, ''
             permitted = None
             held = 0
-            notice = ''
+            reason = ''
             requested = _bookmark_row_limit(feed['url'])
             if requested and received > requested:
                 held = received
-                notice = f'收藏 RSS 请求最多 {requested} 条，实际返回 {received} 条。已暂缓整批，等待下一次读取。'
+                reason = f'收藏 RSS 请求最多 {requested} 条，实际返回 {received} 条。已暂缓整批，等待下一次读取。'
             elif len(batch) > limit:
                 db.execute('SAVEPOINT batch_check')
                 permitted = set()
@@ -760,12 +760,12 @@ class HistoryStore:
                 db.execute('RELEASE batch_check')
                 if len(permitted) > limit:
                     held = len(permitted)
-                    notice = f'本次有 {held} 条待提交，超过单次上限 {limit} 条。下次读取时重新判断。'
+                    reason = f'本次有 {held} 条待提交，超过单次上限 {limit} 条。下次读取时重新判断。'
             if held:
-                changed = db.execute("""INSERT INTO rss_batch_holds(feed_id,source,batch_limit) VALUES(?,?,?)
+                db.execute("""INSERT INTO rss_batch_holds(feed_id,source,batch_limit) VALUES(?,?,?)
                     ON CONFLICT(feed_id) DO UPDATE SET source=excluded.source,batch_limit=excluded.batch_limit
-                    WHERE source!=excluded.source OR batch_limit!=excluded.batch_limit""", key).rowcount
-                return permitted, held, notice if changed else ''
+                    WHERE source!=excluded.source OR batch_limit!=excluded.batch_limit""", key)
+                return permitted, held, reason
             db.execute('DELETE FROM rss_batch_holds WHERE feed_id=?', (key[0],))
             return permitted, 0, ''
 
@@ -1665,12 +1665,10 @@ class RssEngine:
 
         permitted = None
         if feed.get('max_new_per_refresh') and self.current():
-            permitted, held, notice = self.store.batch_plan(feed, batch, len(items), manual=manual)
+            permitted, held, reason = self.store.batch_plan(feed, batch, len(items), manual=manual)
             if held:
                 counters['held'] = held
-                self.log(feed, '整批暂缓。' + (notice or f'本次暂缓 {held} 条'))
-                if notice and self.on_event and self.current():
-                    self.on_event(feed, '整批暂缓', '', notice, '')
+                self.log(feed, '整批暂缓。' + reason)
                 return counters
         for idx, (item, url) in enumerate(batch):
             if not self.current():

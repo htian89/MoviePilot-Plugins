@@ -143,9 +143,7 @@ class EngineTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(runner.refresh(config).get('held'), 20)
         self.assertEqual(calls, [])
-        self.assertEqual(len(notices), 1)
-        self.assertIn('10', notices[0][3])
-        self.assertIn('20', notices[0][3])
+        self.assertEqual(notices, [])
         self.assertEqual(runner.refresh(config, fetch=lambda _: items[-1:])['downloaded'], 1)
 
     def test_expiry_hours_are_independent_and_default_to_disabled(self):

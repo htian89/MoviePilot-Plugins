@@ -277,7 +277,7 @@ function backupOriginal() {
       <div class="master-switch">
         <div>
           <h3><label :for="`${prefix}-notify`">即时通知</label></h3>
-          <p :id="`${prefix}-notify-hint`">为开启即时通知的订阅推送新增下载和整批暂缓提醒。</p>
+          <p :id="`${prefix}-notify-hint`">为开启即时通知的订阅推送新增下载，失败通知可按订阅开启。</p>
         </div>
         <VSwitch v-model="draft.notify" :id="`${prefix}-notify`" :aria-describedby="`${prefix}-notify-hint`" color="primary" density="compact" hide-details inset />
       </div>
@@ -397,7 +397,7 @@ function backupOriginal() {
               </div>
               <div class="fields">
                 <VTextField v-model="feed.max_new_per_refresh" v-bind="field" label="单次新增上限" type="number" min="0" max="10000" step="1"
-                  suffix="条" hint="超过上限时整批暂缓，开启即时通知可收到提醒。填 0 表示不限。" persistent-hint
+                  suffix="条" hint="超过上限时整批暂缓，只记日志，不发送即时通知。填 0 表示不限。" persistent-hint
                   data-field="max_new_per_refresh" :error-messages="errors.get(feed.id)?.max_new_per_refresh" />
                 <VTextField v-model="feed.auto_remove_hours" v-bind="field" label="下载完成后自动删种" type="number" min="0" max="87600" step="1"
                   suffix="小时" hint="填 0 关闭。仅处理开启后由本订阅新建的任务，到期保留文件和下载历史。" persistent-hint
